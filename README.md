@@ -1,6 +1,6 @@
 <p align="center">
-  <img src="assets/vibeslayer-hero-dark.svg#gh-dark-mode-only" alt="Vibe-Slayer" width="240" />
-  <img src="assets/vibeslayer-hero-light.svg#gh-light-mode-only" alt="Vibe-Slayer" width="240" />
+  <img src="assets/vibeslayer-hero-dark.svg#gh-dark-mode-only" alt="Vibe-Slayer" width="380" />
+  <img src="assets/vibeslayer-hero-light.svg#gh-light-mode-only" alt="Vibe-Slayer" width="380" />
 </p>
 
 <p align="center">
