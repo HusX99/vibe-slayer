@@ -1,0 +1,44 @@
+# Gitleaks v8 configuration for Vibe-Slayer
+# Extends built-in rules with surgical line-level allowlists for deterministic
+# non-secret test vectors and static scanner pattern literals.
+
+title = "Vibe-Slayer Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore local untracked build artifacts and dependency directories"
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)node_modules/''',
+]
+
+[[allowlists]]
+description = "Deterministic dummy AES/ChaCha test vectors in polyglot wire-interop tests"
+regexTarget = "line"
+regexes = [
+    '''const keyHex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";''',
+    '''const keyHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";''',
+]
+
+[[allowlists]]
+description = "Synthetic benchmark payload string in vibeslayer-suite benchmark harness"
+regexTarget = "line"
+regexes = [
+    '''NATIVE_PRIVATE_KERNEL_KEY=9f8e7d6c5b4a39281706;MODE=SSE2_LOCKED''',
+]
+
+[[allowlists]]
+description = "Inline TypeScript type-check dummy signingSecret fixture in CI/Release workflows"
+regexTarget = "line"
+regexes = [
+    '''signingSecret:\s*"test-secret-0123456789abcdef0123456789"''',
+]
+
+[[allowlists]]
+description = "Static PEM header detection signature in Vibe-Slayer built-in secret scanner"
+regexTarget = "line"
+regexes = [
+    '''\("(?:RSA_|EC_)?PRIVATE_KEY_PEM",\s*"HIGH",\s*"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----"\)''',
+]

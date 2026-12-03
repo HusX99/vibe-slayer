@@ -1,0 +1,144 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trivy-fs:
+    name: Trivy Filesystem & Dependency Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Trivy FS SARIF report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          ignore-unfixed: true
+          exit-code: '0'
+          hide-progress: true
+
+      - name: Upload Trivy SARIF to GitHub Code Scanning
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: 'trivy-fs'
+
+      - name: Enforce Trivy FS CRITICAL gate
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL'
+          ignore-unfixed: true
+          hide-progress: true
+
+  gitleaks:
+    name: Gitleaks Secret Scan (v8.30.1)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install verified Gitleaks v8.30.1 and scan repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_URL="https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          curl -fsSL "$GITLEAKS_URL" -o "$RUNNER_TEMP/gitleaks/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          "$RUNNER_TEMP/gitleaks/gitleaks" version
+          "$RUNNER_TEMP/gitleaks/gitleaks" dir . --no-banner --redact
+
+  rust-supply-chain:
+    name: Rust, Node.js & Go Supply-Chain Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run cargo-deny (advisories, bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: advisories bans licenses sources
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo-audit (v0.23.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          AUDIT_SHA256="4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+          mkdir -p "$RUNNER_TEMP/cargo-audit"
+          curl -fsSL "$AUDIT_URL" -o "$RUNNER_TEMP/cargo-audit/cargo-audit.tgz"
+          echo "${AUDIT_SHA256}  ${RUNNER_TEMP}/cargo-audit/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-audit/cargo-audit.tgz" -C "$RUNNER_TEMP/cargo-audit" --strip-components=1
+          export PATH="$RUNNER_TEMP/cargo-audit:$PATH"
+          cargo audit --version
+          cargo audit
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run npm audit (--omit=dev) on JS SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in vibeslayer-suite vibeslayer-policy-kit; do
+            echo "=== Auditing ${pkg} ==="
+            (
+              cd "$pkg"
+              CREATED_LOCK=0
+              cleanup() {
+                if [ "$CREATED_LOCK" -eq 1 ]; then
+                  rm -f package-lock.json
+                fi
+              }
+              trap cleanup EXIT
+              if [ ! -f package-lock.json ]; then
+                npm install --package-lock-only --ignore-scripts --silent
+                CREATED_LOCK=1
+              fi
+              npm audit --omit=dev
+            )
+          done
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Run go vet on Go SDK
+        working-directory: vibeslayer-native-core/sdk_go
+        run: go vet ./...

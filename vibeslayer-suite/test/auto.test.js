@@ -7,11 +7,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const WORKSPACE_ROOT = path.resolve(__dirname, "../..");
-const PROTECT_CLI = path.join(WORKSPACE_ROOT, "protect");
+const VS_CLI = path.resolve(__dirname, "../cli/vs.js");
 
-function runProtect(args, { env = process.env } = {}) {
-  const out = execFileSync(PROTECT_CLI, args, {
+function runVs(args, { env = process.env } = {}) {
+  const out = execFileSync(process.execPath, [VS_CLI, ...args], {
     encoding: "utf8",
     env,
     maxBuffer: 32 * 1024 * 1024,
@@ -86,7 +85,7 @@ test("auto: single JS file protect, test, and lossless unseal", () => {
     const original = Buffer.from("export const secretFormula = (x) => (x ^ 0x5a) + 1337;\n", "utf8");
     fs.writeFileSync(jsPath, original);
 
-    const prot = runProtect([jsPath, "--registry", reg, "--json"]);
+    const prot = runVs([jsPath, "--registry", reg, "--json"]);
     assert.equal(prot.ok, true);
     assert.equal(prot.mode, "file");
     assert.equal(prot.engine, "vspk3");
@@ -95,13 +94,13 @@ test("auto: single JS file protect, test, and lossless unseal", () => {
     assert.equal(fs.statSync(prot.keysFile).mode & 0o777, 0o600);
     assert.equal(prot.selfCheck.ok, true);
 
-    const testRes = runProtect(["test", prot.outputPath, "--registry", reg, "--json"]);
+    const testRes = runVs(["test", prot.outputPath, "--registry", reg, "--json"]);
     assert.equal(testRes.ok, true);
     assert.equal(testRes.checks.tamperRejected, true);
     assert.equal(testRes.checks.roundTripUnsealOk, true);
 
     const restoredPath = path.join(tmp, "app.restored.js");
-    const unsealRes = runProtect([
+    const unsealRes = runVs([
       "unseal",
       prot.outputPath,
       "-o",
@@ -117,27 +116,23 @@ test("auto: single JS file protect, test, and lossless unseal", () => {
   }
 });
 
-test("auto: compiled ELF64 wrap-elf lease-bound & standalone execution", () => {
+test("auto: compiled ELF64 sealed execution & native-vault tamper rejection", () => {
   const tmp = makeTempDir("vs-auto-elf-");
   const reg = path.join(tmp, "reg.json");
   try {
     const binPath = path.join(tmp, "my_bin");
     compileSampleElf(binPath);
 
-    const prot = runProtect([binPath, "--registry", reg, "--json"]);
+    const prot = runVs([binPath, "--registry", reg, "--json"]);
     assert.equal(prot.ok, true);
-    assert.equal(prot.engine, "wrap-elf");
+    assert.equal(prot.engine, "vspk3-exec");
     assert.equal(prot.outputPath, path.join(tmp, "my_bin.protected"));
     assert.equal(prot.selfCheck.ok, true);
 
-    // Direct execution without lease key must fail closed with rc=2
-    const directNoKey = spawnSync(prot.outputPath, ["hello_world"], { encoding: "utf8" });
-    assert.equal(directNoKey.status, 2);
-
-    // ./protect run injects FD 3 lease key, strips hostile LD_PRELOAD, forwards args & exit code
+    // vs run verifies AEAD tag, scrubs hostile LD_PRELOAD, forwards args & exit code
     const runRes = spawnSync(
-      PROTECT_CLI,
-      ["run", prot.outputPath, "--registry", reg, "--", "hello_world"],
+      process.execPath,
+      [VS_CLI, "run", prot.outputPath, "--registry", reg, "--", "hello_world"],
       {
         encoding: "utf8",
         env: { ...process.env, LD_PRELOAD: "/tmp/evil_preload.so" },
@@ -146,24 +141,16 @@ test("auto: compiled ELF64 wrap-elf lease-bound & standalone execution", () => {
     assert.equal(runRes.status, 42);
     assert.match(runRes.stdout, /ARGS:hello_world PRELOAD:NONE/);
 
-    // --standalone runs directly without keys or env
-    const saOut = path.join(tmp, "my_bin.standalone");
-    const saProt = runProtect([
-      binPath,
-      "-o",
-      saOut,
-      "--standalone",
-      "--registry",
-      reg,
-      "--json",
-    ]);
-    assert.equal(saProt.ok, true);
-    assert.equal(saProt.standalone, true);
-    assert.equal(saProt.selfCheck.ok, true);
+    // Native vault ELF rejects missing/wrong lease key and .text tampering
+    const vaultPath = path.join(tmp, "seed.vault");
+    fs.writeFileSync(vaultPath, "VAULT_SECRET_PAYLOAD_123456");
+    const vProt = runVs([vaultPath, "--registry", reg, "--json"]);
+    assert.equal(vProt.ok, true);
+    assert.equal(vProt.engine, "native-vault");
+    assert.equal(vProt.selfCheck.ok, true);
 
-    const saRun = spawnSync(saOut, ["alpha"], { encoding: "utf8", env: {} });
-    assert.equal(saRun.status, 42);
-    assert.match(saRun.stdout, /ARGS:alpha PRELOAD:NONE/);
+    const directNoKey = spawnSync(vProt.outputPath, [], { encoding: "utf8" });
+    assert.equal(directNoKey.status, 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -189,18 +176,20 @@ test("auto: multi-asset repo scan, protect, gitignore, secret redaction, 3D trac
     for (let i = 0; i < weightsBytes.length; i += 4) weightsBytes.writeFloatLE(i * 0.25, i);
     const vaultBytes = Buffer.from("TOP_SECRET_ROOT_SEED_VALUE_123456");
     const envBytes = Buffer.from("OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz012345\n");
+    const toolPath = path.join(repoDir, "bin/tool");
 
     fs.writeFileSync(path.join(repoDir, "README.md"), readmeBytes);
     fs.writeFileSync(path.join(repoDir, "src/logic.js"), logicBytes);
     fs.writeFileSync(path.join(repoDir, "compute/mod.wasm"), wasmBytes);
     fs.writeFileSync(path.join(repoDir, "assets/mesh.glb"), glbBytes);
     fs.writeFileSync(path.join(repoDir, "models/w.safetensors"), weightsBytes);
-    compileSampleElf(path.join(repoDir, "bin/tool"));
+    compileSampleElf(toolPath);
+    const toolBytes = fs.readFileSync(toolPath);
     fs.writeFileSync(path.join(repoDir, "secrets/k.vault"), vaultBytes);
     fs.writeFileSync(path.join(repoDir, ".env"), envBytes);
 
     // 1) Scan detects redacted secret and expected engines
-    const scanRes = runProtect(["scan", repoDir, "--json"]);
+    const scanRes = runVs(["scan", repoDir, "--json"]);
     assert.equal(scanRes.ok, true);
     assert.equal(scanRes.mode, "directory");
     assert.ok(scanRes.secretWarnings.length >= 1);
@@ -212,12 +201,12 @@ test("auto: multi-asset repo scan, protect, gitignore, secret redaction, 3D trac
     assert.equal(byRel["compute/mod.wasm"].engine, "vspk3");
     assert.equal(byRel["assets/mesh.glb"].engine, "glb-dual");
     assert.equal(byRel["models/w.safetensors"].engine, "vspk3");
-    assert.equal(byRel["bin/tool"].engine, "wrap-elf");
-    assert.equal(byRel["secrets/k.vault"].engine, "freestanding-vault");
+    assert.equal(byRel["bin/tool"].engine, "vspk3-exec");
+    assert.equal(byRel["secrets/k.vault"].engine, "native-vault");
     assert.equal(byRel[".env"].engine, "vspk3");
 
     // 2) Full repo protect + .gitignore + key-free manifest
-    const protRes = runProtect([repoDir, "--registry", reg, "--json"]);
+    const protRes = runVs([repoDir, "--registry", reg, "--json"]);
     assert.equal(protRes.ok, true);
     assert.equal(protRes.mode, "directory");
     assert.equal(protRes.outputDir, `${repoDir}-protected`);
@@ -236,7 +225,7 @@ test("auto: multi-asset repo scan, protect, gitignore, secret redaction, 3D trac
     const vs3dPath = path.join(protRes.outputDir, "assets/mesh.glb.vs3d");
     const posPath = path.join(tmp, "bob.pos.bin");
     const noisyPosPath = path.join(tmp, "bob_noisy.pos.bin");
-    const wmRes = runProtect([
+    const wmRes = runVs([
       "watermark",
       vs3dPath,
       "--buyer",
@@ -254,19 +243,19 @@ test("auto: multi-asset repo scan, protect, gitignore, secret redaction, 3D trac
     const noisyPos = Buffer.alloc(rawPos.length);
     for (let i = 0; i + 1 < rawPos.length; i += 2) {
       const v = rawPos.readInt16LE(i);
-      const delta = ((i / 2) % 2 === 0) ? 2 : -2;
+      const delta = (i / 2) % 2 === 0 ? 2 : -2;
       noisyPos.writeInt16LE(Math.max(-32767, Math.min(32767, v + delta)), i);
     }
     fs.writeFileSync(noisyPosPath, noisyPos);
 
-    const traceRes = runProtect(["trace", noisyPosPath, "--registry", reg, "--json"]);
+    const traceRes = runVs(["trace", noisyPosPath, "--registry", reg, "--json"]);
     assert.equal(traceRes.ok, true);
     assert.equal(traceRes.buyer, "bob@corp.test");
     assert.equal(traceRes.decodedWatermarkIdHex, wmRes.wmIdHex);
 
-    // 4) Unseal repo restores non-executable assets byte-for-byte & lists executables in skippedExecutables
+    // 4) Unseal repo restores non-vault assets byte-for-byte & lists native-vault in skippedExecutables
     const restoredDir = path.join(tmp, "sample-repo-restored");
-    const unsealRes = runProtect([
+    const unsealRes = runVs([
       "unseal",
       protRes.outputDir,
       "-o",
@@ -281,26 +270,102 @@ test("auto: multi-asset repo scan, protect, gitignore, secret redaction, 3D trac
     assert.deepEqual(fs.readFileSync(path.join(restoredDir, "compute/mod.wasm")), wasmBytes);
     assert.deepEqual(fs.readFileSync(path.join(restoredDir, "assets/mesh.glb")), glbBytes);
     assert.deepEqual(fs.readFileSync(path.join(restoredDir, "models/w.safetensors")), weightsBytes);
+    assert.deepEqual(fs.readFileSync(path.join(restoredDir, "bin/tool")), toolBytes);
     assert.deepEqual(fs.readFileSync(path.join(restoredDir, ".env")), envBytes);
 
     const skippedRels = unsealRes.skippedExecutables.map((s) => s.relPath).sort();
-    assert.deepEqual(skippedRels, ["bin/tool", "secrets/k.vault"]);
+    assert.deepEqual(skippedRels, ["secrets/k.vault"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("auto: ./protect demo end-to-end sandbox workflow", () => {
+test("auto: vs demo end-to-end sandbox workflow", () => {
   const tmp = makeTempDir("vs-auto-demo-");
   const reg = path.join(tmp, "reg.json");
   const demoDir = path.join(tmp, "demo-app");
   try {
-    const demoRes = runProtect(["demo", "--dir", demoDir, "--registry", reg, "--json"]);
+    const demoRes = runVs(["demo", "--dir", demoDir, "--registry", reg, "--json"]);
     assert.equal(demoRes.ok, true);
     assert.equal(demoRes.selfCheckOk, true);
     assert.equal(demoRes.watermarkBuyer, "alice@demo.local");
     assert.match(demoRes.execCheckOutput, /DEMO_ELF_OK seats=42/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auto: hardening invariants (key/HKDF bounds, standalone rejection, external out unseal, 0700 exec, fail-closed verify, digest-pinned run)", async () => {
+  const auto = require("../src/auto.js");
+  const tmpIn = makeTempDir("vs-auto-in-");
+  const tmpOut = makeTempDir("vs-auto-ext-");
+  try {
+    // 1. Master key hex & HKDF info 1024B bounds
+    assert.throws(
+      () => auto.sealVspk3V2Buffer("not-hex", "code", "app.js", "ctx", Buffer.from("hi")),
+      /INVALID_MASTER_KEY_HEX/
+    );
+    assert.throws(
+      () => auto.unsealVspk3V2Buffer("zz".repeat(32), "code", "app.js", "ctx", Buffer.alloc(1200)),
+      /INVALID_MASTER_KEY_HEX/
+    );
+    const validKey = "11".repeat(32);
+    assert.throws(
+      () => auto.sealVspk3V2Buffer(validKey, "code", "app.js", "x".repeat(1000), Buffer.from("hi")),
+      /HKDF_INFO_TOO_LONG/
+    );
+
+    // 2. Reject standalone: true before writing sealed ELF containers
+    const elfPath = path.join(tmpIn, "worker");
+    compileSampleElf(elfPath);
+    const rejectedOut = path.join(tmpOut, "worker.standalone.protected");
+    await assert.rejects(
+      () => auto.protectTarget(elfPath, { outPath: rejectedOut, standalone: true }),
+      /STANDALONE_UNSUPPORTED/
+    );
+    assert.equal(fs.existsSync(rejectedOut), false);
+
+    // 3. Protect ELF to external directory (no --registry) -> unsealTarget finds 0600 vault-ref & restores 0700 mode
+    const extProtected = path.join(tmpOut, "worker.protected");
+    const protElf = await auto.protectTarget(elfPath, { outPath: extProtected });
+    assert.equal(protElf.ok, true);
+    assert.equal(protElf.standalone, false);
+
+    const restoredElf = path.join(tmpOut, "worker.restored");
+    const unsealed = auto.unsealTarget(extProtected, { outPath: restoredElf });
+    assert.equal(unsealed.ok, true);
+    assert.equal(fs.statSync(restoredElf).mode & 0o777, 0o700);
+
+    // 4. Replacing binary on disk at same path is rejected (no path-based metadata fallback)
+    const savedBytes = fs.readFileSync(extProtected);
+    fs.writeFileSync(extProtected, fs.readFileSync(elfPath));
+    await assert.rejects(
+      () => auto.spawnProtectedAsync(extProtected, [], { capture: true }),
+      /ARTIFACT_DIGEST_MISMATCH/
+    );
+    fs.writeFileSync(extProtected, savedBytes);
+
+    // 5. verifyTarget fails closed without vault/metadata and rejects tampered .vs3d bytes
+    const orphanVspk = path.join(tmpOut, "orphan.vspk3");
+    fs.writeFileSync(
+      orphanVspk,
+      auto.sealVspk3V2Buffer(validKey, "code", "orphan.js", "ctx", Buffer.from("secret_code"))
+    );
+    const orphanVerify = await auto.verifyTarget(orphanVspk);
+    assert.equal(orphanVerify.ok, false);
+
+    const glbIn = path.join(tmpIn, "cube.glb");
+    fs.writeFileSync(glbIn, createSampleGlb());
+    const protGlb = await auto.protectTarget(glbIn, { outPath: path.join(tmpOut, "cube.glb.vspk3") });
+    assert.equal(protGlb.ok, true);
+    const vs3dBytes = fs.readFileSync(protGlb.companionVs3dPath);
+    const tamperedVs3d = Buffer.from(vs3dBytes);
+    tamperedVs3d[tamperedVs3d.length - 1] ^= 0xff;
+    fs.writeFileSync(protGlb.companionVs3dPath, tamperedVs3d);
+    const badVs3dVerify = await auto.verifyTarget(protGlb.companionVs3dPath, { keysFile: protGlb.keysFile });
+    assert.equal(badVs3dVerify.ok, false);
+  } finally {
+    fs.rmSync(tmpIn, { recursive: true, force: true });
+    fs.rmSync(tmpOut, { recursive: true, force: true });
   }
 });

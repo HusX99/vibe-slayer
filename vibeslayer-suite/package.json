@@ -1,16 +1,99 @@
 {
   "name": "vibeslayer-suite",
-  "version": "0.8.0-beta.2",
-  "description": "End-to-end multi-platform client-download + runtime-bound protection suite (Web, WASM, 3D Spatial, Native ELF64/PE64, Desktop Enclave, Mobile JNI, Data/AI Weights)",
+  "version": "2.0.0-alpha.1",
+  "license": "MIT",
+  "repository": "https://github.com/HusX99/vibe-slayer",
+  "homepage": "https://husx99.github.io/vibe-slayer/",
+  "description": "Multi-asset anti-reverse-engineering protection suite against AI reversing agents (Web, WASM, Data/AI Weights, 3D Spatial, plus Native/Desktop/Mobile reference kits)",
+  "keywords": [
+    "anti-reverse-engineering",
+    "asset-protection",
+    "software-protection",
+    "ai-security",
+    "webassembly",
+    "safetensors",
+    "aes-gcm",
+    "aead",
+    "webcrypto",
+    "anti-tamper",
+    "anti-scraping"
+  ],
   "bin": {
     "vs": "./cli/vs.js",
     "vibeslayer-auto": "./cli/vs.js"
   },
   "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./authority": {
+      "types": "./src/core/authority.d.ts",
+      "default": "./src/core/authority.js"
+    },
+    "./auto": {
+      "types": "./src/auto.d.ts",
+      "default": "./src/auto.js"
+    },
+    "./web": {
+      "types": "./src/products/web.d.ts",
+      "default": "./src/products/web.js"
+    },
+    "./web-client": {
+      "types": "./src/client/web-client.d.ts",
+      "default": "./src/client/web-client.js"
+    },
+    "./wasm": {
+      "types": "./src/products/wasm.d.ts",
+      "default": "./src/products/wasm.js"
+    },
+    "./wasm-client": {
+      "types": "./src/client/wasm-client.d.ts",
+      "default": "./src/client/wasm-client.js"
+    },
+    "./spatial3d": {
+      "types": "./src/products/spatial3d.d.ts",
+      "default": "./src/products/spatial3d.js"
+    },
+    "./spatial3d-client": {
+      "types": "./src/client/spatial3d-client.d.ts",
+      "default": "./src/client/spatial3d-client.js"
+    },
+    "./native": {
+      "types": "./src/products/native.d.ts",
+      "default": "./src/products/native.js"
+    },
+    "./desktop": {
+      "types": "./src/products/desktop.d.ts",
+      "default": "./src/products/desktop.js"
+    },
+    "./mobile": {
+      "types": "./src/products/mobile.d.ts",
+      "default": "./src/products/mobile.js"
+    },
+    "./data-ai": {
+      "types": "./src/products/dataAi.d.ts",
+      "default": "./src/products/dataAi.js"
+    },
+    "./data-ai-client": {
+      "types": "./src/client/data-ai-client.d.ts",
+      "default": "./src/client/data-ai-client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cli/",
+    "src/",
+    "native_src/",
+    "scripts/",
+    "README.md"
+  ],
   "scripts": {
     "build:native": "node scripts/build-native.js",
     "test": "node --test test/suite.test.js test/auto.test.js",
-    "coverage": "node --test --experimental-test-coverage test/suite.test.js",
+    "coverage": "node --test --experimental-test-coverage test/suite.test.js test/auto.test.js",
     "bench": "node bench/benchmark-all-vs-bla.js"
   },
   "engines": {

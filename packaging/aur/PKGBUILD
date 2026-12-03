@@ -1,0 +1,33 @@
+# Maintainer: Houssem eddine Benazzi <HUSMUS9999@users.noreply.github.com>
+# Ready-to-push Arch Linux AUR (-bin) package template for Vibe-Slayer.
+# Before pushing to AUR: update `pkgver` and populate real SHA-256 digests from
+# the release's `SHA256SUMS.txt` (or run `updpkgsums`), then regenerate `.SRCINFO`
+# with `makepkg --printsrcinfo > .SRCINFO`.
+
+pkgname=vibe-slayer-bin
+pkgver=2.0.0_alpha.1
+_tag="v${pkgver//_/-}"
+pkgrel=1
+pkgdesc="Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing"
+arch=('x86_64' 'aarch64')
+url="https://github.com/HusX99/vibe-slayer"
+license=('MIT')
+depends=()
+provides=('vibe-slayer')
+conflicts=('vibe-slayer')
+options=('!strip' '!debug')
+
+source_x86_64=("${url}/releases/download/${_tag}/vibe-slayer-${_tag}-x86_64-unknown-linux-musl.tar.gz")
+source_aarch64=("${url}/releases/download/${_tag}/vibe-slayer-${_tag}-aarch64-unknown-linux-musl.tar.gz")
+
+# Verified SHA-256 digests from GitHub Release v2.0.0-alpha.1 SHA256SUMS.txt:
+sha256sums_x86_64=('0d55640642daed0f65869efc89e283ef0b751a2ad46b04605f37dae047138303')
+sha256sums_aarch64=('2f82823be0bfdc90ebee30983efbfbd4c3430fb6b4cd027063ab56311279701b')
+
+package() {
+  local _dir="${srcdir}/vibe-slayer-${_tag}-${CARCH}-unknown-linux-musl"
+  install -Dm755 "${_dir}/vibe-slayer" "${pkgdir}/usr/bin/vibe-slayer"
+  install -Dm644 "${_dir}/vibeslayer.h" "${pkgdir}/usr/include/vibeslayer.h"
+  install -Dm644 "${_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${_dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

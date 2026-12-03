@@ -1,0 +1,2655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vibe-Slayer · AEAD Asset Vaults, Server-Side Execution &amp; Blind Forensic Watermarking</title>
+  <meta name="description" content="Stop automated vibe reverse engineering with ring-backed AEAD vaults, server-side execution, and blind forensic watermarking. Zero-unsafe Rust CLI and five verified SDKs.">
+  <script>document.documentElement.classList.add('js');</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,300;6..72,400&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #07080a;
+      --surface: #101318;
+      --surface-2: #171c24;
+      --ink: #f4f6f8;
+      --muted: #98a2b3;
+      --accent: #5ce1e6;
+      --accent-ink: #07080a;
+      --btn-bg: #f4f6f8;
+      --btn-hover: #dce3ec;
+      --btn-ink: #07080a;
+      --ui-border: #232a35;
+      --ui-border-strong: #323c4c;
+
+      --font-display: 'Newsreader', Georgia, serif;
+      --font-body: 'Inter', system-ui, -apple-system, sans-serif;
+
+      /* Disciplined 6-step typographic scale */
+      --step-hero: clamp(40px, 6.6vw, 96px);
+      --step-head: clamp(32px, 4vw, 58px);
+      --step-sub: clamp(20px, 1.5vw, 23px);
+      --step-lead: clamp(18px, 1.32vw, 20px);
+      --step-body: 17px;
+      --step-small: 14px;
+
+      --margin: clamp(20px, 3.2vw, 48px);
+      --gutter: clamp(20px, 2.4vw, 36px);
+      --max-w: 1440px;
+
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+      --t-press: 130ms;
+      --t-hover: 170ms;
+      --t-ui: 220ms;
+      --t-reveal: 720ms;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-body);
+      font-size: 16px;
+      line-height: 1.55;
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg);
+      color: var(--ink);
+      overflow-x: clip;
+    }
+
+    img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: var(--max-w);
+      margin-inline: auto;
+      padding-inline: var(--margin);
+    }
+
+    /* Typography */
+    h1, h2 {
+      font-family: var(--font-display);
+      font-weight: 300;
+      letter-spacing: -0.035em;
+      line-height: 0.95;
+      margin: 0;
+      color: var(--ink);
+      font-optical-sizing: auto;
+    }
+
+    h1 {
+      font-size: var(--step-hero);
+    }
+
+    h2 {
+      font-size: var(--step-head);
+    }
+
+    h3 {
+      font-family: var(--font-body);
+      font-size: var(--step-sub);
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      margin: 0;
+      color: var(--ink);
+    }
+
+    p {
+      margin: 0;
+      font-size: var(--step-body);
+      line-height: 1.55;
+      color: var(--ink);
+      max-width: 60ch;
+    }
+
+    .lead {
+      font-size: var(--step-lead);
+      line-height: 1.5;
+      font-weight: 400;
+      color: var(--ink);
+      max-width: 56ch;
+    }
+
+    /* Actions */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 46px;
+      padding: 0 22px;
+      background-color: var(--btn-bg);
+      color: var(--btn-ink);
+      font-family: var(--font-body);
+      font-size: var(--step-small);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      border: 0;
+      border-radius: 2px;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: transform var(--t-press) var(--ease-out), background-color var(--t-hover) ease;
+    }
+
+    .btn:active {
+      transform: scale(0.98);
+    }
+
+    .text-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      font-size: var(--step-small);
+      font-weight: 500;
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--muted);
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.28em;
+      transition: color var(--t-hover) ease, text-decoration-color var(--t-hover) ease, transform var(--t-press) var(--ease-out);
+    }
+
+    .text-link:active {
+      transform: translateY(1px);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn:hover {
+        background-color: var(--btn-hover);
+      }
+      .text-link:hover {
+        color: var(--accent);
+        text-decoration-color: var(--accent);
+      }
+      .nav-link:hover {
+        color: var(--ink);
+      }
+      .asset-row:hover {
+        background-color: var(--surface-2);
+      }
+      .faq-item summary:hover {
+        color: var(--accent);
+      }
+      .footer-headline-link:hover {
+        color: var(--accent);
+      }
+      .footer-links a:hover {
+        color: var(--accent);
+        text-decoration-color: var(--accent);
+      }
+      [data-ui] .ui-tab:not([aria-pressed="true"]):hover,
+      [data-ui] .install-tab:not([aria-pressed="true"]):hover {
+        background-color: var(--surface-2);
+        color: var(--ink);
+      }
+      [data-ui] .ui-copy-btn:hover {
+        background-color: var(--btn-hover);
+      }
+      [data-ui] .ui-release-link:hover {
+        color: var(--ink);
+      }
+    }
+
+    /* Header Navigation */
+    .site-header {
+      background-color: var(--bg);
+      padding-block: 18px;
+    }
+
+    .nav-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .brand__seal {
+      width: 9px;
+      height: 9px;
+      background-color: var(--accent);
+      border-radius: 1px;
+      flex-shrink: 0;
+    }
+
+    .brand__name {
+      font-family: var(--font-body);
+      font-size: var(--step-body);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1;
+      color: var(--ink);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: clamp(20px, 2.5vw, 36px);
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .nav-link {
+      font-size: var(--step-small);
+      font-weight: 500;
+      color: var(--muted);
+      transition: color var(--t-hover) ease;
+    }
+
+    .nav-cta {
+      min-height: 40px;
+      padding: 0 18px;
+    }
+
+    /* Section 1: Asymmetric Split Hero */
+    .hero {
+      background-color: var(--bg);
+      padding-block: clamp(16px, 2.2vw, 32px) clamp(52px, 5.5vw, 84px);
+    }
+
+    .hero__grid {
+      display: grid;
+      grid-template-columns: minmax(0, 7.2fr) minmax(0, 4.8fr);
+      gap: clamp(24px, 3vw, 48px);
+      align-items: center;
+    }
+
+    .hero__main {
+      display: flex;
+      flex-direction: column;
+      gap: clamp(18px, 1.8vw, 24px);
+      min-width: 0;
+    }
+
+    .hero__title .line {
+      display: block;
+      overflow: hidden;
+      padding-top: 0.14em;
+      padding-bottom: 0.16em;
+      margin-top: -0.14em;
+      margin-bottom: -0.16em;
+    }
+
+    .hero__title [data-line] {
+      display: block;
+    }
+
+    .hero__actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px 24px;
+    }
+
+    .hero__media {
+      margin: 0;
+      overflow: clip;
+      background-color: var(--bg);
+    }
+
+    .hero__media img {
+      width: 100%;
+      aspect-ratio: 10 / 11.4;
+      object-fit: cover;
+      object-position: 92% 50%;
+      border-radius: 0;
+      mix-blend-mode: lighten;
+    }
+
+    /* Section Bands */
+    .band {
+      padding-block: clamp(64px, 6.4vw, 104px);
+    }
+
+    .band--bg {
+      background-color: var(--bg);
+    }
+
+    .band--surface {
+      background-color: var(--surface);
+    }
+
+    .section-intro {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: end;
+      margin-bottom: clamp(32px, 3.6vw, 52px);
+    }
+
+    .section-intro__head {
+      grid-column: 1 / 7;
+    }
+
+    .section-intro__copy {
+      grid-column: 7 / 13;
+    }
+
+    /* Studio Photographs */
+    .studio-frame {
+      margin: 0;
+      background-color: var(--bg);
+    }
+
+    .studio-frame__media {
+      overflow: clip;
+      background-color: var(--bg);
+    }
+
+    .studio-frame img {
+      width: 100%;
+      height: auto;
+      object-fit: cover;
+      border-radius: 0;
+    }
+
+    .studio-frame--tall img {
+      aspect-ratio: 3 / 4;
+      object-position: center;
+    }
+
+    .studio-frame--wide img {
+      aspect-ratio: 4 / 3;
+      object-position: center;
+    }
+
+    .studio-frame figcaption {
+      padding: 14px 18px;
+      background-color: var(--surface);
+      font-size: var(--step-small);
+      line-height: 1.48;
+      color: var(--muted);
+    }
+
+    .band--surface .studio-frame figcaption {
+      background-color: var(--bg);
+    }
+
+    /* Interface Fragments — all borders, dividers and code monospace strictly scoped inside [data-ui] */
+    [data-ui] {
+      background-color: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      min-width: 0;
+    }
+
+    [data-ui] pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--ink);
+      background-color: var(--bg);
+    }
+
+    [data-ui] code {
+      font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+      font-size: inherit;
+    }
+
+    [data-ui] .ui-copy-btn {
+      min-height: 32px;
+      padding: 0 13px;
+      background-color: var(--btn-bg);
+      color: var(--btn-ink);
+      border: 0;
+      border-radius: 2px;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: background-color var(--t-hover) ease, transform var(--t-press) var(--ease-out);
+    }
+
+    [data-ui] .ui-copy-btn:active {
+      transform: scale(0.97);
+    }
+
+    /* [data-ui="install"] — Above-the-fold Multi-Distro Terminal Switcher */
+    [data-ui="install"] {
+      display: flex;
+      flex-direction: column;
+      background-color: var(--surface);
+    }
+
+    [data-ui="install"] .install-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    [data-ui="install"] .install-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    [data-ui="install"] .install-dot {
+      width: 7px;
+      height: 7px;
+      background-color: var(--accent);
+      border-radius: 1px;
+      flex-shrink: 0;
+    }
+
+    [data-ui="install"] .install-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--ui-border);
+      background-color: var(--surface);
+    }
+
+    [data-ui="install"] .install-tab {
+      min-height: 30px;
+      padding: 4px 10px;
+      background-color: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.2;
+      transition: background-color var(--t-hover) ease, color var(--t-hover) ease, border-color var(--t-hover) ease, transform var(--t-press) var(--ease-out);
+    }
+
+    [data-ui="install"] .install-tab:active {
+      transform: scale(0.98);
+    }
+
+    [data-ui="install"] .install-tab[aria-pressed="true"] {
+      background-color: var(--surface-2);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    [data-ui="install"] .install-foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 16px;
+      padding: 9px 14px;
+      border-top: 1px solid var(--ui-border);
+      font-size: 13px;
+      color: var(--muted);
+      background-color: var(--surface);
+    }
+
+    [data-ui="install"] .install-verify {
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    /* [data-ui="compiler"] — Interactive Boundary & CLI/SDK Compiler */
+    [data-ui="compiler"] {
+      background-color: var(--bg);
+      padding: clamp(18px, 2.2vw, 28px);
+    }
+
+    [data-ui] .ui-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 24px;
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    [data-ui] .ui-title {
+      font-family: var(--font-body);
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    [data-ui] .ui-meta {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    [data-ui] .ui-controls {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px 28px;
+      margin-bottom: 22px;
+    }
+
+    [data-ui] .ui-group-label {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    [data-ui] .ui-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    [data-ui] .ui-tab {
+      min-height: 36px;
+      padding: 6px 12px;
+      background-color: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.2;
+      transition: background-color var(--t-hover) ease, color var(--t-hover) ease, border-color var(--t-hover) ease, transform var(--t-press) var(--ease-out);
+    }
+
+    [data-ui] .ui-tab:active {
+      transform: scale(0.98);
+    }
+
+    [data-ui] .ui-tab[aria-pressed="true"] {
+      background-color: var(--surface-2);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    [data-ui] .ui-output {
+      display: grid;
+      grid-template-columns: 5fr 7fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+
+    [data-ui] .ui-boundary {
+      background-color: var(--surface);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    [data-ui] .ui-kv {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    [data-ui] .ui-kv-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    [data-ui] .ui-kv-key {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    [data-ui] .ui-kv-val {
+      font-size: 14.5px;
+      line-height: 1.45;
+      color: var(--ink);
+      font-weight: 400;
+    }
+
+    [data-ui] .ui-release-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.25em;
+      transition: color var(--t-hover) ease;
+    }
+
+    [data-ui] .ui-code-pane {
+      background-color: var(--bg);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    [data-ui] .ui-code-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background-color: var(--surface);
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    [data-ui] .ui-code-caption {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    /* Section 3: Six Protected Asset Classes + Enclave Studio Photograph */
+    .assets-layout {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: start;
+    }
+
+    .assets-list {
+      grid-column: 1 / 8;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .asset-row {
+      padding: clamp(14px, 1.45vw, 18px) clamp(16px, 1.6vw, 20px);
+      background-color: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: background-color var(--t-hover) ease;
+    }
+
+    .asset-row--alt {
+      background-color: var(--bg);
+    }
+
+    .asset-row__head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 4px 16px;
+    }
+
+    .asset-row__format {
+      font-size: var(--step-small);
+      font-weight: 500;
+      color: var(--accent);
+    }
+
+    .asset-row__body {
+      font-size: var(--step-body);
+      line-height: 1.52;
+      color: var(--ink);
+      max-width: 58ch;
+    }
+
+    .assets-media {
+      grid-column: 8 / 13;
+    }
+
+    /* Section 4: Four-Layer Pipeline + Forensic Wafer */
+    .workflow-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: start;
+    }
+
+    .workflow-visual {
+      grid-column: 1 / 6;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .nl-callout {
+      background-color: var(--bg);
+      padding: clamp(18px, 2vw, 24px);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .nl-callout__note {
+      font-size: var(--step-small);
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .layers-list {
+      grid-column: 6 / 13;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: clamp(28px, 3vw, 40px);
+    }
+
+    .layer-item {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-left: clamp(0px, 1.5vw, 20px);
+    }
+
+    .layer-item__title {
+      font-family: var(--font-display);
+      font-size: clamp(26px, 2.5vw, 34px);
+      font-weight: 300;
+      letter-spacing: -0.028em;
+      line-height: 1.05;
+      color: var(--ink);
+    }
+
+    .layer-item__desc {
+      font-size: var(--step-body);
+      line-height: 1.55;
+      color: var(--ink);
+      max-width: 54ch;
+    }
+
+    /* Section 5: Verification & Benchmark Telemetry Readout ([data-ui="benchmarks"]) */
+    [data-ui="benchmarks"] {
+      background-color: var(--surface);
+      padding: clamp(18px, 2.2vw, 28px);
+    }
+
+    [data-ui="benchmarks"] .bench-kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px 24px;
+      padding-bottom: 20px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    [data-ui="benchmarks"] .bench-kpi {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    [data-ui="benchmarks"] .bench-kpi__val {
+      font-family: var(--font-display);
+      font-size: clamp(28px, 2.6vw, 38px);
+      font-weight: 300;
+      letter-spacing: -0.03em;
+      line-height: 1;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    [data-ui="benchmarks"] .bench-kpi__val--accent {
+      color: var(--accent);
+    }
+
+    [data-ui="benchmarks"] .bench-kpi__label {
+      font-size: 13.5px;
+      line-height: 1.4;
+      color: var(--muted);
+    }
+
+    [data-ui="benchmarks"] .bench-table-wrap {
+      overflow-x: auto;
+      background-color: var(--bg);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      margin-bottom: 20px;
+    }
+
+    [data-ui="benchmarks"] table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 14.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    [data-ui="benchmarks"] table th,
+    [data-ui="benchmarks"] table td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--ui-border);
+      vertical-align: top;
+      color: var(--ink);
+    }
+
+    [data-ui="benchmarks"] table tr:last-child td {
+      border-bottom: 0;
+    }
+
+    [data-ui="benchmarks"] table th {
+      font-weight: 500;
+      color: var(--muted);
+      background-color: var(--surface);
+    }
+
+    [data-ui="benchmarks"] table th.num,
+    [data-ui="benchmarks"] table td.num {
+      text-align: right;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    [data-ui="benchmarks"] table td.pass-cell {
+      color: var(--accent);
+    }
+
+    [data-ui="benchmarks"] .sdk-strip {
+      list-style: none;
+      margin: 0 0 18px 0;
+      padding: 0 0 18px 0;
+      border-bottom: 1px solid var(--ui-border);
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px 18px;
+    }
+
+    [data-ui="benchmarks"] .sdk-chip {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    [data-ui="benchmarks"] .sdk-chip__name {
+      font-weight: 600;
+      font-size: 14px;
+      color: var(--ink);
+    }
+
+    [data-ui="benchmarks"] .sdk-chip__detail {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    [data-ui="benchmarks"] .ci-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 20px;
+    }
+
+    [data-ui="benchmarks"] .ci-row__label {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    [data-ui="benchmarks"] .ci-targets {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    [data-ui="benchmarks"] .ci-target {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      background-color: var(--bg);
+      border: 1px solid var(--ui-border);
+      border-radius: 2px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    [data-ui="benchmarks"] .ci-target__dot {
+      width: 6px;
+      height: 6px;
+      background-color: var(--accent);
+      border-radius: 1px;
+      flex-shrink: 0;
+    }
+
+    /* Section 6: Security Model & Limits */
+    .faq-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: start;
+      margin-top: clamp(28px, 3.4vw, 46px);
+    }
+
+    .faq-aside {
+      grid-column: 1 / 5;
+      background-color: var(--bg);
+      padding: clamp(20px, 2.2vw, 28px);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .faq-aside__list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: var(--step-small);
+      line-height: 1.48;
+      color: var(--muted);
+    }
+
+    .faq-list {
+      grid-column: 5 / 13;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .faq-item {
+      padding: 16px 20px;
+      background-color: var(--surface-2);
+      transition: background-color var(--t-ui) ease;
+    }
+
+    .faq-item[open] {
+      background-color: var(--bg);
+    }
+
+    .faq-item summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-size: var(--step-lead);
+      font-weight: 500;
+      line-height: 1.35;
+      color: var(--ink);
+      cursor: pointer;
+      transition: color var(--t-hover) ease;
+    }
+
+    .faq-item summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .faq-chevron {
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      color: var(--muted);
+      transition: transform var(--t-ui) var(--ease-out);
+    }
+
+    .faq-item[open] .faq-chevron {
+      transform: rotate(180deg);
+      color: var(--accent);
+    }
+
+    .faq-answer {
+      margin-top: 12px;
+      font-size: var(--step-body);
+      line-height: 1.55;
+      color: var(--ink);
+      max-width: 58ch;
+    }
+
+    /* Section 7: Close Band */
+    .close-band {
+      background-color: var(--bg);
+      padding-block: clamp(68px, 7.2vw, 112px) clamp(56px, 6vw, 88px);
+    }
+
+    .close-band__head {
+      font-size: var(--step-hero);
+      line-height: 0.95;
+      margin-bottom: clamp(28px, 3.6vw, 48px);
+    }
+
+    .close-band__foot {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: end;
+    }
+
+    .close-band__copy {
+      grid-column: 1 / 8;
+    }
+
+    .close-band__actions {
+      grid-column: 8 / 13;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+    }
+
+    /* Footer */
+    .site-footer {
+      background-color: var(--surface);
+      padding-block: clamp(36px, 4.2vw, 56px);
+    }
+
+    .footer-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px 24px;
+      margin-bottom: clamp(24px, 3.2vw, 40px);
+    }
+
+    .footer-note {
+      font-size: var(--step-small);
+      color: var(--muted);
+      max-width: 64ch;
+    }
+
+    .footer-headline-link {
+      display: inline-block;
+      font-family: var(--font-display);
+      font-size: clamp(26px, 3.8vw, 54px);
+      font-weight: 300;
+      letter-spacing: -0.03em;
+      line-height: 1.02;
+      color: var(--ink);
+      margin-bottom: clamp(28px, 3.6vw, 44px);
+      transition: color var(--t-hover) ease;
+    }
+
+    .footer-cols {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--gutter);
+      align-items: start;
+      background-color: var(--bg);
+      padding: clamp(20px, 2.4vw, 30px);
+    }
+
+    .footer-col--docs { grid-column: 1 / 6; }
+    .footer-col--siblings { grid-column: 6 / 10; }
+    .footer-col--meta { grid-column: 10 / 13; }
+
+    .footer-col__title {
+      font-family: var(--font-body);
+      font-size: var(--step-small);
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 12px;
+    }
+
+    .footer-links {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 20px;
+    }
+
+    .footer-links--stack {
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .footer-links a {
+      font-size: var(--step-small);
+      color: var(--muted);
+      text-decoration: underline;
+      text-decoration-color: transparent;
+      text-underline-offset: 0.24em;
+      transition: color var(--t-hover) ease, text-decoration-color var(--t-hover) ease;
+    }
+
+    /* Motion layer — gated by prefers-reduced-motion: no-preference */
+    @media (prefers-reduced-motion: no-preference) {
+      .js .hero [data-line] {
+        transform: translateY(108%);
+        animation: load-line 740ms var(--ease-expo) forwards;
+        animation-delay: calc(60ms + var(--i, 0) * 90ms);
+      }
+
+      .js .hero [data-load] {
+        opacity: 0;
+        transform: translateY(14px);
+        animation: load-rise 500ms var(--ease-out) forwards;
+        animation-delay: var(--d, 220ms);
+      }
+
+      .js [data-reveal] {
+        opacity: 0;
+        transform: translateY(20px);
+        transition: opacity var(--t-reveal) var(--ease-out), transform var(--t-reveal) var(--ease-expo);
+        transition-delay: var(--rd, 0ms);
+      }
+
+      .js [data-reveal].is-in {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    @keyframes load-line {
+      to { transform: none; }
+    }
+
+    @keyframes load-rise {
+      to { opacity: 1; transform: none; }
+    }
+
+    @supports (animation-timeline: view()) {
+      @media (prefers-reduced-motion: no-preference) {
+        .drift-img {
+          animation: img-drift linear both;
+          animation-timeline: view();
+          animation-range: entry 0% exit 100%;
+        }
+
+        @keyframes img-drift {
+          from { transform: scale(1.035) translateY(-1.5%); }
+          to { transform: scale(1.0) translateY(1.5%); }
+        }
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+      .js .hero [data-line],
+      .js .hero [data-load],
+      .js [data-reveal] {
+        opacity: 1 !important;
+        transform: none !important;
+      }
+    }
+
+    /* Tablet layout (<= 980px) */
+    @media (max-width: 980px) {
+      .nav-links {
+        gap: 18px;
+      }
+
+      p, .lead, .asset-row__body, .layer-item__desc, .faq-answer {
+        max-width: 74ch;
+      }
+
+      .hero__grid {
+        grid-template-columns: 1fr;
+        gap: 28px;
+      }
+
+      .hero__media img {
+        aspect-ratio: 16 / 9;
+        object-position: 82% 50%;
+      }
+
+      [data-ui="install"] .install-tabs {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      [data-ui="install"] .install-tab {
+        text-align: center;
+      }
+
+      .section-intro,
+      .assets-layout,
+      .workflow-grid,
+      .faq-grid,
+      .close-band__foot {
+        grid-template-columns: 1fr;
+      }
+
+      .section-intro__head,
+      .section-intro__copy,
+      .assets-list,
+      .assets-media,
+      .workflow-visual,
+      .layers-list,
+      .faq-aside,
+      .faq-list,
+      .close-band__copy,
+      .close-band__actions {
+        grid-column: 1 / -1;
+      }
+
+      .studio-frame--tall img {
+        aspect-ratio: 16 / 10;
+        object-position: center 42%;
+      }
+
+      .close-band__actions {
+        align-items: flex-start;
+      }
+
+      [data-ui] .ui-controls,
+      [data-ui] .ui-output {
+        grid-template-columns: 1fr;
+      }
+
+      [data-ui="benchmarks"] .bench-kpis {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      [data-ui="benchmarks"] .sdk-strip {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .footer-cols {
+        grid-template-columns: 1fr 1fr;
+      }
+
+      .footer-col--docs,
+      .footer-col--siblings,
+      .footer-col--meta {
+        grid-column: auto;
+      }
+    }
+
+    /* Mobile layout (<= 640px) — every [data-ui] kept compact (< 1.25 screens tall) */
+    @media (max-width: 640px) {
+      :root {
+        --step-body: 16px;
+        --step-lead: 18px;
+      }
+
+      .nav-links {
+        display: none;
+      }
+
+      .site-header {
+        padding-block: 14px;
+      }
+
+      .hero {
+        padding-block: 8px 40px;
+      }
+
+      .band {
+        padding-block: 44px;
+      }
+
+      .hero__grid {
+        gap: 18px;
+      }
+
+      .hero__main {
+        gap: 14px;
+      }
+
+      .hero__media img {
+        aspect-ratio: 16 / 10;
+        object-position: 84% 50%;
+      }
+
+      .hero__actions .btn,
+      .close-band__actions .btn {
+        width: 100%;
+      }
+
+      .section-intro {
+        margin-bottom: 22px;
+        gap: 12px;
+      }
+
+      /* Compact [data-ui="install"] on phone */
+      [data-ui="install"] .install-head {
+        padding: 8px 12px;
+      }
+
+      [data-ui="install"] .install-tabs {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 5px;
+        padding: 8px 10px;
+      }
+
+      [data-ui="install"] .install-tab {
+        min-height: 28px;
+        padding: 3px 4px;
+        font-size: 11.5px;
+        text-align: center;
+      }
+
+      [data-ui="install"] pre {
+        padding: 10px 12px;
+        font-size: 11.5px;
+        line-height: 1.42;
+      }
+
+      [data-ui="install"] .install-foot {
+        padding: 7px 12px;
+        font-size: 12px;
+      }
+
+      /* Compact [data-ui="compiler"] on phone */
+      [data-ui="compiler"] {
+        padding: 12px;
+      }
+
+      [data-ui] .ui-head {
+        padding-bottom: 8px;
+        margin-bottom: 10px;
+        gap: 3px;
+      }
+
+      [data-ui] .ui-title {
+        font-size: 15px;
+      }
+
+      [data-ui] .ui-meta {
+        font-size: 12px;
+      }
+
+      [data-ui] .ui-controls {
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      [data-ui] .ui-group-label {
+        font-size: 12px;
+        margin-bottom: 5px;
+      }
+
+      [data-ui] .ui-pills {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 5px;
+      }
+
+      [data-ui] .ui-pills[data-group="target"] {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      [data-ui] .ui-tab {
+        min-height: 32px;
+        padding: 4px 5px;
+        font-size: 12px;
+        text-align: center;
+      }
+
+      [data-ui] .ui-output {
+        gap: 10px;
+      }
+
+      [data-ui] .ui-boundary {
+        padding: 10px 12px;
+        gap: 8px;
+      }
+
+      [data-ui] .ui-kv {
+        gap: 6px;
+      }
+
+      [data-ui] .ui-kv-key {
+        font-size: 11.5px;
+      }
+
+      [data-ui] .ui-kv-val {
+        font-size: 12.5px;
+        line-height: 1.34;
+      }
+
+      [data-ui] .ui-release-link {
+        min-height: 28px;
+        font-size: 12.5px;
+      }
+
+      [data-ui] .ui-code-bar {
+        flex-wrap: nowrap;
+        padding: 7px 10px;
+        gap: 8px;
+      }
+
+      [data-ui] .ui-code-caption {
+        font-size: 12px;
+        line-height: 1.25;
+      }
+
+      [data-ui] .ui-copy-btn {
+        min-height: 28px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+
+      [data-ui] pre {
+        padding: 10px 12px;
+        font-size: 11.5px;
+        line-height: 1.4;
+      }
+
+      /* Compact [data-ui="benchmarks"] on phone (< 980px tall, well under 1.2x screen height) */
+      [data-ui="benchmarks"] {
+        padding: 12px;
+      }
+
+      [data-ui="benchmarks"] .bench-kpis {
+        gap: 8px 10px;
+        padding-bottom: 10px;
+        margin-bottom: 10px;
+      }
+
+      [data-ui="benchmarks"] .bench-kpi {
+        gap: 2px;
+      }
+
+      [data-ui="benchmarks"] .bench-kpi__val {
+        font-size: 22px;
+      }
+
+      [data-ui="benchmarks"] .bench-kpi__label {
+        font-size: 11.5px;
+        line-height: 1.3;
+      }
+
+      [data-ui="benchmarks"] .col-notes {
+        display: none;
+      }
+
+      [data-ui="benchmarks"] table {
+        font-size: 11.5px;
+        line-height: 1.3;
+      }
+
+      [data-ui="benchmarks"] table th,
+      [data-ui="benchmarks"] table td {
+        padding: 6px 7px;
+      }
+
+      [data-ui="benchmarks"] table td:first-child {
+        width: 46%;
+      }
+
+      [data-ui="benchmarks"] .bench-table-wrap {
+        margin-bottom: 10px;
+      }
+
+      [data-ui="benchmarks"] .sdk-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 7px 10px;
+        margin-bottom: 10px;
+        padding-bottom: 10px;
+      }
+
+      [data-ui="benchmarks"] .sdk-chip__name {
+        font-size: 12.5px;
+      }
+
+      [data-ui="benchmarks"] .sdk-chip__detail {
+        font-size: 11.5px;
+        line-height: 1.25;
+      }
+
+      [data-ui="benchmarks"] .ci-row {
+        gap: 6px;
+      }
+
+      [data-ui="benchmarks"] .ci-row__label {
+        font-size: 12px;
+      }
+
+      [data-ui="benchmarks"] .ci-targets {
+        gap: 5px;
+      }
+
+      [data-ui="benchmarks"] .ci-target {
+        padding: 2px 7px;
+        font-size: 11.5px;
+      }
+
+      .asset-row {
+        padding: 14px;
+      }
+
+      .layers-list {
+        gap: 24px;
+      }
+
+      .faq-grid {
+        margin-top: 22px;
+        gap: 18px;
+      }
+
+      .faq-item {
+        padding: 14px;
+      }
+
+      .close-band {
+        padding-block: 52px 44px;
+      }
+
+      .footer-cols {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body id="top">
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="#top">
+        <span class="brand__seal" aria-hidden="true"></span>
+        <span class="brand__name">vibe-slayer</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="nav-links">
+          <li><a class="nav-link" href="#install">Install</a></li>
+          <li><a class="nav-link" href="#assets">Assets</a></li>
+          <li><a class="nav-link" href="#benchmarks">Benchmarks</a></li>
+          <li><a class="nav-link" href="#compiler">SDKs</a></li>
+        </ul>
+      </nav>
+      <a class="btn nav-cta" href="https://github.com/HusX99/vibe-slayer/releases/tag/v2.0.0-alpha.1">Releases</a>
+    </div>
+  </header>
+
+  <main>
+    <!-- Section 1: Asymmetric Split Hero + Above-the-fold Multi-Distro Install Switcher -->
+    <section class="hero" aria-label="Vibe-Slayer overview">
+      <div class="wrap">
+        <div class="hero__grid">
+          <div class="hero__main">
+            <h1 class="hero__title">
+              <span class="line"><span data-line style="--i:0">Seal every binary</span></span>
+              <span class="line"><span data-line style="--i:1">from AI reversing</span></span>
+            </h1>
+
+            <p class="lead" data-load style="--d:220ms">
+              Zero-unsafe Rust AEAD vaults, server-side execution, and blind forensic watermarking that stop automated AI reversing across six asset classes.
+            </p>
+
+            <div class="hero__actions" data-load style="--d:300ms">
+              <a class="btn" href="#compiler">Compile command</a>
+              <a class="text-link" href="https://github.com/HusX99/vibe-slayer/releases/tag/v2.0.0-alpha.1">v2.0.0-alpha.1 binaries</a>
+            </div>
+
+            <div id="install" data-ui="install" data-load style="--d:380ms">
+              <div class="install-head">
+                <span class="install-label">
+                  <span class="install-dot" aria-hidden="true"></span>
+                  <span id="install-title">Install CLI · Linux static musl</span>
+                </span>
+                <button type="button" class="ui-copy-btn" id="copy-install-btn" aria-live="polite">Copy</button>
+              </div>
+
+              <div class="install-tabs" role="group" aria-label="Install target">
+                <button type="button" class="install-tab" data-install="musl" aria-pressed="true">Linux (musl)</button>
+                <button type="button" class="install-tab" data-install="deb" aria-pressed="false">Debian 13 (.deb)</button>
+                <button type="button" class="install-tab" data-install="rpm" aria-pressed="false">Fedora (.rpm)</button>
+                <button type="button" class="install-tab" data-install="apk" aria-pressed="false">Alpine (.apk)</button>
+                <button type="button" class="install-tab" data-install="nix" aria-pressed="false">Nix</button>
+                <button type="button" class="install-tab" data-install="cargo" aria-pressed="false">Cargo</button>
+                <button type="button" class="install-tab" data-install="windows" aria-pressed="false">Windows</button>
+                <button type="button" class="install-tab" data-install="macos" aria-pressed="false">macOS</button>
+              </div>
+
+              <pre><code id="install-code">curl -fsSL https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer-v2.0.0-alpha.1-x86_64-unknown-linux-musl.tar.gz | tar -xz
+sudo install -m 0755 vibe-slayer-*/vibe-slayer /usr/local/bin/vibe-slayer
+vibe-slayer demo</code></pre>
+
+              <div class="install-foot">
+                <span id="install-note">Static x86_64 musl ELF + vibeslayer.h · zero glibc dependency</span>
+                <span class="install-verify">SHA256SUMS.txt verified</span>
+              </div>
+            </div>
+          </div>
+
+          <figure class="hero__media" data-load style="--d:260ms">
+            <img src="site/img/hero-vault.jpg" alt="Machined matte titanium Vibe-Slayer vault cylinder with precision cyan sealing ring on dark slate" width="1376" height="768" fetchpriority="high">
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Protection Boundary & CLI/SDK Compiler ([data-ui="compiler"]) -->
+    <section id="compiler" class="band band--surface">
+      <div class="wrap">
+        <div class="section-intro">
+          <div class="section-intro__head">
+            <h2 data-reveal>Compile your exact boundary</h2>
+          </div>
+          <div class="section-intro__copy">
+            <p class="lead" data-reveal style="--rd:70ms">
+              Automated pipelines like REA, Playwright CDP rippers, Frida hooks, and LLM decompilers defeat static obfuscation in minutes. Select an asset class and runtime target to inspect the enforced boundary and copy the verified command.
+            </p>
+          </div>
+        </div>
+
+        <div data-ui="compiler" data-reveal style="--rd:100ms">
+          <div class="ui-head">
+            <span class="ui-title">Protection Boundary &amp; CLI / SDK Compiler</span>
+            <span class="ui-meta">Verified syntax · v2.0.0-alpha.1 · Zero Python runtime</span>
+          </div>
+
+          <div class="ui-controls">
+            <div>
+              <span class="ui-group-label" id="asset-group-label">Asset class</span>
+              <div class="ui-pills" role="group" aria-labelledby="asset-group-label" data-group="asset">
+                <button type="button" class="ui-tab" data-value="web" aria-pressed="true">Web App (.vsweb)</button>
+                <button type="button" class="ui-tab" data-value="ai" aria-pressed="false">AI Weights (.vsp3)</button>
+                <button type="button" class="ui-tab" data-value="native" aria-pressed="false">Native Binary / Lib</button>
+                <button type="button" class="ui-tab" data-value="wasm" aria-pressed="false">WASM Module</button>
+                <button type="button" class="ui-tab" data-value="stream3d" aria-pressed="false">3D Geometry Stream</button>
+                <button type="button" class="ui-tab" data-value="api" aria-pressed="false">API Secret</button>
+              </div>
+            </div>
+
+            <div>
+              <span class="ui-group-label" id="target-group-label">Target OS or SDK</span>
+              <div class="ui-pills" role="group" aria-labelledby="target-group-label" data-group="target">
+                <button type="button" class="ui-tab" data-value="linux" aria-pressed="true">Linux musl</button>
+                <button type="button" class="ui-tab" data-value="windows" aria-pressed="false">Windows MSVC</button>
+                <button type="button" class="ui-tab" data-value="rust" aria-pressed="false">Rust Crate</button>
+                <button type="button" class="ui-tab" data-value="c99" aria-pressed="false">C99 FFI</button>
+                <button type="button" class="ui-tab" data-value="go" aria-pressed="false">Go</button>
+                <button type="button" class="ui-tab" data-value="node" aria-pressed="false">Node.js</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ui-output">
+            <div class="ui-boundary">
+              <div class="ui-kv">
+                <div class="ui-kv-row">
+                  <span class="ui-kv-key">Automated AI / RE threat blocked</span>
+                  <span class="ui-kv-val" id="out-threat">Offline CDN scraping, static JS bundle dumps, and headless Playwright/CDP asset ripping.</span>
+                </div>
+                <div class="ui-kv-row">
+                  <span class="ui-kv-key">Enforced cryptographic boundary</span>
+                  <span class="ui-kv-val" id="out-defense">Encrypted .vsweb v2 container, fail-closed web:lease grants (HTTP 401 without valid bearer token), and pubkey-bound non-extractable ECDH P-256 WebCrypto keys.</span>
+                </div>
+                <div class="ui-kv-row">
+                  <span class="ui-kv-key">Prebuilt artifact or SDK package</span>
+                  <span class="ui-kv-val" id="out-artifact">vibe-slayer-v2.0.0-alpha.1-x86_64-unknown-linux-musl.tar.gz</span>
+                </div>
+              </div>
+              <a class="ui-release-link" id="out-release-link" href="https://github.com/HusX99/vibe-slayer/releases/tag/v2.0.0-alpha.1">
+                Download Linux musl archive (v2.0.0-alpha.1)
+              </a>
+            </div>
+
+            <div class="ui-code-pane">
+              <div class="ui-code-bar">
+                <span class="ui-code-caption" id="out-caption">Linux musl · Pack &amp; serve .vsweb v2 bundle</span>
+                <button type="button" class="ui-copy-btn" id="copy-snippet-btn" aria-live="polite">Copy command</button>
+              </div>
+              <pre><code id="out-code">openssl rand -hex 32 &gt; auth.key &amp;&amp; chmod 600 auth.key
+vibe-slayer website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
+vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 \
+  --key-file ./site.key --auth-key-file ./auth.key
+vibe-slayer token mint --key-file ./auth.key \
+  --subject buyer-42 --origin my-app --scope web:lease --ttl 300</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Six Protected Asset Classes + Enclave Rack Studio Photograph -->
+    <section id="assets" class="band band--bg">
+      <div class="wrap">
+        <div class="section-intro">
+          <div class="section-intro__head">
+            <h2 data-reveal>Six asset classes stay sealed</h2>
+          </div>
+          <div class="section-intro__copy">
+            <p class="lead" data-reveal style="--rd:70ms">
+              No single trick guards every artifact. Vibe-Slayer pairs headerless AEAD containers with server-side execution boundaries and blind traitor tracing tuned to each runtime.
+            </p>
+          </div>
+        </div>
+
+        <div class="assets-layout">
+          <ul class="assets-list">
+            <li class="asset-row" data-reveal>
+              <div class="asset-row__head">
+                <h3>Web Apps &amp; JS Bundles</h3>
+                <span class="asset-row__format">.vsweb v2 · ECDH P-256</span>
+              </div>
+              <p class="asset-row__body">
+                Eliminates plaintext static bundles on disk and CDNs. Serves authenticated .vsweb v2 leases with non-extractable WebCrypto keys and opt-in antiStealth telemetry checks.
+              </p>
+            </li>
+
+            <li class="asset-row asset-row--alt" data-reveal style="--rd:50ms">
+              <div class="asset-row__head">
+                <h3>AI Weights &amp; Datasets</h3>
+                <span class="asset-row__format">VSPK3 v2 STREAM · VSR2</span>
+              </div>
+              <p class="asset-row__body">
+                Streams multi-gigabyte .safetensors, .onnx, and .gguf models in O(1) RAM using 64-bit AEAD plus Bellare-Hoang CMT-4 commitment, with VSR2 F32 tensor watermarking while BF16 and quantized weights pass untouched.
+              </p>
+            </li>
+
+            <li class="asset-row" data-reveal style="--rd:100ms">
+              <div class="asset-row__head">
+                <h3>APIs &amp; Proprietary Logic</h3>
+                <span class="asset-row__format">definePolicy() · Node.js &gt;= 20</span>
+              </div>
+              <p class="asset-row__body">
+                Keeps formulas and margin data off the browser entirely via server-only, public-preview, and client-sealed gateway actions with strict parameter schemas, field redaction, and replay guards.
+              </p>
+            </li>
+
+            <li class="asset-row asset-row--alt" data-reveal style="--rd:150ms">
+              <div class="asset-row__head">
+                <h3>WebAssembly Modules</h3>
+                <span class="asset-row__format">.vspk · Zero plaintext \0asm</span>
+              </div>
+              <p class="asset-row__body">
+                Blocks offline wasm2wat and LLM decompilation by stripping plaintext \0asm magic bytes at rest and over the wire, unsealing ephemerally through WebCrypto at native ABI speed.
+              </p>
+            </li>
+
+            <li class="asset-row" data-reveal style="--rd:200ms">
+              <div class="asset-row__head">
+                <h3>Native, Desktop &amp; Mobile Kits</h3>
+                <span class="asset-row__format">Linux PIE · .vsasar · NDK .so</span>
+              </div>
+              <p class="asset-row__body">
+                Reference C kits bind Linux PIE + Intel CET blobs to live PF_X SHA-256 with PR_SET_DUMPABLE=0, run Ed25519 .vsasar enclaves out-of-process, and tie mobile NDK libraries to runtime APK certificates.
+              </p>
+            </li>
+
+            <li class="asset-row asset-row--alt" data-reveal style="--rd:250ms">
+              <div class="asset-row__head">
+                <h3>Interactive 3D Models</h3>
+                <span class="asset-row__format">serve-3d · Blind 64-bit MAC</span>
+              </div>
+              <p class="asset-row__body">
+                Optional glTF 2.0 server-side PBR pixel streaming keeps raw meshes, UVs, and shaders off the client, defending against WebGL buffer hooks and 3DGS sweeps with a 192-bin spherical view budget.
+              </p>
+            </li>
+          </ul>
+
+          <div class="assets-media">
+            <figure class="studio-frame studio-frame--tall" data-reveal style="--rd:100ms">
+              <div class="studio-frame__media">
+                <img class="drift-img" src="site/img/enclave-rack.jpg" alt="Milled matte titanium enclave frame with anodized black clamps and a cyan sealing collar" width="896" height="1200" loading="lazy">
+              </div>
+              <figcaption>
+                Out-of-process enclaves and server-side gateways keep master secrets outside browser DevTools, Frida hooks, and CDP inspection.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Four-Layer Pipeline + Watermark Wafer Studio Photograph -->
+    <section id="workflow" class="band band--surface">
+      <div class="wrap">
+        <div class="section-intro">
+          <div class="section-intro__head">
+            <h2 data-reveal>How it breaks vibe reversing</h2>
+          </div>
+          <div class="section-intro__copy">
+            <p class="lead" data-reveal style="--rd:70ms">
+              Four layered engineering guarantees remove plaintext from static dumps, enforce live bearer leases, move real secrets to the server, and attribute post-session leaks blind.
+            </p>
+          </div>
+        </div>
+
+        <div class="workflow-grid">
+          <div class="workflow-visual">
+            <figure class="studio-frame studio-frame--wide" data-reveal style="--rd:60ms">
+              <div class="studio-frame__media">
+                <img class="drift-img" src="site/img/watermark-wafer.jpg" alt="Overhead studio photograph of a dark etched silicon wafer showing an ice-cyan micro-lattice on black slate" width="1200" height="896" loading="lazy">
+              </div>
+              <figcaption>
+                128x128 2D-FFT sync, mid-band DCT payload, and 32-bit keyed HMAC-SHA256 survive 20% crop, 85% downscale, and JPEG Q70 recompression.
+              </figcaption>
+            </figure>
+
+            <div class="nl-callout" data-reveal style="--rd:120ms">
+              <h3>Deterministic offline NL translator</h3>
+              <p class="nl-callout__note">
+                crates/vs-nl translates plain English commands like vibe-slayer explain "protect website ./dist" or ask --dry-run "seal ./weights.safetensors" into POSIX-quoted, flag-injection-safe invocations with zero remote API calls.
+              </p>
+            </div>
+          </div>
+
+          <ol class="layers-list">
+            <li class="layer-item" data-reveal>
+              <h3 class="layer-item__title">First, seal every artifact at rest.</h3>
+              <p class="layer-item__desc">
+                VSPK3 v2 STREAM commits keys and ciphertexts via Bellare-Hoang CMT-4 over ring AES-256-GCM or ChaCha20-Poly1305 with atomic 0600 sibling staging and zero embedded keys.
+              </p>
+            </li>
+
+            <li class="layer-item" data-reveal style="--rd:80ms">
+              <h3 class="layer-item__title">Then gate access with live leases.</h3>
+              <p class="layer-item__desc">
+                Constant-time bearer token verification scopes web:lease, stream:3d, and forensics:trace access per subject and origin with jti replay tracking, failing closed with HTTP 401 when absent.
+              </p>
+            </li>
+
+            <li class="layer-item" data-reveal style="--rd:160ms">
+              <h3 class="layer-item__title">Keep true secrets off the client.</h3>
+              <p class="layer-item__desc">
+                Proprietary business logic executes inside vibeslayer-policy-kit server-only actions and 3D meshes render server-side into PBR pixel frames that browser WebGL hooks never touch.
+              </p>
+            </li>
+
+            <li class="layer-item" data-reveal style="--rd:240ms">
+              <h3 class="layer-item__title">Trace every post-capture leak blind.</h3>
+              <p class="layer-item__desc">
+                Chase soft decoding and Tardos collusion codebooks recover 64-bit session IDs and verify 32-bit keyed MACs from cropped or recompressed screenshots with zero original reference image.
+              </p>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Verification & Benchmark Telemetry Readout ([data-ui="benchmarks"]) -->
+    <section id="benchmarks" class="band band--bg">
+      <div class="wrap">
+        <div class="section-intro">
+          <div class="section-intro__head">
+            <h2 data-reveal>Verified speed and zero unsafe</h2>
+          </div>
+          <div class="section-intro__copy">
+            <p class="lead" data-reveal style="--rd:70ms">
+              Measured on Linux x86_64 release builds (v2.0.0-alpha.1). All seven Rust workspace crates enforce #![forbid(unsafe_code)], five SDKs pass polyglot parity tests, and CI covers seven OS targets.
+            </p>
+          </div>
+        </div>
+
+        <div data-ui="benchmarks" data-reveal style="--rd:90ms">
+          <div class="ui-head">
+            <span class="ui-title">Verification &amp; Benchmark Telemetry Readout</span>
+            <span class="ui-meta">Linux x86_64 · cargo test --workspace --release · ring (BoringSSL)</span>
+          </div>
+
+          <div class="bench-kpis">
+            <div class="bench-kpi">
+              <span class="bench-kpi__val bench-kpi__val--accent">2,106 MiB/s</span>
+              <span class="bench-kpi__label">ring AEAD STREAM unseal in O(1) RAM (1.3x faster than openssl ctr)</span>
+            </div>
+            <div class="bench-kpi">
+              <span class="bench-kpi__val">0 unsafe</span>
+              <span class="bench-kpi__label">#![forbid(unsafe_code)] enforced across all 7 Rust workspace crates</span>
+            </div>
+            <div class="bench-kpi">
+              <span class="bench-kpi__val">5 / 5 SDKs</span>
+              <span class="bench-kpi__label">Rust, C99, Go, Node Suite &amp; Policy Kit polyglot parity green</span>
+            </div>
+            <div class="bench-kpi">
+              <span class="bench-kpi__val">64-bit MAC</span>
+              <span class="bench-kpi__label">41.0 dB PSNR blind forensic watermark verified in 5.91 ms</span>
+            </div>
+          </div>
+
+          <div class="bench-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Measured workload (v2.0.0-alpha.1)</th>
+                  <th scope="col" class="num">Throughput</th>
+                  <th scope="col" class="num">Footprint</th>
+                  <th scope="col" class="col-notes">Verified property</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>VSPK3 v2 Seal (256 MiB, chacha20)</td>
+                  <td class="num">1,856–2,085 MiB/s</td>
+                  <td class="num">12.82 MiB</td>
+                  <td class="col-notes">Full AEAD + CMT-4 in O(1) RAM via ring (122.8–137.9 ms)</td>
+                </tr>
+                <tr>
+                  <td>VSPK3 v2 Unseal (256 MiB, chacha20)</td>
+                  <td class="num">1,991–2,106 MiB/s</td>
+                  <td class="num">13.12 MiB</td>
+                  <td class="col-notes">66,656 B atomic lookahead + fsync; beats openssl ctr (1,512 MiB/s)</td>
+                </tr>
+                <tr>
+                  <td>Built-in demo (STREAM + Blind WM)</td>
+                  <td class="num">5.91 ms</td>
+                  <td class="num">41.0 dB</td>
+                  <td class="col-notes">64-bit payload + 32-bit keyed HMAC-SHA256 verified blind</td>
+                </tr>
+                <tr>
+                  <td>Watermark torture (crop, scale, Q70)</td>
+                  <td class="num">0.50 s</td>
+                  <td class="num pass-cell">PASS</td>
+                  <td class="col-notes">128x128 2D-FFT sync + mid-band DCT + Chase soft decoding</td>
+                </tr>
+                <tr>
+                  <td>Async vs-server (200 keep-alive)</td>
+                  <td class="num">0.08 s</td>
+                  <td class="num pass-cell">PASS</td>
+                  <td class="col-notes">Feature-split Tokio/Axum server with bounded backpressure</td>
+                </tr>
+                <tr>
+                  <td>vs-3d PBR + anti-3DGS + Q70 trace</td>
+                  <td class="num">0.10 s</td>
+                  <td class="num pass-cell">PASS</td>
+                  <td class="col-notes">Server-side glTF 2.0 renderer + 192-bin spherical view budget</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <ul class="sdk-strip">
+            <li class="sdk-chip">
+              <span class="sdk-chip__name">Rust Workspace</span>
+              <span class="sdk-chip__detail">ring AES-256-GCM &amp; ChaCha20</span>
+            </li>
+            <li class="sdk-chip">
+              <span class="sdk-chip__name">C99 Shared Lib</span>
+              <span class="sdk-chip__detail">libvibeslayer.so / .dylib / .dll</span>
+            </li>
+            <li class="sdk-chip">
+              <span class="sdk-chip__name">Go SDK (stdlib)</span>
+              <span class="sdk-chip__detail">Zero cgo · AES-256-GCM parity</span>
+            </li>
+            <li class="sdk-chip">
+              <span class="sdk-chip__name">Node Suite (&gt;= 20)</span>
+              <span class="sdk-chip__detail">7 engines · Built-ins only</span>
+            </li>
+            <li class="sdk-chip">
+              <span class="sdk-chip__name">Policy Kit (&gt;= 20)</span>
+              <span class="sdk-chip__detail">server-only + antiStealth</span>
+            </li>
+          </ul>
+
+          <div class="ci-row">
+            <span class="ci-row__label">Multi-distro CI &amp; release verification</span>
+            <ul class="ci-targets">
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Debian 13</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Ubuntu 24.04</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Fedora 42</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Rocky 9</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Alpine 3.21</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>Windows 2025</li>
+              <li class="ci-target"><span class="ci-target__dot" aria-hidden="true"></span>macOS 15</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Honest Limits & Threat Boundaries -->
+    <section id="security" class="band band--surface">
+      <div class="wrap">
+        <h2 data-reveal>Honest limits and boundaries</h2>
+
+        <div class="faq-grid">
+          <aside class="faq-aside" data-reveal style="--rd:60ms">
+            <h3>Release v2.0.0-alpha.1</h3>
+            <p>
+              Prebuilt packages ship with SHA256SUMS.txt on GitHub Releases alongside the C99 header and hardened shared libraries:
+            </p>
+            <ul class="faq-aside__list">
+              <li>Linux static musl (.tar.gz)</li>
+              <li>Debian 13 / Ubuntu (.deb)</li>
+              <li>Fedora 42 / Rocky 9 (.rpm)</li>
+              <li>Alpine 3.21 (.apk)</li>
+              <li>Windows MSVC (.zip) &amp; macOS arm64 (.tar.gz)</li>
+            </ul>
+            <a class="text-link" href="https://github.com/HusX99/vibe-slayer/blob/main/SECURITY.md">Read SECURITY.md</a>
+          </aside>
+
+          <div class="faq-list">
+            <details class="faq-item" open data-reveal style="--rd:80ms">
+              <summary>
+                <span>What does Vibe-Slayer stop compared to static obfuscators?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                Static JS and binary obfuscators ship plaintext logic that AI agents decompile offline. Vibe-Slayer ships ciphertext with no embedded keys, gates access behind fail-closed scoped bearer grants, keeps true secrets on the server via definePolicy() and serve-3d, and embeds blind watermarks for leak attribution.
+              </p>
+            </details>
+
+            <details class="faq-item" data-reveal style="--rd:120ms">
+              <summary>
+                <span>What is the irreducible live-client boundary?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                Any JS, WASM, or unsealed buffer executing inside a browser or host fully controlled by an authorized attacker (custom Chromium inspecting V8 RAM, WebAssembly.Module hooks, or root Frida) can be captured while live. Keep true secrets strictly server-side and rely on per-session forensic watermarking for attribution.
+              </p>
+            </details>
+
+            <details class="faq-item" data-reveal style="--rd:160ms">
+              <summary>
+                <span>Which cryptographic backends are audited versus in-tree?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                All Rust crates run on audited ring (BoringSSL constant-time assembly) with #![forbid(unsafe_code)], Node packages use OpenSSL and WebCrypto, and Go VSPK3 v2 uses stdlib crypto/aes and crypto/cipher. The C99 SDK, native C reference kits, and Go legacy v1 ChaCha20 path use in-tree code, and higher-level wire formats have not yet undergone a third-party external audit.
+              </p>
+            </details>
+
+            <details class="faq-item" data-reveal style="--rd:200ms">
+              <summary>
+                <span>Can .vsweb v2 bundles serve public SEO or SSR pages?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                No. .vsweb v2 is built for authenticated applications and gated asset bundles rather than search-indexed marketing pages. The /__vibeslayer/lease endpoint fails closed with HTTP 401 unless valid web:lease bearer tokens are provided or --allow-anonymous-public-site is explicitly passed.
+              </p>
+            </details>
+
+            <details class="faq-item" data-reveal style="--rd:240ms">
+              <summary>
+                <span>How does cross-language VSPK3 v2 wire parity work?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                Rust vs-vault seals and unseals both AES-256-GCM and ChaCha20-Poly1305 streams. Go seals and unseals AES-256-GCM bit-for-bit with Rust using Go stdlib only, and C99 libvibeslayer unseals ChaCha20-Poly1305 multi-terabyte files in constant ~132 KiB RAM via vs_unseal_vspk3_v2_chacha20_file.
+              </p>
+            </details>
+
+            <details class="faq-item" data-reveal style="--rd:280ms">
+              <summary>
+                <span>Does Vibe-Slayer require Python or third-party Node packages?</span>
+                <svg class="faq-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M4 7.5L10 13.5L16 7.5" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                Zero Python is required anywhere in Vibe-Slayer v2. Both Node.js packages (vibeslayer-suite and vibeslayer-policy-kit) run on Node.js 20+ built-in modules only, Go uses only the standard library, and the Rust CLI compiles into a standalone native binary.
+              </p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 7: Close Band -->
+    <section id="releases" class="close-band">
+      <div class="wrap">
+        <h2 class="close-band__head" data-reveal>
+          Ship sealed assets.<br>Trace every leak.
+        </h2>
+        <div class="close-band__foot">
+          <p class="lead close-band__copy" data-reveal style="--rd:80ms">
+            Install prebuilt Linux packages, Windows MSVC, or macOS Apple Silicon archives for v2.0.0-alpha.1, or compile the zero-unsafe Rust workspace and C99 shared library directly from source.
+          </p>
+          <div class="close-band__actions" data-reveal style="--rd:140ms">
+            <a class="btn" href="https://github.com/HusX99/vibe-slayer/releases/tag/v2.0.0-alpha.1">Download v2.0.0-alpha.1</a>
+            <a class="text-link" href="https://github.com/HusX99/vibe-slayer">Inspect source on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-top">
+        <p class="footer-note">
+          Vibe-Slayer v2.0.0-alpha.1 · #![forbid(unsafe_code)] Rust workspace + C99, Go, and Node.js (&gt;= 20) SDKs · MIT License
+        </p>
+        <a class="text-link" href="#top">Back to top</a>
+      </div>
+
+      <a class="footer-headline-link" href="https://github.com/HusX99/vibe-slayer" data-reveal>
+        github.com/<wbr>HusX99/vibe-slayer
+      </a>
+
+      <div class="footer-cols" data-reveal style="--rd:80ms">
+        <div class="footer-col--docs">
+          <div class="footer-col__title">Repository &amp; Documentation</div>
+          <ul class="footer-links">
+            <li><a href="https://github.com/HusX99/vibe-slayer">GitHub Repository</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/releases/tag/v2.0.0-alpha.1">Latest Releases</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/blob/main/SECURITY.md">Security Policy</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/blob/main/docs/vision-and-benchmarks.md">Vision &amp; Benchmarks</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/blob/main/docs/getting-started-beginners.md">Beginner's Guide</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/blob/main/docs/native-binaries-and-sdks.md">Native SDKs</a></li>
+            <li><a href="https://github.com/HusX99/vibe-slayer/blob/main/docs/3d-shield-and-stream.md">3D Shield &amp; Stream</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col--siblings">
+          <div class="footer-col__title">Related Security Tools</div>
+          <ul class="footer-links footer-links--stack">
+            <li><a href="https://github.com/HusX99/proxysnare">ProxySnare · Intercepting HTTP proxy &amp; repeater guard</a></li>
+            <li><a href="https://github.com/HusX99/veilbreak">VeilBreak · Anti-detect browser integrity SDK</a></li>
+            <li><a href="https://github.com/HusX99/crushgrid">CrushGrid · Grid-layer defense &amp; stress hardening</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col--meta">
+          <div class="footer-col__title">Release Line</div>
+          <p class="footer-note">
+            v2.0.0-alpha.1<br>
+            MIT License · HusX99<br>
+            Zero Python · Audited ring core
+          </p>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      /* 1. Above-the-fold Multi-Distro Terminal Install Switcher */
+      const INSTALL_TARGETS = {
+        musl: {
+          title: 'Install CLI · Linux static musl',
+          note: 'Static x86_64 musl ELF + vibeslayer.h · zero glibc dependency',
+          code: `curl -fsSL https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer-v2.0.0-alpha.1-x86_64-unknown-linux-musl.tar.gz | tar -xz
+sudo install -m 0755 vibe-slayer-*/vibe-slayer /usr/local/bin/vibe-slayer
+vibe-slayer demo`,
+        },
+        deb: {
+          title: 'Install CLI · Debian 13 / Ubuntu (.deb)',
+          note: 'Installs /usr/bin/vibe-slayer and /usr/include/vibeslayer.h via nfpm',
+          code: `curl -fsSLO https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer_2.0.0.alpha.1_amd64.deb
+sudo apt install ./vibe-slayer_2.0.0.alpha.1_amd64.deb
+vibe-slayer demo`,
+        },
+        rpm: {
+          title: 'Install CLI · Fedora 42 / Rocky 9 (.rpm)',
+          note: 'Installs /usr/bin/vibe-slayer and /usr/include/vibeslayer.h via dnf',
+          code: `sudo dnf install -y https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer-2.0.0.alpha.1-1.x86_64.rpm
+vibe-slayer demo`,
+        },
+        apk: {
+          title: 'Install CLI · Alpine 3.21 (.apk)',
+          note: 'Static musl ELF package native to Alpine Linux containers',
+          code: `curl -fsSLO https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer_2.0.0_alpha1_x86_64.apk
+apk add --allow-untrusted ./vibe-slayer_2.0.0_alpha1_x86_64.apk
+vibe-slayer demo`,
+        },
+        nix: {
+          title: 'Install CLI · Nix Flake',
+          note: 'Reproducible flake package straight from HusX99/vibe-slayer',
+          code: `nix profile install github:HusX99/vibe-slayer
+vibe-slayer demo`,
+        },
+        cargo: {
+          title: 'Install CLI · Cargo / cargo-binstall',
+          note: 'Prebuilt binary via cargo-binstall or locked Rust workspace build',
+          code: `cargo binstall vibeslayer-core
+# Or compile locked from source:
+cargo install --git https://github.com/HusX99/vibe-slayer --locked --bin vibe-slayer`,
+        },
+        windows: {
+          title: 'Install CLI · Windows MSVC (.zip)',
+          note: 'Includes vibe-slayer.exe, libvibeslayer.dll, and vibeslayer.h',
+          code: `irm https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer-v2.0.0-alpha.1-x86_64-pc-windows-msvc.zip -OutFile vs.zip
+Expand-Archive vs.zip -DestinationPath .\\vibe-slayer -Force
+.\\vibe-slayer\\vibe-slayer-*\\vibe-slayer.exe demo`,
+        },
+        macos: {
+          title: 'Install CLI · macOS 15 arm64 (.tar.gz)',
+          note: 'Includes arm64 vibe-slayer, libvibeslayer.dylib, and vibeslayer.h',
+          code: `curl -fsSL https://github.com/HusX99/vibe-slayer/releases/download/v2.0.0-alpha.1/vibe-slayer-v2.0.0-alpha.1-aarch64-apple-darwin.tar.gz | tar -xz
+sudo install -m 0755 vibe-slayer-*/vibe-slayer /usr/local/bin/vibe-slayer
+vibe-slayer demo`,
+        },
+      };
+
+      const installRoot = document.querySelector('[data-ui="install"]');
+      if (installRoot) {
+        const elTitle = document.getElementById('install-title');
+        const elCode = document.getElementById('install-code');
+        const elNote = document.getElementById('install-note');
+        const copyInstallBtn = document.getElementById('copy-install-btn');
+        const tabs = installRoot.querySelectorAll('.install-tab');
+
+        tabs.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const spec = INSTALL_TARGETS[btn.dataset.install];
+            if (!spec) return;
+            tabs.forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+            elTitle.textContent = spec.title;
+            elCode.textContent = spec.code;
+            elNote.textContent = spec.note;
+            copyInstallBtn.textContent = 'Copy';
+          });
+        });
+
+        copyInstallBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(elCode.textContent || '');
+            copyInstallBtn.textContent = 'Copied';
+          } catch {
+            copyInstallBtn.textContent = 'Ready';
+          }
+          setTimeout(() => { copyInstallBtn.textContent = 'Copy'; }, 1800);
+        });
+      }
+
+      /* 2. Interactive Protection Boundary & CLI/SDK Compiler */
+      const ASSETS = {
+        web: {
+          threat: 'Offline CDN scraping, static JS bundle dumps, and headless Playwright/CDP asset ripping.',
+          defense: 'Encrypted .vsweb v2 container, fail-closed web:lease grants (HTTP 401 without valid bearer token), and pubkey-bound non-extractable ECDH P-256 WebCrypto keys.',
+        },
+        ai: {
+          threat: 'Direct .safetensors, .onnx, and .gguf weight theft, bulk CDN mirroring, and unattributed model redistribution.',
+          defense: '64-bit VSPK3 v2 STREAM AEAD + Bellare-Hoang CMT-4 vaults in O(1) RAM past 4 GiB, plus VSR2 chunked F32 tensor watermarking.',
+        },
+        native: {
+          threat: 'Offline .rodata, ASAR, and APK extraction, renderer DevTools inspection, LD_PRELOAD injection, and naive repackaging.',
+          defense: 'Linux PIE + Intel CET template bound to live PF_X SHA-256 with PR_SET_DUMPABLE=0, Ed25519 .vsasar C enclave sidecar, and APK cert-bound NDK .so.',
+        },
+        wasm: {
+          threat: 'Static \\0asm magic byte scraping, offline wasm2wat disassembly, and automated LLM logic reconstruction.',
+          defense: 'Headerless .vspk encrypted delivery (zero plaintext \\0asm bytes on disk or wire) with ephemeral WebCrypto unsealing at native ABI speed.',
+        },
+        stream3d: {
+          threat: 'WebGL gl.bufferData hooks, Transform Feedback vertex dumps, and 3DGS photogrammetry camera sweeps.',
+          defense: 'Server-side glTF 2.0 PBR pixel streaming (meshes, UVs, and shaders stay off-client), anti-3DGS perturbation, 192-bin view budget, and blind 64-bit MAC tracing.',
+        },
+        api: {
+          threat: 'Automated script replay, client-side formula extraction, schema probing, and stealth browser scraping.',
+          defense: 'Source-configured definePolicy() gateway (server-only, public-preview, client-sealed), strict typed param schemas, field redaction, and antiStealth guards.',
+        },
+      };
+
+      const ARTIFACTS = {
+        linux: {
+          pkg: 'vibe-slayer-v2.0.0-alpha.1-x86_64-unknown-linux-musl.tar.gz',
+          cta: 'Download Linux musl archive (v2.0.0-alpha.1)',
+        },
+        windows: {
+          pkg: 'vibe-slayer-v2.0.0-alpha.1-x86_64-pc-windows-msvc.zip',
+          cta: 'Download Windows MSVC archive (v2.0.0-alpha.1)',
+        },
+        rust: {
+          pkg: 'crates/vs-vault + crates/vs-crypto (Cargo workspace)',
+          cta: 'Inspect Rust crates on GitHub Releases',
+        },
+        c99: {
+          pkg: 'libvibeslayer.{so,dylib,dll} + vibeslayer.h',
+          cta: 'Download C99 shared library & header (v2.0.0-alpha.1)',
+        },
+        go: {
+          pkg: 'vibeslayer-native-core/sdk_go (Go stdlib, zero cgo)',
+          cta: 'Download v2.0.0-alpha.1 release archive',
+        },
+        node: {
+          pkg: 'vibeslayer-suite + vibeslayer-policy-kit (Node.js >= 20)',
+          cta: 'Download v2.0.0-alpha.1 release archive',
+        },
+      };
+
+      function compileSnippet(asset, target) {
+        if (target === 'linux') {
+          const map = {
+            web: {
+              caption: 'Linux musl · Pack & serve .vsweb v2 bundle',
+              code: `openssl rand -hex 32 > auth.key && chmod 600 auth.key
+vibe-slayer website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
+vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 \\
+  --key-file ./site.key --auth-key-file ./auth.key
+vibe-slayer token mint --key-file ./auth.key \\
+  --subject buyer-42 --origin my-app --scope web:lease --ttl 300`,
+            },
+            ai: {
+              caption: 'Linux musl · Seal & verify >4 GiB AI weights in O(1) RAM',
+              code: `openssl rand -hex 32 > vault.key && chmod 600 vault.key
+vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 \\
+  --key-file ./vault.key --asset-id llama-7b
+vibe-slayer vault inspect ./weights.vsp3 --key-file ./vault.key --asset-id llama-7b
+vibe-slayer vault unseal ./weights.vsp3 -o ./weights.restored \\
+  --key-file ./vault.key --asset-id llama-7b`,
+            },
+            native: {
+              caption: 'Linux musl · Seal native ruleset & scan repository secrets',
+              code: `vibe-slayer scan ./my-repo
+vibe-slayer vault seal ./enclave-rules.bin -o ./enclave-rules.vsp3 \\
+  --key-file ./vault.key --asset-id native-rules --cipher chacha20
+vibe-slayer demo`,
+            },
+            wasm: {
+              caption: 'Linux musl · Seal .wasm module without plaintext \\0asm header',
+              code: `openssl rand -hex 32 > vault.key && chmod 600 vault.key
+vibe-slayer vault seal ./kernel.wasm -o ./kernel.vsp3 \\
+  --key-file ./vault.key --asset-id wasm-kernel-v1
+vibe-slayer vault inspect ./kernel.vsp3 --key-file ./vault.key --asset-id wasm-kernel-v1`,
+            },
+            stream3d: {
+              caption: 'Linux musl · Server-side 3D PBR pixel stream & blind leak trace',
+              code: `vibe-slayer serve-3d ./models-dir --bind 127.0.0.1:8790 \\
+  --key-file ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example.com
+vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key`,
+            },
+            api: {
+              caption: 'Linux musl · Scan secrets & mint scoped bearer grant',
+              code: `vibe-slayer scan ./my-repo
+vibe-slayer vault seal ./.env.prod -o ./env.vsp3 \\
+  --key-file ./vault.key --asset-id api-secrets-prod
+vibe-slayer token mint --key-file ./auth.key \\
+  --subject svc-billing --origin api-prod --scope web:lease --ttl 300`,
+            },
+          };
+          return map[asset];
+        }
+
+        if (target === 'windows') {
+          const map = {
+            web: {
+              caption: 'Windows MSVC · Pack & serve .vsweb v2 bundle',
+              code: `.\\vibe-slayer.exe website .\\dist --out .\\site.vsweb --site-id my-app --key-out .\\site.key
+.\\vibe-slayer.exe serve .\\site.vsweb --bind 127.0.0.1:8080 ^
+  --key-file .\\site.key --auth-key-file .\\auth.key
+.\\vibe-slayer.exe token mint --key-file .\\auth.key ^
+  --subject buyer-42 --origin my-app --scope web:lease --ttl 300`,
+            },
+            ai: {
+              caption: 'Windows MSVC · Seal & inspect AI weights with VSPK3 v2 STREAM',
+              code: `.\\vibe-slayer.exe vault seal .\\weights.safetensors -o .\\weights.vsp3 ^
+  --key-file .\\vault.key --asset-id llama-7b --cipher chacha20
+.\\vibe-slayer.exe vault inspect .\\weights.vsp3 ^
+  --key-file .\\vault.key --asset-id llama-7b`,
+            },
+            native: {
+              caption: 'Windows MSVC · Seal native payload & verify built-in demo',
+              code: `.\\vibe-slayer.exe demo
+.\\vibe-slayer.exe vault seal .\\rules.bin -o .\\rules.vsp3 ^
+  --key-file .\\vault.key --asset-id desktop-enclave --cipher chacha20`,
+            },
+            wasm: {
+              caption: 'Windows MSVC · Seal WebAssembly module into headerless vault',
+              code: `.\\vibe-slayer.exe vault seal .\\kernel.wasm -o .\\kernel.vsp3 ^
+  --key-file .\\vault.key --asset-id wasm-kernel-v1
+.\\vibe-slayer.exe vault unseal .\\kernel.vsp3 -o .\\kernel.restored.wasm ^
+  --key-file .\\vault.key --asset-id wasm-kernel-v1`,
+            },
+            stream3d: {
+              caption: 'Windows MSVC · Run 3D PBR pixel streamer & forensic tracer',
+              code: `.\\vibe-slayer.exe serve-3d .\\models-dir --bind 127.0.0.1:8790 ^
+  --key-file .\\wm.key --auth-key-file .\\auth.key --allow-origin https://app.example.com
+.\\vibe-slayer.exe trace-3d --image .\\leaked.png --key-file .\\wm.key`,
+            },
+            api: {
+              caption: 'Windows MSVC · Scan secrets & offline NL CLI translation',
+              code: `.\\vibe-slayer.exe scan .\\my-repo
+.\\vibe-slayer.exe explain "seal .\\api-config.json"
+.\\vibe-slayer.exe vault seal .\\api-config.json -o .\\api-config.vsp3 ^
+  --key-file .\\vault.key --asset-id api-config-prod`,
+            },
+          };
+          return map[asset];
+        }
+
+        if (target === 'rust') {
+          const assetIds = {
+            web: ['web-bundle', 'app-dist-v2'],
+            ai: ['ai-weights', 'llama-7b'],
+            native: ['native-core', 'enclave-rules-v1'],
+            wasm: ['wasm-runtime', 'kernel-wasm-v1'],
+            stream3d: ['spatial-3d', 'hero-mesh-v1'],
+            api: ['billing', 'pricing-rules-v1'],
+          };
+          const [domain, id] = assetIds[asset];
+          return {
+            caption: 'Rust Crate (crates/vs-vault) · #![forbid(unsafe_code)] ring AEAD STREAM',
+            code: `use std::io::Cursor;
+use vs_crypto::{AeadAlg, SecretKey32};
+use vs_vault::{seal_vspk3_v2_stream, unseal_vspk3_v2_stream};
+
+let mut sealed = Vec::new();
+seal_vspk3_v2_stream(&master_key, AeadAlg::Aes256Gcm, "${domain}", "${id}", "prod",
+    Cursor::new(plaintext), &mut sealed)?;
+let mut opened = Vec::new();
+unseal_vspk3_v2_stream(&master_key, AeadAlg::Aes256Gcm, "${domain}", "${id}", "prod",
+    Cursor::new(&sealed), &mut opened)?;`,
+          };
+        }
+
+        if (target === 'c99') {
+          const assetIds = {
+            web: ['web-bundle', 'app-dist-v2', 'dist.vsp3'],
+            ai: ['ai-weights', 'llama-7b', 'weights.vsp3'],
+            native: ['native-core', 'enclave-rules-v1', 'rules.vsp3'],
+            wasm: ['wasm-runtime', 'kernel-wasm-v1', 'kernel.vsp3'],
+            stream3d: ['spatial-3d', 'hero-mesh-v1', 'mesh.vsp3'],
+            api: ['billing', 'pricing-rules-v1', 'policy.vsp3'],
+          };
+          const [domain, id, file] = assetIds[asset];
+          return {
+            caption: 'C99 FFI (vibeslayer.h) · Constant ~132 KiB RAM ChaCha20-Poly1305 unseal',
+            code: `#include <stdint.h>
+#include "vibeslayer.h"
+
+int64_t load_sealed_asset(const uint8_t master_key[32]) {
+    vs_harden_process(); /* Sets PR_SET_DUMPABLE=0 on Linux */
+    return vs_unseal_vspk3_v2_chacha20_file(
+        master_key, "${domain}", "${id}", "prod",
+        "./${file}", "./${file}.out"
+    );
+}`,
+          };
+        }
+
+        if (target === 'go') {
+          const assetIds = {
+            web: ['web-bundle', 'app-dist-v2'],
+            ai: ['ai-weights', 'llama-7b'],
+            native: ['native-core', 'enclave-rules-v1'],
+            wasm: ['wasm-runtime', 'kernel-wasm-v1'],
+            stream3d: ['spatial-3d', 'hero-mesh-v1'],
+            api: ['billing', 'pricing-rules-v1'],
+          };
+          const [domain, id] = assetIds[asset];
+          return {
+            caption: 'Go SDK (sdk_go/vibeslayer.go) · Zero cgo AES-256-GCM wire parity',
+            code: `var sealed, opened bytes.Buffer
+_, err := vibeslayer.SealVspk3V2Stream(
+    masterKey32, "${domain}", "${id}", "prod",
+    bytes.NewReader(plaintext), &sealed,
+)
+_, err = vibeslayer.UnsealVspk3V2Stream(
+    masterKey32, "${domain}", "${id}", "prod",
+    &sealed, &opened,
+)`,
+          };
+        }
+
+        const nodeMap = {
+          api: {
+            caption: 'Node.js (>= 20) · vibeslayer-policy-kit server-only API gateway',
+            code: `const { definePolicy, createGateway } = require("./vibeslayer-policy-kit");
+
+const policy = definePolicy({
+  enabled: true,
+  signingSecret: process.env.POLICY_SECRET,
+  actions: {
+    "pricing.evaluate": {
+      mode: "server-only",
+      requiredScopes: ["pricing:quote"],
+      redactFields: ["costBasisUsd"],
+      params: { seats: { type: "int", min: 1, max: 5000 } },
+      handler: async ({ params }) => ({ quoteUsd: params.seats * 49, costBasisUsd: params.seats * 12 }),
+    },
+  },
+});
+const gateway = createGateway(policy);`,
+          },
+          web: {
+            caption: 'Node.js (>= 20) · vibeslayer-suite/web ephemeral ECDH P-256 session',
+            code: `const { webProduct } = require("./vibeslayer-suite");
+
+const sealed = webProduct.sealWebAsset(bundleBytes, { assetId: "app-v2", origin: "https://app.example.com" });
+const session = webProduct.createBrowserEphemeralSession({ assetId: "app-v2", origin: "https://app.example.com" });`,
+          },
+          ai: {
+            caption: 'Node.js (>= 20) · vibeslayer-suite VSR2 chunked O(1) AI weight vault',
+            code: `const { dataAiProduct } = require("./vibeslayer-suite");
+
+const sealedWeights = dataAiProduct.sealWeightTensor(fp32Buffer, {
+  assetId: "model-v2",
+  leaseId: "tenant-42",
+});`,
+          },
+          wasm: {
+            caption: 'Node.js (>= 20) · vibeslayer-suite/wasm headerless WebAssembly seal',
+            code: `const { wasmProduct } = require("./vibeslayer-suite");
+
+const sealedWasm = wasmProduct.sealWasmModule(wasmBytes, {
+  assetId: "kernel-wasm-v1",
+  origin: "https://app.example.com",
+});`,
+          },
+          native: {
+            caption: 'Node.js (>= 20) · vibeslayer-suite Native/Desktop/Mobile reference kit',
+            code: `const { desktopProduct } = require("./vibeslayer-suite");
+
+const enclaveBundle = desktopProduct.sealAsarRules(rulesBuffer, { assetId: "desktop-rules" });`,
+          },
+          stream3d: {
+            caption: 'Node.js (>= 20) · vibeslayer-suite/spatial3d cooked SNORM + 1024-chip watermark',
+            code: `const { spatial3dProduct } = require("./vibeslayer-suite");
+
+const sealedMesh = spatial3dProduct.sealSpatialModel(glbBuffer, {
+  assetId: "sku-404",
+  leaseId: "buyer-42",
+});`,
+          },
+        };
+        return nodeMap[asset];
+      }
+
+      const compilerRoot = document.querySelector('[data-ui="compiler"]');
+      if (compilerRoot) {
+        const state = { asset: 'web', target: 'linux' };
+        const elThreat = document.getElementById('out-threat');
+        const elDefense = document.getElementById('out-defense');
+        const elArtifact = document.getElementById('out-artifact');
+        const elReleaseLink = document.getElementById('out-release-link');
+        const elCaption = document.getElementById('out-caption');
+        const elCode = document.getElementById('out-code');
+        const copyBtn = document.getElementById('copy-snippet-btn');
+
+        const render = () => {
+          const info = ASSETS[state.asset];
+          const artifact = ARTIFACTS[state.target];
+          const compiled = compileSnippet(state.asset, state.target);
+          elThreat.textContent = info.threat;
+          elDefense.textContent = info.defense;
+          elArtifact.textContent = artifact.pkg;
+          elReleaseLink.textContent = artifact.cta;
+          elCaption.textContent = compiled.caption;
+          elCode.textContent = compiled.code;
+          copyBtn.textContent = 'Copy command';
+        };
+
+        compilerRoot.querySelectorAll('.ui-pills').forEach((group) => {
+          const kind = group.dataset.group;
+          group.querySelectorAll('.ui-tab').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              state[kind] = btn.dataset.value;
+              group.querySelectorAll('.ui-tab').forEach((b) => {
+                b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+              });
+              render();
+            });
+          });
+        });
+
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(elCode.textContent || '');
+            copyBtn.textContent = 'Copied';
+          } catch {
+            copyBtn.textContent = 'Ready';
+          }
+          setTimeout(() => { copyBtn.textContent = 'Copy command'; }, 1800);
+        });
+      }
+
+      /* 3. Scroll Reveal Observer */
+      const reveals = document.querySelectorAll('[data-reveal]');
+      if (reveals.length) {
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (reduced || !('IntersectionObserver' in window)) {
+          reveals.forEach((el) => el.classList.add('is-in'));
+        } else {
+          const io = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('is-in');
+                io.unobserve(entry.target);
+              }
+            }
+          }, { rootMargin: '0px 0px -6% 0px', threshold: 0.05 });
+          reveals.forEach((el) => io.observe(el));
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
