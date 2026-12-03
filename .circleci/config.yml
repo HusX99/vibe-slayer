@@ -70,7 +70,9 @@ jobs:
               )
             done
             ./node_modules/.bin/tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target ES2022 --types node vibeslayer-suite/src/index.d.ts vibeslayer-policy-kit/src/index.d.ts
-            ./node_modules/.bin/tsc --noEmit --strict --module esnext --moduleResolution bundler --target ES2022 --lib ES2022,DOM --types [] vibeslayer-suite/src/client/web-client.d.ts vibeslayer-suite/src/client/wasm-client.d.ts
+            printf '%s\n' '{"compilerOptions":{"strict":true,"noEmit":true,"module":"ESNext","moduleResolution":"Bundler","target":"ES2022","lib":["ES2022","DOM"],"types":[]},"files":["vibeslayer-suite/src/client/web-client.d.ts","vibeslayer-suite/src/client/wasm-client.d.ts"]}' > .tsconfig.dom.json
+            ./node_modules/.bin/tsc -p .tsconfig.dom.json
+            rm -f .tsconfig.dom.json
 
       - run:
           name: 6. Build & Smoke-Test Standalone Linux + Windows Release Binaries
