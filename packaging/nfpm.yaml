@@ -1,0 +1,36 @@
+name: "vibe-slayer"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+version_schema: "semver"
+section: "utils"
+priority: "optional"
+maintainer: "Houssem eddine Benazzi <HUSMUS9999@users.noreply.github.com>"
+description: |
+  Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing
+  Vibe-Slayer defends proprietary software assets with VSPK3 v2 STREAM AEAD + CMT-4 vaults,
+  authenticated .vsweb v2 web bundles, server-side 3D pixel streaming, and blind forensic
+  watermarking. Packaged as a statically linked musl ELF binary with the C99 FFI header.
+vendor: "HusX99"
+homepage: "https://github.com/HusX99/vibe-slayer"
+license: "MIT"
+contents:
+  - src: "${BIN_PATH}"
+    dst: "/usr/bin/vibe-slayer"
+    file_info:
+      mode: 0755
+  - src: "vibeslayer-native-core/sdk_c/vibeslayer.h"
+    dst: "/usr/include/vibeslayer.h"
+    file_info:
+      mode: 0644
+  - src: "LICENSE"
+    dst: "/usr/share/doc/vibe-slayer/LICENSE"
+    file_info:
+      mode: 0644
+  - src: "README.md"
+    dst: "/usr/share/doc/vibe-slayer/README.md"
+    file_info:
+      mode: 0644
+rpm:
+  group: "Applications/System"
+  compression: "gzip"

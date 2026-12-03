@@ -1,0 +1,952 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Workspace & SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Rust clippy (--locked, -D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests (--locked, --release)
+        run: cargo test --locked --workspace --release
+
+      - name: vibeslayer-suite tests & strict Node + DOM TypeScript checks
+        working-directory: vibeslayer-suite
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts .ci_dom_typecheck.mts .ci_dom_tsconfig.json' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import {
+            CONFIG,
+            defineSuitePolicy,
+            createLeaseAuthority,
+            webProduct,
+            wasmProduct,
+            spatial3dProduct,
+            nativeProduct,
+            desktopProduct,
+            mobileProduct,
+            dataAiProduct,
+            autoProtect,
+          } from "vibeslayer-suite";
+          const policy = defineSuitePolicy({
+            enabled: true,
+            masterKey: "00".repeat(32),
+            signingPrivateKeyPem: "pem",
+            signingPublicKeyPem: "pem",
+            actions: {
+              "web.load": { product: "web", params: { seats: { type: "int", min: 1, max: 100 } } },
+            },
+          });
+          const auth = createLeaseAuthority(policy);
+          void CONFIG; void auth; void webProduct; void wasmProduct; void spatial3dProduct;
+          void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+          cat <<'EOF' > .ci_dom_typecheck.mts
+          import { createBrowserEphemeralSession, unsealVspkClient, verifyGrantEd25519Client } from "./src/client/web-client.js";
+          import { instantiateSealedWasmClient } from "./src/client/wasm-client.js";
+          import { unsealToGpuBuffersClient } from "./src/client/spatial3d-client.js";
+          import { unsealSingleChunkBytesClient } from "./src/client/data-ai-client.js";
+          import type { IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims } from "./src/client/types.js";
+          void createBrowserEphemeralSession; void unsealVspkClient; void verifyGrantEd25519Client;
+          void instantiateSealedWasmClient; void unsealToGpuBuffersClient; void unsealSingleChunkBytesClient;
+          export type _DomChecks = [IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims];
+          EOF
+          cat <<'EOF' > .ci_dom_tsconfig.json
+          {
+            "compilerOptions": {
+              "noEmit": true,
+              "strict": true,
+              "module": "nodenext",
+              "moduleResolution": "nodenext",
+              "target": "es2022",
+              "lib": ["ES2022", "DOM"],
+              "types": []
+            },
+            "files": [".ci_dom_typecheck.mts"]
+          }
+          EOF
+          npx tsc -p .ci_dom_tsconfig.json
+
+      - name: vibeslayer-policy-kit tests & strict TypeScript checks
+        working-directory: vibeslayer-policy-kit
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import { definePolicy, createGateway } from "vibeslayer-policy-kit";
+          const policy = definePolicy({
+            signingSecret: "test-secret-0123456789abcdef0123456789",
+            actions: {
+              ping: {
+                mode: "server-only",
+                params: { seats: { type: "int", min: 1, max: 1000 } },
+                handler: ({ params }: { params: { seats: number } }) => ({ ok: true, quoteUsd: params.seats * 49 }),
+              },
+            },
+          });
+          void createGateway(policy);
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+
+  build-musl:
+    name: Build Static musl (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile statically linked musl CLI inside Alpine 3.21
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_NAME" == v* ]]; then
+            VER="$REF_NAME"
+          else
+            VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          fi
+          mkdir -p "$RUNNER_TEMP/musl-target" "$RUNNER_TEMP/cargo-home" dist/bin
+          docker run --rm \
+            -v "$PWD:/work:ro" \
+            -v "$RUNNER_TEMP/musl-target:/target" \
+            -v "$RUNNER_TEMP/cargo-home:/cargo-home" \
+            -w /work \
+            -e TARGET="$TARGET" \
+            -e CARGO_TARGET_DIR=/target \
+            -e CARGO_HOME=/cargo-home \
+            -e RUSTUP_HOME=/cargo-home/rustup \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            alpine:3.21 sh -euxc '
+              apk add --no-cache musl-dev gcc build-base curl ca-certificates
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              export PATH="/cargo-home/bin:$PATH"
+              cargo build --locked --release --target "$TARGET" --bin vibe-slayer
+            '
+
+          BIN_SRC="$RUNNER_TEMP/musl-target/${TARGET}/release/vibe-slayer"
+          FILE_OUT="$(file "$BIN_SRC")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -Eq 'static(ally|-pie)? linked'
+
+          PKG="vibe-slayer-${VER}-${TARGET}"
+          ORIG_DIR="$PWD"
+          mkdir -p "dist/${PKG}" "dist/bin"
+          cp "$BIN_SRC" "dist/${PKG}/vibe-slayer"
+          cp "$BIN_SRC" "dist/bin/vibe-slayer"
+          chmod 0755 "dist/${PKG}/vibe-slayer" "dist/bin/vibe-slayer"
+          cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
+          "dist/${PKG}/vibe-slayer" --version
+          (cd /tmp && "${ORIG_DIR}/dist/${PKG}/vibe-slayer" demo)
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Upload static musl release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload raw static musl binary for Linux packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: musl-bin-${{ matrix.arch }}
+          path: dist/bin/vibe-slayer
+          if-no-files-found: error
+
+  build-linux-gnu:
+    name: Build Baseline glibc (x86_64-unknown-linux-gnu / Debian 12)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Debian 12 toolchain & Rust stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build CLI + baseline glibc 2.36 libvibeslayer.so & stage archive
+        env:
+          TARGET: x86_64-unknown-linux-gnu
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_NAME" == v* ]]; then
+            VER="$REF_NAME"
+          else
+            VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          fi
+          cargo build --locked --release --target "$TARGET" --bin vibe-slayer
+
+          PKG="vibe-slayer-${VER}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/vibe-slayer" "dist/${PKG}/vibe-slayer"
+          chmod 0755 "dist/${PKG}/vibe-slayer"
+          gcc -O3 -std=c99 -fPIC -shared -fvisibility=hidden -fstack-protector-strong \
+            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
+            -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/${PKG}/libvibeslayer.so"
+          strip --strip-unneeded "dist/${PKG}/libvibeslayer.so"
+          objdump -T "dist/${PKG}/libvibeslayer.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 10 || true
+
+          # Verify C99 self-test against baseline libvibeslayer.so
+          gcc -O3 -std=c99 -fPIE -pie -fstack-protector-strong \
+            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
+            -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/test_c_sdk.c \
+            -L"dist/${PKG}" -lvibeslayer -Wl,-rpath,"${PWD}/dist/${PKG}" -o /tmp/test_c_sdk
+          /tmp/test_c_sdk
+          rm -f /tmp/test_c_sdk
+
+          cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
+          ORIG_DIR="$PWD"
+          "dist/${PKG}/vibe-slayer" --version
+          (cd /tmp && "${ORIG_DIR}/dist/${PKG}/vibe-slayer" demo)
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Upload baseline glibc release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-desktop:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            bin_name: vibe-slayer.exe
+            lib_name: libvibeslayer.dll
+            ext: zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bin_name: vibe-slayer
+            lib_name: libvibeslayer.dylib
+            ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Rust CLI (--locked, --release)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --target "$TARGET" --bin vibe-slayer
+        shell: bash
+
+      - name: Build C99 shared library & stage archive (macOS)
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_NAME" == v* ]]; then
+            VER="$REF_NAME"
+          else
+            VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          fi
+          PKG="vibe-slayer-${VER}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/${BIN_NAME}" "dist/${PKG}/"
+          chmod 0755 "dist/${PKG}/${BIN_NAME}"
+          clang -arch arm64 -O3 -fPIC -dynamiclib -fvisibility=hidden -fstack-protector-strong \
+            -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/${PKG}/${LIB_NAME}"
+          strip -x "dist/${PKG}/${LIB_NAME}"
+          cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
+          ORIG_DIR="$PWD"
+          "dist/${PKG}/${BIN_NAME}" --version
+          (cd /tmp && "${ORIG_DIR}/dist/${PKG}/${BIN_NAME}" demo)
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Build C99 shared library & stage archive (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:REF_NAME -and $env:REF_NAME.StartsWith("v")) {
+            $ver = $env:REF_NAME
+          } else {
+            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $ver = "v$cargoVer"
+          }
+          $pkg = "vibe-slayer-$ver-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/$($env:BIN_NAME)" "dist/$pkg/"
+          clang --target=x86_64-pc-windows-msvc -O3 -shared -DVIBESLAYER_BUILD_DLL -D_CRT_SECURE_NO_WARNINGS `
+            -Wall -Wextra -Werror `
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/$pkg/$($env:LIB_NAME)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item vibeslayer-native-core/sdk_c/vibeslayer.h, LICENSE, README.md "dist/$pkg/"
+          & "dist/$pkg/$($env:BIN_NAME)" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "dist/$pkg/$($env:BIN_NAME)" demo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+          Remove-Item -Recurse -Force "dist/$pkg"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  package-linux:
+    name: Package & Smoke-Test Native Linux Packages (.deb / .rpm / .apk)
+    needs: [build-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download amd64 static musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: musl-bin-amd64
+          path: staging/amd64
+
+      - name: Download arm64 static musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: musl-bin-arm64
+          path: staging/arm64
+
+      - name: Build .deb, .rpm, and .apk for amd64 & arm64 via nFPM v2.49.0
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_NAME" == v* ]]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          fi
+          APK_VERSION="$(printf '%s' "$VERSION" | sed 's/-\([a-zA-Z]*\)\.\([0-9]\)/-\1\2/')"
+          export VERSION
+
+          NFPM_URL="https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz"
+          NFPM_SHA256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+          curl -fsSL "$NFPM_URL" -o /tmp/nfpm.tar.gz
+          echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
+          /tmp/nfpm --version
+
+          mkdir -p dist-packages
+          for arch in amd64 arm64; do
+            chmod 0755 "staging/${arch}/vibe-slayer"
+            export ARCH="$arch"
+            export BIN_PATH="staging/${arch}/vibe-slayer"
+            envsubst < packaging/nfpm.yaml > "/tmp/nfpm-${arch}.yaml"
+            for fmt in deb rpm; do
+              /tmp/nfpm package --config "/tmp/nfpm-${arch}.yaml" --packager "$fmt" --target dist-packages/
+            done
+            VERSION="$APK_VERSION" envsubst < packaging/nfpm.yaml > "/tmp/nfpm-${arch}-apk.yaml"
+            /tmp/nfpm package --config "/tmp/nfpm-${arch}-apk.yaml" --packager apk --target dist-packages/
+          done
+          ls -lh dist-packages/
+
+      - name: Smoke-test .deb on Debian 13, .rpm on Fedora 42, .apk on Alpine 3.21
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist-packages:/pkg:ro" debian:13-slim sh -euxc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /pkg/vibe-slayer_*_amd64.deb
+            vibe-slayer --version
+            (cd /tmp && vibe-slayer demo)
+          '
+          docker run --rm -v "$PWD/dist-packages:/pkg:ro" fedora:42 sh -euxc '
+            dnf install -y --disablerepo="*" /pkg/vibe-slayer-*.x86_64.rpm
+            vibe-slayer --version
+            (cd /tmp && vibe-slayer demo)
+          '
+          docker run --rm -v "$PWD/dist-packages:/pkg:ro" alpine:3.21 sh -euxc '
+            apk add --no-cache --allow-untrusted /pkg/vibe-slayer_*_x86_64.apk
+            PKG_VER="$(apk info -e -v vibe-slayer | sed "s/^vibe-slayer-//; s/-r[0-9]*$//")"
+            echo "Installed APK pkgver: $PKG_VER"
+            apk version -c "$PKG_VER"
+            case "$PKG_VER" in
+              *_*) test "$(apk version -t "$PKG_VER" "${PKG_VER%%_*}")" = "<" ;;
+            esac
+            LDD_OUT="$(ldd /usr/bin/vibe-slayer 2>&1 || true)"
+            echo "ldd output: $LDD_OUT"
+            if echo "$LDD_OUT" | grep -Eq "libc\.so\.6|ld-linux"; then
+              echo "ERROR: unexpected glibc dependency" >&2
+              exit 1
+            fi
+            vibe-slayer --version
+            (cd /tmp && vibe-slayer demo)
+          '
+
+      - name: Upload Linux native packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-packages
+          path: dist-packages/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build-musl, build-linux-gnu, build-desktop, package-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate CycloneDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'cyclonedx'
+          output: 'vibe-slayer-sbom.cdx.json'
+          hide-progress: true
+
+      - name: Download all release archives & native packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Stage SBOM and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv vibe-slayer-sbom.cdx.json release-assets/vibe-slayer-sbom.cdx.json
+          cd release-assets
+          LC_ALL=C sha256sum vibe-slayer* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Install Cosign (keyless OIDC signing)
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign SHA256SUMS.txt with keyless OIDC Cosign
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+          test -s SHA256SUMS.txt.sigstore.json
+
+      - name: Upload SHA256SUMS.txt for downstream registry sync jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Attest SLSA build provenance for release archives & packages
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-assets/vibe-slayer*
+            release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/vibe-slayer*
+            release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sigstore.json
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish-oci:
+    name: Build, Scan & Publish Multi-Arch OCI Image (GHCR)
+    needs: [validate, build-musl]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download amd64 static musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: musl-bin-amd64
+          path: oci-context/amd64
+
+      - name: Download arm64 static musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: musl-bin-arm64
+          path: oci-context/arm64
+
+      - name: Stage OCI context & compute image tags
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 oci-context/amd64/vibe-slayer oci-context/arm64/vibe-slayer
+          cp LICENSE oci-context/LICENSE
+          if [[ "$REF_NAME" == v* ]]; then
+            TAG="$REF_NAME"
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+            TAG="v${VERSION}"
+          fi
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "created=${CREATED}"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "tags=ghcr.io/husx99/vibe-slayer:${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "tags<<EOF"
+              echo "ghcr.io/husx99/vibe-slayer:${TAG}"
+              echo "ghcr.io/husx99/vibe-slayer:${VERSION}"
+              echo "ghcr.io/husx99/vibe-slayer:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local linux/amd64 OCI image for pre-push verification
+        uses: docker/build-push-action@v6
+        with:
+          context: oci-context
+          file: packaging/Dockerfile.oci
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: vibe-slayer:scan-local
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.meta.outputs.created }}
+
+      - name: Smoke-test local OCI image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm vibe-slayer:scan-local --version
+          docker run --rm vibe-slayer:scan-local demo
+
+      - name: Scan local OCI image with Trivy BEFORE push (CRITICAL gate)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'image'
+          image-ref: 'vibe-slayer:scan-local'
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL'
+          ignore-unfixed: true
+          hide-progress: true
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push multi-arch OCI image (linux/amd64, linux/arm64) to GHCR
+        id: push-oci
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: oci-context
+          file: packaging/Dockerfile.oci
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.meta.outputs.created }}
+
+      - name: Attest SLSA build provenance for published OCI image digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/husx99/vibe-slayer
+          subject-digest: ${{ steps.push-oci.outputs.digest }}
+          push-to-registry: true
+
+  sync-taps:
+    name: Sync Homebrew Tap & Scoop Bucket
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release SHA256SUMS.txt
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - name: Update HusX99/homebrew-tap & HusX99/scoop-bucket
+        env:
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_GITHUB_TOKEN:-}" ]; then
+            echo "Skipping Homebrew tap & Scoop bucket sync: TAP_GITHUB_TOKEN is not configured."
+            exit 0
+          fi
+
+          VERSION="${REF_NAME#v}"
+          SUMS="release-checksums/SHA256SUMS.txt"
+
+          get_sha() {
+            awk -v f="$1" '$2 == f { print $1 }' "$SUMS"
+          }
+
+          DARWIN_ARM64_SHA="$(get_sha "vibe-slayer-${REF_NAME}-aarch64-apple-darwin.tar.gz")"
+          LINUX_X64_SHA="$(get_sha "vibe-slayer-${REF_NAME}-x86_64-unknown-linux-musl.tar.gz")"
+          LINUX_ARM64_SHA="$(get_sha "vibe-slayer-${REF_NAME}-aarch64-unknown-linux-musl.tar.gz")"
+          WIN_X64_SHA="$(get_sha "vibe-slayer-${REF_NAME}-x86_64-pc-windows-msvc.zip")"
+
+          for h in "$DARWIN_ARM64_SHA" "$LINUX_X64_SHA" "$LINUX_ARM64_SHA" "$WIN_X64_SHA"; do
+            if ! [[ "$h" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: missing or invalid SHA-256 digest in ${SUMS}" >&2
+              exit 1
+            fi
+          done
+
+          # 1. Sync HusX99/homebrew-tap
+          git clone --depth 1 "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/HusX99/homebrew-tap.git" "$RUNNER_TEMP/homebrew-tap"
+          mkdir -p "$RUNNER_TEMP/homebrew-tap/Formula"
+          cat > "$RUNNER_TEMP/homebrew-tap/Formula/vibe-slayer.rb" <<EOF
+          class VibeSlayer < Formula
+            desc "Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing"
+            homepage "https://github.com/HusX99/vibe-slayer"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/HusX99/vibe-slayer/releases/download/v#{version}/vibe-slayer-v#{version}-aarch64-apple-darwin.tar.gz"
+                sha256 "${DARWIN_ARM64_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/HusX99/vibe-slayer/releases/download/v#{version}/vibe-slayer-v#{version}-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+
+              on_arm do
+                url "https://github.com/HusX99/vibe-slayer/releases/download/v#{version}/vibe-slayer-v#{version}-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "vibe-slayer"
+              include.install "vibeslayer.h" if File.exist?("vibeslayer.h")
+              lib.install "libvibeslayer.dylib" if OS.mac? && File.exist?("libvibeslayer.dylib")
+              doc.install "README.md", "LICENSE"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/vibe-slayer --version")
+              output = shell_output("#{bin}/vibe-slayer demo")
+              assert_match "ok", output
+            end
+          end
+          EOF
+          (
+            cd "$RUNNER_TEMP/homebrew-tap"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/vibe-slayer.rb
+            if ! git diff --cached --quiet; then
+              git commit -m "vibe-slayer ${VERSION}"
+              git push origin HEAD
+            else
+              echo "Homebrew formula already up to date."
+            fi
+          )
+
+          # 2. Sync HusX99/scoop-bucket
+          git clone --depth 1 "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/HusX99/scoop-bucket.git" "$RUNNER_TEMP/scoop-bucket"
+          mkdir -p "$RUNNER_TEMP/scoop-bucket/bucket"
+          jq \
+            --arg ver "$VERSION" \
+            --arg tag "$REF_NAME" \
+            --arg sha "$WIN_X64_SHA" \
+            '.version = $ver
+             | .architecture."64bit".url = "https://github.com/HusX99/vibe-slayer/releases/download/\($tag)/vibe-slayer-\($tag)-x86_64-pc-windows-msvc.zip"
+             | .architecture."64bit".hash = $sha
+             | .architecture."64bit".extract_dir = "vibe-slayer-\($tag)-x86_64-pc-windows-msvc"' \
+            packaging/scoop/vibe-slayer.json > "$RUNNER_TEMP/scoop-bucket/bucket/vibe-slayer.json"
+          (
+            cd "$RUNNER_TEMP/scoop-bucket"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add bucket/vibe-slayer.json
+            if ! git diff --cached --quiet; then
+              git commit -m "vibe-slayer ${VERSION}"
+              git push origin HEAD
+            else
+              echo "Scoop manifest already up to date."
+            fi
+          )
+
+  publish-aur:
+    name: Publish Arch Linux AUR Package (vibe-slayer-bin)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release SHA256SUMS.txt
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - name: Update & push AUR vibe-slayer-bin
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "Skipping AUR publish: AUR_SSH_PRIVATE_KEY is not configured."
+            exit 0
+          fi
+
+          VERSION="${REF_NAME#v}"
+          AUR_PKGVER="${VERSION//-/_}"
+          SUMS="release-checksums/SHA256SUMS.txt"
+
+          LINUX_X64_SHA="$(awk -v f="vibe-slayer-${REF_NAME}-x86_64-unknown-linux-musl.tar.gz" '$2 == f { print $1 }' "$SUMS")"
+          LINUX_ARM64_SHA="$(awk -v f="vibe-slayer-${REF_NAME}-aarch64-unknown-linux-musl.tar.gz" '$2 == f { print $1 }' "$SUMS")"
+
+          for h in "$LINUX_X64_SHA" "$LINUX_ARM64_SHA"; do
+            if ! [[ "$h" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: missing or invalid musl SHA-256 digest in ${SUMS}" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes"
+
+          git clone "ssh://aur@aur.archlinux.org/vibe-slayer-bin.git" "$RUNNER_TEMP/aur"
+          cp packaging/aur/PKGBUILD "$RUNNER_TEMP/aur/PKGBUILD"
+          sed -i \
+            -e "s|^pkgver=.*|pkgver=${AUR_PKGVER}|" \
+            -e "s|^pkgrel=.*|pkgrel=1|" \
+            -e "s|^sha256sums_x86_64=.*|sha256sums_x86_64=('${LINUX_X64_SHA}')|" \
+            -e "s|^sha256sums_aarch64=.*|sha256sums_aarch64=('${LINUX_ARM64_SHA}')|" \
+            "$RUNNER_TEMP/aur/PKGBUILD"
+
+          printf '%s\n' \
+            "pkgbase = vibe-slayer-bin" \
+            "$(printf '\t')pkgdesc = Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing" \
+            "$(printf '\t')pkgver = ${AUR_PKGVER}" \
+            "$(printf '\t')pkgrel = 1" \
+            "$(printf '\t')url = https://github.com/HusX99/vibe-slayer" \
+            "$(printf '\t')arch = x86_64" \
+            "$(printf '\t')arch = aarch64" \
+            "$(printf '\t')license = MIT" \
+            "$(printf '\t')provides = vibe-slayer" \
+            "$(printf '\t')conflicts = vibe-slayer" \
+            "$(printf '\t')options = !strip" \
+            "$(printf '\t')options = !debug" \
+            "$(printf '\t')source_x86_64 = https://github.com/HusX99/vibe-slayer/releases/download/${REF_NAME}/vibe-slayer-${REF_NAME}-x86_64-unknown-linux-musl.tar.gz" \
+            "$(printf '\t')sha256sums_x86_64 = ${LINUX_X64_SHA}" \
+            "$(printf '\t')source_aarch64 = https://github.com/HusX99/vibe-slayer/releases/download/${REF_NAME}/vibe-slayer-${REF_NAME}-aarch64-unknown-linux-musl.tar.gz" \
+            "$(printf '\t')sha256sums_aarch64 = ${LINUX_ARM64_SHA}" \
+            "" \
+            "pkgname = vibe-slayer-bin" > "$RUNNER_TEMP/aur/.SRCINFO"
+
+          (
+            cd "$RUNNER_TEMP/aur"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add PKGBUILD .SRCINFO
+            if ! git diff --cached --quiet; then
+              git commit -m "Update vibe-slayer-bin to ${VERSION}"
+              git push origin master
+            else
+              echo "AUR package already up to date."
+            fi
+          )
+
+  publish-winget:
+    name: Publish Windows Package Manager (WinGet)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check WINGET_GITHUB_TOKEN availability
+        id: check-token
+        env:
+          WINGET_GITHUB_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${WINGET_GITHUB_TOKEN:-}" ]; then
+            echo "Skipping WinGet publish: WINGET_GITHUB_TOKEN is not configured."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Submit release to microsoft/winget-pkgs
+        if: steps.check-token.outputs.enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: HusX99.VibeSlayer
+          release-tag: ${{ github.ref_name }}
+          installers-regex: 'x86_64-pc-windows-msvc\.zip$'
+          token: ${{ secrets.WINGET_GITHUB_TOKEN }}
+
+  publish-crates:
+    name: Publish Rust Workspace Crates (crates.io)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check CARGO_REGISTRY_TOKEN availability
+        id: check-token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "Skipping crates.io publish: CARGO_REGISTRY_TOKEN is not configured."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check-token.outputs.enabled == 'true'
+
+      - name: Install Rust toolchain
+        if: steps.check-token.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish workspace crates in dependency order
+        if: steps.check-token.outputs.enabled == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATES=(vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vibeslayer-core)
+          for crate in "${CRATES[@]}"; do
+            echo "=== Publishing ${crate} ==="
+            if ! out="$(cargo publish --locked -p "$crate" 2>&1)"; then
+              echo "$out"
+              if echo "$out" | grep -q "already exists on crates.io index"; then
+                echo "${crate} already published for this version; continuing."
+              else
+                exit 1
+              fi
+            else
+              echo "$out"
+              sleep 25
+            fi
+          done

@@ -8,6 +8,18 @@ const ROOT = path.resolve(__dirname, "..");
 const SRC = path.join(ROOT, "native_src");
 const OUT = path.join(ROOT, "dist_bin");
 
+function getLinuxCompilerFlags() {
+  const isLinux = process.platform === "linux";
+  const isLinuxX64 = isLinux && process.arch === "x64";
+  const cetCflags = isLinuxX64 ? ["-fcf-protection=full"] : [];
+  const hardeningLdflags = isLinuxX64
+    ? ["-Wl,-z,relro,-z,now,-z,ibt,-z,shstk"]
+    : isLinux
+      ? ["-Wl,-z,relro,-z,now"]
+      : [];
+  return { cetCflags, hardeningLdflags };
+}
+
 function buildNativeArtifacts() {
   fs.mkdirSync(OUT, { recursive: true });
 
@@ -15,11 +27,13 @@ function buildNativeArtifacts() {
   const mobileRunnerPath = path.join(OUT, "vs_mobile_runner");
   const enclaveElfPath = path.join(OUT, "vs_desktop_enclave");
   const enclaveWinPath = path.join(OUT, "vs_desktop_enclave_win64.exe");
+  const { cetCflags, hardeningLdflags } = getLinuxCompilerFlags();
 
   execFileSync("gcc", [
     "-O3", "-fPIC", "-shared", "-fvisibility=hidden",
-    "-fstack-protector-strong", "-D_FORTIFY_SOURCE=3", "-fcf-protection=full",
-    "-Wl,-z,relro,-z,now,-z,ibt,-z,shstk",
+    "-fstack-protector-strong", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2",
+    ...cetCflags,
+    ...hardeningLdflags,
     "-Wall", "-Wextra",
     path.join(SRC, "vs_mobile_jni.c"),
     "-o", soPath,
@@ -28,8 +42,9 @@ function buildNativeArtifacts() {
 
   execFileSync("gcc", [
     "-O3", "-fPIE", "-pie",
-    "-fstack-protector-strong", "-D_FORTIFY_SOURCE=3", "-fcf-protection=full",
-    "-Wl,-z,relro,-z,now,-z,ibt,-z,shstk",
+    "-fstack-protector-strong", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2",
+    ...cetCflags,
+    ...hardeningLdflags,
     "-Wall", "-Wextra",
     path.join(SRC, "vs_mobile_runner.c"),
     "-ldl",
@@ -39,8 +54,9 @@ function buildNativeArtifacts() {
 
   execFileSync("gcc", [
     "-O3", "-s", "-fPIE", "-pie",
-    "-fstack-protector-strong", "-D_FORTIFY_SOURCE=3", "-fcf-protection=full",
-    "-Wl,-z,relro,-z,now,-z,ibt,-z,shstk",
+    "-fstack-protector-strong", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2",
+    ...cetCflags,
+    ...hardeningLdflags,
     "-Wall", "-Wextra",
     path.join(SRC, "vs_desktop_enclave.c"),
     "-o", enclaveElfPath,
@@ -70,4 +86,4 @@ if (require.main === module) {
   console.log(JSON.stringify(buildNativeArtifacts(), null, 2));
 }
 
-module.exports = { buildNativeArtifacts };
+module.exports = { buildNativeArtifacts, getLinuxCompilerFlags };

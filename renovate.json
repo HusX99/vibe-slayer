@@ -1,0 +1,91 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "UTC",
+  "schedule": [
+    "before 6am on Monday"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security",
+      "dependencies"
+    ]
+  },
+  "labels": [
+    "dependencies"
+  ],
+  "prConcurrentLimit": 6,
+  "prHourlyLimit": 2,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on Monday"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "Group Rust / Cargo minor and patch updates",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Rust / Cargo dependencies",
+      "groupSlug": "cargo-minor-patch"
+    },
+    {
+      "description": "Group Node.js / npm minor and patch updates",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Node.js / npm dependencies",
+      "groupSlug": "npm-minor-patch"
+    },
+    {
+      "description": "Group Go SDK minor and patch updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Go SDK dependencies",
+      "groupSlug": "gomod-minor-patch"
+    },
+    {
+      "description": "Group GitHub Actions updates",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions"
+    },
+    {
+      "description": "Group Docker base images across Dockerfiles, GitHub Actions, and CircleCI",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "debian",
+        "alpine",
+        "fedora",
+        "rockylinux",
+        "ubuntu",
+        "gcr.io/distroless/static-debian12"
+      ],
+      "groupName": "Container & CI base images",
+      "groupSlug": "docker-base-images"
+    }
+  ]
+}

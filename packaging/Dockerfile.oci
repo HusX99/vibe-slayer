@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+# Thin multi-arch OCI assembly image consuming prebuilt static musl binaries
+# produced by CI (`musl-bin-amd64` / `musl-bin-arm64`) for fast GHCR publishing.
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+ARG TARGETARCH
+ARG VERSION="2.0.0-alpha.1"
+ARG REVISION=""
+ARG CREATED=""
+
+LABEL org.opencontainers.image.title="vibe-slayer" \
+      org.opencontainers.image.description="Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing" \
+      org.opencontainers.image.url="https://github.com/HusX99/vibe-slayer" \
+      org.opencontainers.image.source="https://github.com/HusX99/vibe-slayer" \
+      org.opencontainers.image.documentation="https://github.com/HusX99/vibe-slayer#readme" \
+      org.opencontainers.image.vendor="HusX99" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
+COPY --chmod=0755 ${TARGETARCH}/vibe-slayer /usr/local/bin/vibe-slayer
+COPY --chmod=0644 LICENSE /usr/share/licenses/vibe-slayer/LICENSE
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/vibe-slayer"]
+CMD ["--help"]

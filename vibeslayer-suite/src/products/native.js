@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { vsError } = require("../core/authority.js");
+const { getLinuxCompilerFlags } = require("../../scripts/build-native.js");
 
 const TEMPLATE_C = path.resolve(__dirname, "../../native_src/vs_native_template.c");
 
@@ -117,10 +118,12 @@ function buildProtectedElf({ authority, outDir, binaryName = "vs_protected_elf",
   fs.mkdirSync(outDir, { recursive: true });
   const elfPath = path.join(outDir, binaryName);
 
+  const { cetCflags, hardeningLdflags } = getLinuxCompilerFlags();
   execFileSync("gcc", [
     "-O2", "-fno-inline", "-fPIE", "-pie",
-    "-fstack-protector-strong", "-D_FORTIFY_SOURCE=3", "-fcf-protection=full",
-    "-Wl,-z,relro,-z,now,-z,ibt,-z,shstk",
+    "-fstack-protector-strong", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2",
+    ...cetCflags,
+    ...hardeningLdflags,
     "-Wall", "-Wextra",
     TEMPLATE_C, "-o", elfPath,
   ]);

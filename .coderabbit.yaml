@@ -1,0 +1,80 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+tone_instructions: "Be direct, technical, and evidence-based. Cite exact line numbers and concrete failure scenarios rather than stylistic nitpicks."
+early_access: false
+enable_free_tier: true
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: false
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  slop_detection:
+    enabled: true
+  path_filters:
+    - "!target/**"
+    - "!**/target/**"
+    - "!**/node_modules/**"
+    - "!vibeslayer-native-core/bin/**"
+    - "!**/*.vstmp"
+    - "!dist/**"
+    - "!vibeslayer-suite/dist_bin/**"
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        - Workspace crates must enforce `#![forbid(unsafe_code)]`, `ring`-backed crypto primitives, and RAII temp/key zeroization.
+        - Flag integer truncation/overflow, nonce/IV reuse, partial-write plaintext leaks on auth/CMT-4 failure, panic/unwrap in runtime paths, or blocking calls inside async handlers.
+    - path: "vibeslayer-native-core/sdk_c/**/*.{c,h}"
+      instructions: |
+        - Audit C99 memory safety, integer overflow, buffer bounds, stack zeroization of secrets, constant-time MAC verification, and partial output cleanup on error paths.
+    - path: "vibeslayer-native-core/sdk_go/**/*.go"
+      instructions: |
+        - Verify pure Go stdlib crypto usage (no cgo), constant-time tag checks, integer bounds, and cleanup of staging files on failure.
+    - path: "vibeslayer-suite/**/*.js"
+      instructions: |
+        - Zero third-party npm dependencies (Node.js built-ins only), preserve subpath exports and fail-closed defaults, and audit ELF/ptrace C99 helper cleanup, path validation, and signature verification.
+    - path: "vibeslayer-policy-kit/**/*.{js,d.ts}"
+      instructions: |
+        - Verify strict TypeScript declaration parity with runtime exports/options, zero external dependencies, header/path smuggling resistance, and fail-closed lease/anti-stealth validation.
+    - path: ".github/workflows/*.yml"
+      instructions: |
+        - Ensure Rust clippy `-D warnings`, release tests, pure Node.js 20+ test/tsc checks, and no Python toolchain dependencies.
+        - Never reference `secrets.*` inside `if:` expressions; pass secrets through `env:` and check inside shell steps.
+        - Verify pinned action versions, least-privilege `permissions`, and pre-push Trivy / Cosign / SLSA attestation gates.
+    - path: ".circleci/**"
+      instructions: |
+        - Preserve multi-distro smoke verification (Debian 13, Ubuntu 24.04, Fedora 42, Rocky Linux 9, Alpine 3.21), SHA-256 checksum pinning for downloaded binaries, and static musl ELF checks.
+    - path: "packaging/**"
+      instructions: |
+        - Verify SHA-256 digests match GitHub Release `SHA256SUMS.txt`, packaging versions follow distro semver rules (nFPM/APK/AUR), and OCI assembly images remain non-root distroless.
+    - path: "Dockerfile"
+      instructions: |
+        - Enforce multi-stage `alpine:3.21` static musl Rust builds (`+crt-static`) copied into `gcr.io/distroless/static-debian12:nonroot` with explicit non-root `USER`, OCI labels, and minimal attack surface.
+    - path: "deny.toml"
+      instructions: |
+        - Keep strict supply-chain rules for `[advisories]`, permissive SPDX `[licenses]`, `[bans]` (`wildcards = "deny"`), and crates.io-only `[sources]` without silently weakening security checks.
+    - path: "renovate.json"
+      instructions: |
+        - Keep `osvVulnerabilityAlerts: true`, weekly Monday scheduling, and clean grouped PR rules for Cargo, npm, Go, GitHub Actions, and container base images.
+  tools:
+    clippy:
+      enabled: true
+    golangci-lint:
+      enabled: true
+    actionlint:
+      enabled: true
+    gitleaks:
+      enabled: true
+    oxc:
+      enabled: true
+    ruff:
+      enabled: false
+    pylint:
+      enabled: false
+    flake8:
+      enabled: false

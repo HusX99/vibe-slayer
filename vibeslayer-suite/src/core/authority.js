@@ -3,9 +3,10 @@
 const crypto = require("node:crypto");
 
 const CONFIG = Object.freeze({
-  VERSION: "0.8.0-beta.2",
+  VERSION: "2.0.0-alpha.1",
   DEFAULT_ENABLED: false,
   DEFAULT_TTL_MS: 30_000,
+  MAX_WATERMARK_LEDGER_ENTRIES: 10_000,
   MAGIC_VSPK: "VSPK",
   MAGIC_VSRA: "VSRA",
   PRODUCTS: new Set(["web", "wasm", "spatial-3d", "native", "desktop", "mobile", "data-ai"]),
@@ -268,8 +269,34 @@ function createLeaseAuthority(policy) {
       throw vsError("BAD_SIGNATURE", "Ed25519 signature verification failed");
     }
     const claims = JSON.parse(Buffer.from(bodyB64, "base64url").toString("utf8"));
-    if (!claims || typeof claims !== "object" || !Number.isFinite(claims.exp)) {
-      throw vsError("BAD_GRANT", "Grant token missing finite exp claim");
+    if (
+      !claims ||
+      typeof claims !== "object" ||
+      Array.isArray(claims) ||
+      typeof claims.v !== "string" ||
+      typeof claims.jti !== "string" ||
+      !claims.jti ||
+      typeof claims.sub !== "string" ||
+      typeof claims.act !== "string" ||
+      typeof claims.prd !== "string" ||
+      !CONFIG.PRODUCTS.has(claims.prd) ||
+      typeof claims.aid !== "string" ||
+      typeof claims.org !== "string" ||
+      !Number.isFinite(claims.iat) ||
+      !Number.isFinite(claims.exp) ||
+      typeof claims.wmId !== "string" ||
+      (claims.ecdh !== null &&
+        claims.ecdh !== undefined &&
+        (typeof claims.ecdh !== "object" ||
+          Array.isArray(claims.ecdh) ||
+          typeof claims.ecdh.serverPublicKeySpkiB64 !== "string" ||
+          typeof claims.ecdh.wrapIvB64 !== "string" ||
+          typeof claims.ecdh.wrappedKeyWithTagB64 !== "string"))
+    ) {
+      throw vsError("BAD_GRANT", "Grant token missing required SuiteGrantClaims fields");
+    }
+    if (claims.ecdh === undefined) {
+      claims.ecdh = null;
     }
     if (claims.exp <= Date.now()) {
       throw vsError("LEASE_EXPIRED", "Grant token expired");
@@ -306,50 +333,44 @@ function createLeaseAuthority(policy) {
         .digest("hex")
         .slice(0, 16);
 
-      watermarkLedger.set(watermarkIdHex, {
-        subject,
-        action,
-        assetId,
-        origin,
-        jti,
-        issuedAt: now,
-      });
-
       const contentKey = deriveAssetKey32(policy.masterKey, act.product, assetId, origin);
       const wmCarrierSeed = act.watermark ? computeWatermarkCarrierSeed(assetId, watermarkIdHex) : null;
 
       let wrapped = null;
-      if (clientEphemeralPublicKeySpkiB64) {
-        const clientPubKey = crypto.createPublicKey({
-          key: Buffer.from(clientEphemeralPublicKeySpkiB64, "base64url"),
-          format: "der",
-          type: "spki",
-        });
-        const serverEph = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-        const sharedSecret = crypto.diffieHellman({
-          privateKey: serverEph.privateKey,
-          publicKey: clientPubKey,
-        });
-        const wrapSalt = Buffer.from(jti, "utf8");
-        const wrapInfo = Buffer.from(`VS_ECDH_WRAP_V1|${act.product}|${assetId}|${origin}`, "utf8");
-        const wrapKey = Buffer.from(crypto.hkdfSync("sha256", sharedSecret, wrapSalt, wrapInfo, 32));
-        const wrapIv = crypto.randomBytes(12);
-        const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, wrapIv, { authTagLength: 16 });
-        cipher.setAAD(wrapInfo);
-        const ct = Buffer.concat([cipher.update(contentKey), cipher.final()]);
-        const tag = cipher.getAuthTag();
-        wrapKey.fill(0);
-        sharedSecret.fill(0);
+      try {
+        if (clientEphemeralPublicKeySpkiB64) {
+          const clientPubKey = crypto.createPublicKey({
+            key: Buffer.from(clientEphemeralPublicKeySpkiB64, "base64url"),
+            format: "der",
+            type: "spki",
+          });
+          const serverEph = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+          const sharedSecret = crypto.diffieHellman({
+            privateKey: serverEph.privateKey,
+            publicKey: clientPubKey,
+          });
+          const wrapSalt = Buffer.from(jti, "utf8");
+          const wrapInfo = Buffer.from(`VS_ECDH_WRAP_V1|${act.product}|${assetId}|${origin}`, "utf8");
+          const wrapKey = Buffer.from(crypto.hkdfSync("sha256", sharedSecret, wrapSalt, wrapInfo, 32));
+          const wrapIv = crypto.randomBytes(12);
+          const cipher = crypto.createCipheriv("aes-256-gcm", wrapKey, wrapIv, { authTagLength: 16 });
+          cipher.setAAD(wrapInfo);
+          const ct = Buffer.concat([cipher.update(contentKey), cipher.final()]);
+          const tag = cipher.getAuthTag();
+          wrapKey.fill(0);
+          sharedSecret.fill(0);
 
-        wrapped = {
-          serverPublicKeySpkiB64: serverEph.publicKey
-            .export({ format: "der", type: "spki" })
-            .toString("base64url"),
-          wrapIvB64: wrapIv.toString("base64url"),
-          wrappedKeyWithTagB64: Buffer.concat([ct, tag]).toString("base64url"),
-        };
+          wrapped = {
+            serverPublicKeySpkiB64: serverEph.publicKey
+              .export({ format: "der", type: "spki" })
+              .toString("base64url"),
+            wrapIvB64: wrapIv.toString("base64url"),
+            wrappedKeyWithTagB64: Buffer.concat([ct, tag]).toString("base64url"),
+          };
+        }
+      } finally {
+        contentKey.fill(0);
       }
-      contentKey.fill(0);
 
       const claims = {
         v: policy.version,
@@ -365,8 +386,27 @@ function createLeaseAuthority(policy) {
         ecdh: wrapped,
       };
 
+      const token = signGrantToken(signGrantPayload, claims);
+
+      if (watermarkLedger.has(watermarkIdHex)) {
+        watermarkLedger.delete(watermarkIdHex);
+      } else if (watermarkLedger.size >= CONFIG.MAX_WATERMARK_LEDGER_ENTRIES) {
+        const oldestKey = watermarkLedger.keys().next().value;
+        if (oldestKey !== undefined) {
+          watermarkLedger.delete(oldestKey);
+        }
+      }
+      watermarkLedger.set(watermarkIdHex, {
+        subject,
+        action,
+        assetId,
+        origin,
+        jti,
+        issuedAt: now,
+      });
+
       const grantObj = {
-        token: signGrantToken(signGrantPayload, claims),
+        token,
         authorityPublicKeySpkiB64,
         watermarkIdHex,
         claims,

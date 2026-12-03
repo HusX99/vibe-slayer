@@ -1,196 +1,200 @@
 <p align="center">
-  <img src="assets/vibeslayer-logo.png" alt="Vibe-Slayer — Zero-Dependency Asset & Runtime Protection" width="100%" />
+  <img src="assets/vibeslayer-hero-dark.svg#gh-dark-mode-only" alt="Vibe-Slayer" width="380" />
+  <img src="assets/vibeslayer-hero-light.svg#gh-light-mode-only" alt="Vibe-Slayer" width="380" />
 </p>
 
 <p align="center">
-  <a href="#architecture--packages"><img src="assets/badges/core.svg" alt="Core: Rust + C99 (0 Crates)" /></a>
-  <a href="docs/getting-started-beginners.md"><img src="assets/badges/nl-cli.svg" alt="CLI: Plain-English (ask)" /></a>
-  <a href="docs/web-and-web-components.md"><img src="assets/badges/runtime.svg" alt="Runtime: Zero Node.js" /></a>
-  <a href="docs/web-and-web-components.md#5-live-verification-cloakbrowser-146-vs-chrome-158"><img src="assets/badges/anti-stealth.svg" alt="Anti-Stealth: CloakBrowser Denied" /></a>
-  <a href="docs/deployment-and-security-proxies.md"><img src="assets/badges/proxy.svg" alt="HTTP/1.1: RFC 9112 Proxy Ready" /></a>
+  <strong>Stop AI-driven "vibe reverse engineering" with <code>ring</code>-backed AEAD vaults, server-side execution, and blind forensic watermarking.</strong>
 </p>
 
-**Zero-dependency compiled Rust + C99 protection platform for repositories, native Linux binaries, live websites & Web Components, AI weights, and interactive 3D models — built for the era of AI reversing agents ("vibe reversing") and anti-detect browsers.**
+<p align="center">
+  <a href="https://github.com/HusX99/vibe-slayer/releases"><img src="https://img.shields.io/github/v/release/HusX99/vibe-slayer?include_prereleases&style=flat&logo=github&logoColor=white&label=release&labelColor=21262d&color=0284c7" alt="Release" /></a>
+  <a href="https://github.com/HusX99/vibe-slayer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HusX99/vibe-slayer/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI&labelColor=21262d" alt="CI Status" /></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/rust-forbid(unsafe__code)-b7410e?style=flat&logo=rust&logoColor=white&labelColor=21262d" alt="Rust: forbid(unsafe_code)" /></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/crypto-ring%20(BoringSSL)-0e7490?style=flat&labelColor=21262d" alt="Crypto: ring (BoringSSL)" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/HusX99/vibe-slayer?style=flat&logo=opensourceinitiative&logoColor=white&label=license&labelColor=21262d&color=0f766e" alt="License: MIT" /></a>
+</p>
 
-`vibe-slayer` compiles to a **single standalone binary** with **zero external Rust crates** and **zero Node.js runtime dependency**, backed by wire-compatible native SDKs for **Rust, C/C++, Go, and Python** plus companion zero-dependency Node.js packages (`vibeslayer-suite`, `vibeslayer-policy-kit`).
+<p align="center">
+  <a href="#protected-assets"><strong>Protected Assets</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#architecture"><strong>Architecture</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#performance"><strong>Performance</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#security-model--limits"><strong>Security Model</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#documentation"><strong>Docs</strong></a>
+</p>
 
----
+**Vibe-Slayer** defends proprietary software assets against **"vibe reverse engineering"**: automated pipelines and coding agents (such as **Reverse Engineer Anything / REA**, Playwright/CDP rippers, Frida instrumentation, and LLM decompilers) that bypass static obfuscation in minutes by dumping bundles offline, hooking runtime APIs (`fetch`, `WebAssembly.instantiate`, `gl.bufferData`), and reconstructing logic automatically.
 
-## Why Vibe-Slayer Exists (The Vision)
+Vibe-Slayer eliminates plaintext at rest with AEAD encryption, keeps true secrets and 3D geometry off the client via server-side execution and streaming (where Frida and CDP cannot reach), and embeds blind forensic watermarks for post-leak attribution. Built as a `#![forbid(unsafe_code)]` Rust CLI and crate workspace with Go, C99, and Node.js (`>= 20`) SDKs.
 
-Traditional obfuscators were built to slow down human reverse engineers reading static code. Against modern **AI coding/reversing agents**, **CDP scrapers**, **WebGL rippers**, and **C++-patched stealth browsers (like CloakBrowser)**, static obfuscation collapses:
+## Protected Assets
 
-- **Static chaff bloats your users, not attackers**: Classic obfuscators inflate a `100 B` WebAssembly module to **`6.88 MB` (`68,801×`)** or a `16 KB` binary to **`1.18 MB`** while leaving `.rodata` secrets, `\0asm` headers, or raw AI model weights readable at rest — and an LLM agent simply runs a 15-line runtime hook to dump plaintext in seconds.
-- **3D & Web Components ship naked**: Standard `.glb` viewers stream complete meshes and textures straight to browser RAM/WebGL; static websites serve raw source to `curl` and Playwright.
-- **Anti-detect browsers bypass naive bot checks**: Tools like CloakBrowser strip `navigator.webdriver` and CDP leaks directly inside C++.
-
-**Vibe-Slayer replaces obscurity with real cryptographic and physical boundaries**:
-1. **Standard 256-bit AEAD everywhere** (`AES-256-GCM` `.vsweb` + headerless key-committing `VSPK3` `CMT4` + `ChaCha20-Poly1305`) — zero plaintext magic headers, zero keys on disk.
-2. **Zero-geometry 3D pixel streaming (`--mode stream`)** — `0` vertices, `0` UVs, `0` textures, `0` shaders, and `0` WebGL contexts ever reach the client; every frame arrives `AES-256-GCM`-encrypted with a visually invisible 64-bit forensic buyer watermark.
-3. **Physics-invariant anti-CloakBrowser defense (`--anti-stealth`)** — 6 hardware/physics invariants enforced at the loader, server SHA-256 attestation, and inline inside every hardened `.js`/`.mjs` Web Component.
-4. **Plain-English beginner ergonomics (`ask` / `explain`)** — anyone can secure a site, 3D asset, or repo without memorizing security flags.
-
-Read the full **[Vision, Architecture & Benchmarks](docs/vision-and-benchmarks.md)**.
-
----
-
-## Documentation Index
-
-| Audience | Guide | What You'll Find |
+| Asset Class | Automated AI / Vibe-RE Threat | Vibe-Slayer Defense |
 | :--- | :--- | :--- |
-| **Beginners** | **[Plain-English Beginner's Guide](docs/getting-started-beginners.md)** | Use `./vibe-slayer ask "..."` and `explain "..."` with zero jargon + copy-paste everyday recipes |
-| **Evaluators & CTOs** | **[Vision & Head-to-Head Benchmarks](docs/vision-and-benchmarks.md)** | Why obfuscation failed vs. AI agents + real measured benchmarks against `BLA v3.2.1` |
-| **Frontend & Web Devs** | **[Live Websites & Web Components](docs/web-and-web-components.md)** | Zero-Node `.vsweb` ECDH P-256 runtime, Shadow DOM / Custom Elements, `--harden-js`, `--anti-cdp`, and `--anti-stealth` CloakBrowser denial |
-| **3D & Spatial Teams** | **[3D Shield & Encrypted Stream](docs/3d-shield-and-stream.md)** | `--mode stream` (zero-geometry AES-GCM frames) vs. `--mode gpu` (60 FPS WebGL2 cipher) & 64-bit forensic tracing |
-| **Backend & Systems** | **[Native Binaries & Polyglot SDKs](docs/native-binaries-and-sdks.md)** | Repo auto-classification, static-PIE ELF64 (`CET` + `memfd_secret`), and Rust/C/Go/Python/JS SDK examples |
-| **DevOps & SecOps** | **[Deployment & Security Proxies](docs/deployment-and-security-proxies.md)** | RFC 9112 proxy compliance, Nginx/Caddy configs, `--trust-proxy`, Caido/Burp testing & error-code troubleshooting |
-| **Power Users** | **[CLI Reference & Configuration](docs/cli-and-configuration.md)** | Every subcommand, preset matrix, `vibeslayer.config.json` schema, and environment variables |
-| **Security Auditors** | **[Threat Model & Empirical Proofs](docs/threat-model-and-benchmarks.md)** | Honest Tier 1–4 adversary matrix, all 6 CloakBrowser hardware invariants, and irreducible browser boundaries |
+| **Web Apps & JS Bundles** | Offline scraping, static JS dumps, headless browser ripping | Encrypted `.vsweb v2` bundles, fail-closed `web:lease` grants, pubkey-bound ECDH P-256 non-extractable WebCrypto keys; opt-in heuristic `antiStealth` in JS packages |
+| **AI Weights & Datasets** | Direct `.safetensors`/`.onnx`/`.gguf` theft and redistribution | 64-bit `VSPK3 v2 STREAM` AEAD + CMT-4 vaults (`O(1)` RAM, >4 GiB) and `VSR2` chunked weights (`F32` watermarking; `BF16`/quantized pass through unmodified) |
+| **APIs & Proprietary Logic** | Automated script replay, client-side formula extraction, schema probing | Source-configured `definePolicy()` gateway (`server-only`, `public-preview`, `client-sealed`), strict param schemas, field redaction, replay and `antiStealth` guards |
+| **WebAssembly (`.wasm`)** | Static `\0asm` scraping and offline `wasm2wat`/LLM decompilation | Encrypted `.vspk` delivery (no plaintext `\0asm` bytes at rest or on the wire) with ephemeral WebCrypto unsealing and native ABI speed |
+| **Native, Desktop & Mobile (Reference Kits)** | Offline `.rodata`/ASAR/APK extraction, renderer DevTools inspection, naive repackaging | Linux PIE + Intel CET C template (`<= 4 KiB` `.vsblob` bound to live `PF_X` SHA-256, `PR_SET_DUMPABLE=0`); `Ed25519` `.vsasar` C enclave sidecar; C `.so` bound to caller-supplied APK cert for NDK/JNI |
+| **Interactive 3D Models (Optional Module)** | WebGL buffer hooks, Transform Feedback dumps, 3DGS/photogrammetry sweeps | Server-side PBR pixel streaming (mesh geometry, UVs, and shaders stay on the server), anti-3DGS camera defense, 192-bin view budget, blind 64-bit MAC watermarking |
 
----
+## Quickstart
 
-## Easiest Way to Start: Plain English (`ask` & `explain`)
+New to the CLI? See the **[Plain-English Beginner's Guide](docs/getting-started-beginners.md)**.
 
-No flags to memorize — tell Vibe-Slayer what you want in everyday English. Use `explain` to preview safely (`dry-run`), or `ask` to execute immediately:
+### 1. Install Prebuilt Binary or Build from Source
 
-```bash
-# Preview the exact command & plain-English explanation first (zero changes on disk)
-./vibe-slayer explain "protect my website ./dist and block cloakbrowser on port 8080"
-
-# Protect a website / Web Components app and deny CloakBrowser
-./vibe-slayer ask "protect my website ./dist and block cloakbrowser on port 8080"
-
-# Protect & prepare a 3D model for zero-geometry encrypted pixel streaming
-./vibe-slayer ask "stream my 3d model ./hero.glb without sending geometry"
-
-# Audit a repository for leaked API keys / .env secrets
-./vibe-slayer ask "scan ./my-repo for leaked api keys"
-
-# Run the built-in end-to-end sandbox demo
-./vibe-slayer ask "show me a demo"
-```
-
----
-
-## 60-Second Explicit CLI Quickstart
+Download a prebuilt archive (`vibe-slayer` + C99 `libvibeslayer.{so,dylib,dll}` + `vibeslayer.h` + `SHA256SUMS.txt` for Linux `x86_64`, Windows `x86_64`, or macOS Apple Silicon) from **[GitHub Releases](https://github.com/HusX99/vibe-slayer/releases)**, or build from source (requires Rust `cargo`, plus `gcc` for `libvibeslayer.so`):
 
 ```bash
-# 1. Live Website & Web Components (Paranoid: offline-dead rtKey JS + anti-CDP + anti-CloakBrowser strict)
-./vibe-slayer website ./my-web-app -o ./my-web-app-protected --preset paranoid --origin http://127.0.0.1:8080
-./vibe-slayer serve ./my-web-app-protected --preset paranoid --addr 127.0.0.1:8080 --origin http://127.0.0.1:8080
+git clone https://github.com/HusX99/vibe-slayer.git
+cd vibe-slayer
 
-# 2. 3D Model Zero-Geometry Encrypted Pixel Stream (0 vertices / 0 WebGL sent to client)
-./vibe-slayer shield-3d --in ./model.glb --out ./model-shielded --key-file ./model.vsshield.key --preset paranoid
-./vibe-slayer serve-3d ./model-shielded --preset paranoid --key-file ./model.vsshield.key --addr 127.0.0.1:8790 --origin http://127.0.0.1:8790
-
-# 3. Repository, Secrets & Compiled Linux ELF64 Protection
-./vibe-slayer scan ./my-repo
-./vibe-slayer ./my-repo
-./vibe-slayer test ./my-repo-protected
-./vibe-slayer unseal ./my-repo-protected -o ./restored
-
-# 4. Editable JSON Configuration Template
-./vibe-slayer init-config --preset paranoid -o vibeslayer.config.json
-```
-
----
-
-## Architecture Overview
-
-```mermaid
-flowchart TB
-    CLI["vibe-slayer (Standalone Rust Binary, 0 Crates + Plain-English ask/explain)"]
-
-    subgraph WEB["Live Websites & Web Components"]
-        W1["website --preset paranoid"] --> W2[".vsweb AES-256-GCM Blobs + Offline-Dead rtKey JS + Inline Anti-Stealth Guard"]
-        W2 --> W3["serve (RFC 9112 Rust HTTP/1.1)"]
-        W3 -->|"ECDH P-256 + Anti-CDP + Tier-4 Attest"| W4["Browser WebCrypto (extractable: false)"]
-    end
-
-    subgraph D3["3D Models (.glb)"]
-        G1["shield-3d --preset paranoid"] --> G2["Encrypted Geometry + Scrambled Tile Atlas + External .vsshield.key"]
-        G2 --> G3["serve-3d --mode stream (default paranoid)"]
-        G2 --> G4["serve-3d --mode gpu (60 FPS WebGL2)"]
-        G3 -->|"AES-256-GCM JPEG Frames + Blind 64-bit WM"| G5["Zero-Geometry Canvas2D Client"]
-    end
-
-    subgraph REPO["Repos, Binaries & SDKs"]
-        R1["protect / scan / test / unseal"] --> R2["VSPK3 (Code, .env, .wasm, AI Weights)"]
-        R1 --> R3["Static-PIE ELF64 Wrapper (CET + memfd_secret)"]
-        R2 --> R4["Wire-Compatible SDKs: Rust, C/C++, Go, Python, JS"]
-    end
-
-    CLI --> WEB
-    CLI --> D3
-    CLI --> REPO
-```
-
----
-
-## Real Measured Benchmarks vs. Other Tools
-
-All comparisons below were measured directly on identical unprotected inputs against **`BLA v3.2.1 --intensity bankrupt`** and raw baselines (see **[Vision & Benchmarks](docs/vision-and-benchmarks.md)** for full methodology):
-
-| Target | Raw Size | `BLA v3.2.1` (`bankrupt`) | `Vibe-Slayer` (Measured) |
-| :--- | ---: | :--- | :--- |
-| **Web JS Bundle** | `116 B` | `130,098 B` (`1,121.5×`); callable offline via 1-line import | **`233 B` (`2.01×`, `558×` smaller)**; `AES-256-GCM` + non-extractable `ECDH P-256`; `2.11 ms` unseal; `0` offline bits |
-| **WASM Module** | `100 B` | `6,880,116 B` (`68,801×`); `\0asm` exposed; `9.34 ms` boot | **`220 B` (`2.20×`, `31,273×` smaller)**; `\0asm` hidden; **`0.91 ms`** unseal+instantiate (`10.2×` faster) |
-| **3D `.glb` Model** | `581 KB` | **Unsupported (`exit 1`)** | **`750 KB` (`1.29×`)** cooked `VS3D` + `64/64` `WM64` (`0.984 ms` decode under `±2` LSB noise); or **`--mode stream`** (`0` geometry sent, `23.7 ms` RTT at `1280×820`) |
-| **Native Linux `ELF64`** | `16.0 KB` | `1,180.9 KB` (`73.8×`); `.rodata` plaintext; `1,952` `.text` tokens | **`169.0 KB` (`6.99×` smaller)**; `0` `PT_INTERP`/`DT_NEEDED`; Intel CET + `memfd_secret`; `0.891 ms` cold start; **`902,988` live `.text` tokens (`462.6×`)** |
-| **AI Weights (`.safetensors`)** | `262 KB` | `272 KB` (`1.04×`); raw FP32 weights **100% plaintext** | **`262.3 KB` (`1.0003×`)**; `O(1)` 64 KiB random-access AEAD (`1.56 ms`); `0` raw floats exposed |
-| **Runtime Server Throughput** | — | N/A | **`58,619` ECDH leases/s** · **`196,205` `.vsweb` req/s** · **`3,294 MiB/s`** C SDK `VSPK3` unseal |
-| **Live CloakBrowser 146 vs. Chrome 158** | — | N/A | **CloakBrowser 146: `100%` Denied (`11/11`, `0` leases, `0` Web Components)** · **Chrome 158: `0/11` (`0` false positives)** |
-
----
-
-## Honest Security Assessment (No Hype)
-
-| Threat Tier | Website & Web Components (`paranoid`) | 3D Stream (`paranoid`) |
-| :--- | :--- | :--- |
-| **Tier 1: `curl` / `wget` / Static Scrapers** | **100% Blocked** (empty shell, `.vsweb` AES-256-GCM, `403` manifest) | **100% Blocked** (`0` 3D files exposed) |
-| **Tier 2: Playwright / Puppeteer / Selenium** | **100% Blocked before lease** (`AUTOMATION_DENIED`) | **100% Blocked before init** (`AUTOMATION_DENIED`) |
-| **Tier 3: AI-Agent CDP Reversers** | **Blocked by `Runtime.enable` trap**; dumped JS is offline-dead (`VS_RUNTIME_KEY_REQUIRED`) + `96 KB` decoy VM | **~100% Geometry Blocked** (`0` verts/UVs/textures/shaders/WebGL; AES-GCM wire + `0.999+` blind 64-bit WM) |
-| **Tier 4a: Anti-Detect Browsers (CloakBrowser 146)** | **100% Denied (`STEALTH_BROWSER_DENIED`)** at loader, server attestation, AND inline inside extracted hardened `.mjs` Web Components | **100% Denied (`STEALTH_BROWSER_DENIED`)** (`0` handshakes in both `strict` and `balanced`) |
-| **Tier 4b: Custom Zero-Noise Patched Chromium + Human** | **Irreducible client-JS boundary**: keep truly secret keys/formulas server-only via [`vibeslayer-policy-kit`](vibeslayer-policy-kit/README.md) | **No mesh/UV/PBR recovery**: only rate-limited, single-in-flight, focal/tilt-drifted 2D frames, every one carrying a blind 64-bit buyer watermark |
-
----
-
-## Ecosystem & Companion Standalone Repositories
-
-- **[Vibe-Slayer](https://github.com/HUSMUS9999/vibe-slayer)** *(this repository)* — Full-stack zero-dependency asset, binary, website/Web Component, AI weight, and 3D stream protection platform.
-- **[ProxySnare](https://github.com/HUSMUS9999/proxysnare)** — Dedicated standalone middleware & CLI shield that detects and blocks intercepting HTTP proxies and repeaters (**Caido Repeater**, **Burp Suite Repeater**, **mitmproxy**).
-- **[CloakGate](https://github.com/HUSMUS9999/cloakgate)** — Dedicated drop-in browser SDK, `<cloak-gate>` Web Component, and reverse-proxy middleware for detecting and blocking **CloakBrowser** and anti-detect browsers in 60 seconds.
-
----
-
-## Architecture & Packages
-
-| Component | Path | Language & Dependencies | Role |
-| :--- | :--- | :--- | :--- |
-| **Standalone CLI & Servers** | [`vibeslayer-native-core/`](vibeslayer-native-core/README.md) | Rust + C99 (**0 crates**) | `./vibe-slayer` (`ELF64` & `PE32+`), `libvibeslayer.so`/`.dll`, Rust/C/Go/Python SDKs |
-| **Multi-Platform JS Suite** | [`vibeslayer-suite/`](vibeslayer-suite/README.md) | Node.js `>=20` (**0 npm deps**) | 7 product targets (Web, WASM, 3D, Native, Desktop, Mobile, AI) + `antiStealth` Web Component protection |
-| **API Policy Gateway** | [`vibeslayer-policy-kit/`](vibeslayer-policy-kit/README.md) | Node.js `>=20` (**0 npm deps**) | Source-configured `public-preview` / `server-only` / `client-sealed` gateway + `antiStealth` enforcement |
-
----
-
-## Build Prerequisites & Running All Test Suites
-
-### Prerequisites
-- **Building from source (`make all`)**: Rust (`rustc`/`cargo`), `gcc` (Linux C SDK), and optional `x86_64-w64-mingw32-gcc` + `rustup target add x86_64-pc-windows-gnu` for Windows cross-builds.
-- **Companion JS packages**: Node.js `>= 20.0.0` (zero npm dependencies).
-- **Full Python verification suite**: Python `>= 3.10` with `cryptography` and `Pillow` (plus Chrome/Chromium for live CDP tests).
-
-```bash
-# 1. Build Linux ELF64, Windows PE32+, and C SDK (0 compiler warnings)
+# Build Rust CLI + C99 shared library into ./vibeslayer-native-core/bin/
 make -C vibeslayer-native-core all
+# (Or Rust CLI only: cargo build --locked --release --bin vibe-slayer -> ./target/release/vibe-slayer)
 
-# 2. Run Rust unit tests (release)
-cargo test --manifest-path vibeslayer-native-core/rust_core/Cargo.toml --release
-
-# 3. Run full polyglot, CLI, 3D shield/stream, red-team, proxy, and SOTA benchmark suite
-make -C vibeslayer-native-core test
-
-# 4. Run companion Node.js suites (including Web Component antiStealth tests)
-npm test --prefix vibeslayer-suite
-npm test --prefix vibeslayer-policy-kit
+# Runs a local VSPK3 v2 STREAM seal/unseal + blind watermark embed/trace round-trip
+./vibeslayer-native-core/bin/vibe-slayer demo
 ```
+
+### 2. Core Multi-Asset CLI Workflows
+
+Supply keys via `--key-file <0600-path>`, `--key-stdin`, or `VIBESLAYER_KEY` (avoiding process-list exposure). All vault outputs commit atomically through `0600` sibling temporary files.
+
+```bash
+VS_BIN=./vibeslayer-native-core/bin/vibe-slayer
+
+# Generate 0600 master keys
+openssl rand -hex 32 > vault.key && chmod 600 vault.key
+openssl rand -hex 32 > auth.key  && chmod 600 auth.key
+
+# 1) Seal any binary, dataset, or AI model weight into a VSPK3 v2 STREAM AEAD + CMT-4 vault
+#    O(1) RAM, >4 GiB capable; AES-256-GCM (default, Rust<->Go) or --cipher chacha20 (Rust<->C99 unseal)
+"$VS_BIN" vault seal ./weights.safetensors -o ./weights.vsp3 \
+  --key-file ./vault.key --asset-id llama-7b
+"$VS_BIN" vault inspect ./weights.vsp3 --key-file ./vault.key --asset-id llama-7b
+"$VS_BIN" vault unseal ./weights.vsp3 -o ./weights.restored \
+  --key-file ./vault.key --asset-id llama-7b
+
+# 2) Pack & serve an authenticated .vsweb v2 web app bundle (fail-closed ECDH P-256 leases)
+"$VS_BIN" website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
+"$VS_BIN" serve ./site.vsweb --bind 127.0.0.1:8080 \
+  --key-file ./site.key --auth-key-file ./auth.key
+
+# 3) Mint a site-wide scoped bearer grant (omit --asset-id for full bundle) & scan repos for leaked secrets
+"$VS_BIN" token mint --key-file ./auth.key --subject buyer-42 \
+  --origin my-app --scope web:lease --ttl 300
+"$VS_BIN" scan ./my-repo
+
+# 4) Optional 3D asset module: server-side pixel streaming + blind forensic leak attribution
+"$VS_BIN" serve-3d ./models-dir --bind 127.0.0.1:8790 \
+  --key-file ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example.com
+"$VS_BIN" trace-3d --image ./leaked.png --key-file ./wm.key
+```
+
+You can also translate plain English locally via `vs-nl` (deterministic offline parser):
+
+```bash
+./vibeslayer-native-core/bin/vibe-slayer explain "protect website ./dist"
+./vibeslayer-native-core/bin/vibe-slayer ask --dry-run "seal ./weights.safetensors"
+```
+
+### 3. Node.js API Policy Gateway (`vibeslayer-policy-kit`)
+
+Keep proprietary business logic strictly server-side so browser/CDP/Frida hooks never see secret formulas or raw fields:
+
+```js
+const { definePolicy, createGateway } = require("./vibeslayer-policy-kit");
+
+const policy = definePolicy({
+  enabled: true,
+  signingSecret: process.env.POLICY_SECRET,
+  actions: {
+    "pricing.evaluate": {
+      mode: "server-only",
+      requiredScopes: ["pricing:quote"],
+      redactFields: ["costBasisUsd"],
+      params: { seats: { type: "int", min: 1, max: 5000 } },
+      handler: async ({ params }) => ({ quoteUsd: params.seats * 49, costBasisUsd: params.seats * 12 }),
+    },
+  },
+});
+
+const gateway = createGateway(policy); // Mount with Node http/Express or Web Fetch API
+```
+
+## Architecture
+
+<p align="center">
+  <img src="assets/vibeslayer-arch-dark.svg" alt="Vibe-Slayer v2 Modular Protection Architecture and Trust Boundaries" width="100%" />
+</p>
+
+### Modular Workspace & Packages
+
+| Crate / Package | Role | Key Capabilities |
+| :--- | :--- | :--- |
+| [`crates/vs-crypto`](crates/vs-crypto/Cargo.toml) | `ring`-Backed Crypto Core | AES-256-GCM, ChaCha20-Poly1305, pubkey-bound P-256 ECDH, monotonic session AEAD, constant-time bearer grant verification. |
+| [`crates/vs-vault`](crates/vs-vault/Cargo.toml) | Streaming Asset Vault | 64-bit STREAM AEAD + Bellare-Hoang CMT-4 (`VSPK3 v2`), `O(1)` RAM random access, legacy `VSPK2`/`VSPK3 v1` support. |
+| [`crates/vs-server`](crates/vs-server/Cargo.toml) | Async Tokio/Axum Server | Feature-split (`web`, `3d`) `.vsweb v2` asset server and optional 3D streamer, closure-scoped WebCrypto loader, bounded backpressure. |
+| [`crates/vs-watermark`](crates/vs-watermark/Cargo.toml) | Blind Forensic Watermarking | 128×128 2D-FFT sync, mid-band DCT payload + 32-bit keyed HMAC-SHA256 MAC, Chase soft decoding, Tardos collusion codebook. |
+| [`crates/vs-3d`](crates/vs-3d/Cargo.toml) | Optional 3D Module | glTF 2.0 PBR renderer, anti-3DGS camera perturbation, 192-bin spherical view budget, bounded multi-SKU catalog. |
+| [`crates/vs-nl`](crates/vs-nl/Cargo.toml) | Offline NL Translator | Deterministic flag-injection-safe English-to-CLI compiler with POSIX-safe command quoting. |
+| [`vibeslayer-native-core/`](vibeslayer-native-core/README.md) | CLI + Polyglot SDKs | `vibe-slayer` CLI facade + wire-compatible **Go** (AES-256-GCM seal/unseal) and **C99** (`libvibeslayer.so` ChaCha20-Poly1305 unseal) SDKs. |
+| [`vibeslayer-suite/`](vibeslayer-suite/README.md) | Multi-Asset JS Suite | Node.js `>= 20` (built-in modules only) subpath exports: Web, WASM, `VSR2` AI weights, 3D Spatial, plus Native/Desktop/Mobile reference kits. |
+| [`vibeslayer-policy-kit/`](vibeslayer-policy-kit/README.md) | API Policy Gateway | Node.js `>= 20` (built-in modules only) policy gateway + `.d.ts` types: `server-only`, `public-preview`, `client-sealed`, Express/Fetch adapters, opt-in `antiStealth`. |
+
+## Performance
+
+Measured on Linux `x86_64` release builds (`v2.0.0-alpha.1`):
+
+| Workload | Throughput / Latency | Peak RSS | Notes |
+| :--- | :--- | :--- | :--- |
+| **`VSPK3 v2 STREAM` Seal (`256 MiB`, `--cipher chacha20`)** | **`1,856–2,085 MiB/s`** (`122.8–137.9 ms`) | `12.82 MiB` | Full AEAD + CMT-4 in `O(1)` RAM (`ring`, `#![forbid(unsafe_code)]`) |
+| **`VSPK3 v2 STREAM` Unseal (`256 MiB`, `--cipher chacha20`)** | **`1,991–2,106 MiB/s`** (`121.5–128.6 ms`) | `13.12 MiB` | Includes `66,656 B` atomic lookahead + `fsync` commit; 1.3× faster than unauthenticated `openssl enc -aes-256-ctr` (`1,512 MiB/s`) |
+| **Built-in `demo` (STREAM + Blind WM + MAC)** | **`5.91 ms` end-to-end** | — | `41.0 dB` PSNR; 64-bit payload + 32-bit keyed MAC verified blind |
+
+Suite verification (`cargo test --workspace --release`): blind watermark torture passes intact, 20% crop, 85% downscale, and JPEG Q70 recompression (`0.50 s`); async `vs-server` handles `200` idle keep-alive sockets with instant `/healthz` (`0.08 s`); `vs-3d` PBR + anti-3DGS + JPEG Q70 trace passes (`0.10 s`). See [Vision & Benchmarks](docs/vision-and-benchmarks.md) for head-to-head comparisons against `esbuild`, `terser`, `javascript-obfuscator`, `js-confuser`, `strip`, `UPX`, and `OpenSSL`.
+
+## Security Model & Limits
+
+- **What Vibe-Slayer stops:** Eliminates offline scraping and static reversing of sealed web bundles, WASM, AI weights, and 3D assets (payloads stay encrypted at rest with no embedded keys); keeps proprietary logic and sensitive geometry off the client via `vibeslayer-policy-kit` (`server-only`) and `serve-3d`; enforces fail-closed scoped bearer grants (`web:lease`, `stream:3d`, `forensics:trace`); and adds opt-in heuristic detection (`antiStealth`) in `vibeslayer-policy-kit` and `vibeslayer-suite/web` for headless/CDP markers and synthetic-noise anti-detect browsers (defense-in-depth; bypassable if an attacker modifies browser JS/telemetry).
+- **Primitive audit scope vs. pre-1.0 protocol glue ([SECURITY.md](SECURITY.md)):** All Rust crates run on audited `ring` (BoringSSL constant-time assembly) with `#![forbid(unsafe_code)]`, Node.js packages use Node's OpenSSL/WebCrypto, and Go `VSPK3 v2` uses Go stdlib `crypto/aes` + `crypto/cipher`. The C99 SDK (`libvibeslayer.so`), `vibeslayer-suite/native_src/` C templates (`vs_crypto_core.h`), and Go's legacy `VSPK2`/`VSPK3 v1` ChaCha20-Poly1305 path use custom in-tree implementations. None of the higher-level wire formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`) or servers have undergone a third-party external audit.
+- **Irreducible live-client boundary:** Any JavaScript, WASM module, or unsealed buffer executing inside a browser or host fully controlled by an attacker (custom Chromium inspecting V8 RAM, dynamic `WebAssembly.Module` hooks, or root/Frida instrumentation during an authorized session) can be captured at runtime. Keep true secrets strictly server-side (`server-only` actions or server-side 3D pixel streaming), and use per-session forensic watermarking (`vs-watermark`, `VSR2` F32 tensor watermarks) for post-leak attribution.
+- **`.vsweb v2` scope:** Built for authenticated app/asset bundles (not public SEO/SSR pages). `/__vibeslayer/lease` fails closed (`401`) unless valid `web:lease` bearer tokens are supplied or `--allow-anonymous-public-site` is explicitly enabled.
+
+## Documentation
+
+- [Security Policy & Threat Boundaries](SECURITY.md): Cryptographic provenance, audit status, and explicit limits.
+- [Vision & Benchmarks](docs/vision-and-benchmarks.md): Why static obfuscation loses to AI reversing agents, plus head-to-head benchmarks.
+- [Threat Model & Anti-Stealth Analysis](docs/threat-model-and-benchmarks.md): Adversary tier matrix across scrapers, AI agents, and stealth browsers.
+- [Beginner's Guide](docs/getting-started-beginners.md): Local `ask` and `explain` recipes.
+- [Websites & Web Components](docs/web-and-web-components.md): `.vsweb` runtime and WebCrypto leases.
+- [Native Binaries & SDKs](docs/native-binaries-and-sdks.md): Rust, C99, and Go SDK integration.
+- [3D Shield & Stream](docs/3d-shield-and-stream.md): Optional server-side 3D pixel streaming and blind forensic tracing.
+- [Deployment & Proxies](docs/deployment-and-security-proxies.md): Reverse-proxy deployment and `--trust-proxy` CIDR rules (`serve-3d`).
+
+## Development & Verification
+
+Prerequisites: Rust (`cargo`), `gcc`, `Node.js >= 20`, and `Go >= 1.21` (stdlib only for v2 polyglot tests).
+
+```bash
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
+make -C vibeslayer-native-core all
+./vibeslayer-native-core/bin/test_c_sdk
+(cd vibeslayer-native-core/sdk_go && go vet ./... && go test -v ./...)
+node --test vibeslayer-native-core/tests/test_v2_polyglot.js
+npm test --prefix vibeslayer-policy-kit
+npm test --prefix vibeslayer-suite
+```
+
+## Related Projects
+
+- [ProxySnare](https://github.com/HusX99/proxysnare): Middleware, reverse proxy, and browser guard for detecting and blocking intercepting HTTP proxies and repeaters.
+- [VeilBreak](https://github.com/HusX99/veilbreak): Browser integrity SDK, `<veil-break>` Shadow DOM Web Component, and reverse-proxy middleware for anti-detect browsers across Chromium and Gecko.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

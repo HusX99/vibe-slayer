@@ -147,6 +147,19 @@ int main(int argc, char **argv) {
     }
 
     size_t ct_hex_len = strlen(in_ct);
+    if ((ct_hex_len & 1U) != 0U) {
+        if (!stdin_mode) {
+            vs_secure_zero(in_ct, ct_hex_len);
+        }
+        vs_secure_zero(key32, sizeof(key32));
+        if (stdin_buf) {
+            vs_secure_zero(stdin_buf, 2048U * 6U + 1024U * 1024U);
+            free(stdin_buf);
+        }
+        dlclose(so);
+        fprintf(stderr, "BAD_HEX\n");
+        return 1;
+    }
     size_t ct_len = ct_hex_len / 2U;
     uint8_t *ct = (uint8_t *)malloc(ct_len ? ct_len : 1U);
     uint8_t *pt = (uint8_t *)malloc(ct_len ? ct_len : 1U);
