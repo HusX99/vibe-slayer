@@ -1,0 +1,104 @@
+# CircleCI v2.1 configuration — adapted from official CircleCI Linux VM + Rust/Polyglot template
+version: 2.1
+
+jobs:
+  verify-all-sdks-and-binaries:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    steps:
+      - checkout
+
+      - run:
+          name: Configure Rust stable, Node.js 22, Go, GCC & MinGW-w64 toolchains
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential pkg-config gcc-mingw-w64-x86-64
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustup toolchain install stable --profile minimal --component clippy rustfmt --target x86_64-pc-windows-gnu
+            rustup default stable
+            export NVM_DIR="/opt/circleci/.nvm"
+            [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+            nvm install 22
+            nvm alias default 22
+            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+            echo 'export NVM_DIR="/opt/circleci/.nvm"' >> "$BASH_ENV"
+            echo '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"' >> "$BASH_ENV"
+
+      - restore_cache:
+          keys:
+            - vibeslayer-cargo-v1-{{ checksum "Cargo.lock" }}
+            - vibeslayer-cargo-v1-
+
+      - run:
+          name: 1. Verify Rust Workspace (Clippy -D warnings, feature splits & release tests)
+          command: |
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            cargo check --locked -p vs-server --no-default-features --features web
+            cargo check --locked -p vs-server --no-default-features --features 3d
+            cargo test --locked --workspace --release
+
+      - run:
+          name: 2. Verify Hardened C99 SDK & Shared Library
+          command: |
+            make -C vibeslayer-native-core clean all
+            ./vibeslayer-native-core/bin/test_c_sdk
+
+      - run:
+          name: 3. Verify Go SDK (go vet + go test)
+          command: |
+            cd vibeslayer-native-core/sdk_go
+            go vet ./...
+            go test -v ./...
+
+      - run:
+          name: 4. Verify 3-Language Polyglot Interop (Rust + C99 + Go)
+          command: node --test vibeslayer-native-core/tests/test_v2_polyglot.js
+
+      - run:
+          name: 5. Verify Node/TypeScript SDKs (vibeslayer-suite & vibeslayer-policy-kit)
+          command: |
+            npm install --no-save typescript @types/node
+            for pkg in vibeslayer-suite vibeslayer-policy-kit; do
+              (
+                cd "$pkg"
+                npm test
+                npm pack --dry-run
+              )
+            done
+            ./node_modules/.bin/tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target ES2022 --types node vibeslayer-suite/src/index.d.ts vibeslayer-policy-kit/src/index.d.ts
+            ./node_modules/.bin/tsc --noEmit --strict --module esnext --moduleResolution bundler --target ES2022 --lib ES2022,DOM --types [] vibeslayer-suite/src/client/web-client.d.ts vibeslayer-suite/src/client/wasm-client.d.ts
+
+      - run:
+          name: 6. Build & Smoke-Test Standalone Linux + Windows Release Binaries
+          command: |
+            cargo build --locked --release --bin vibe-slayer
+            cargo build --locked --release --target x86_64-pc-windows-gnu --bin vibe-slayer
+            mkdir -p /tmp/vibe-slayer-artifacts
+            cp target/release/vibe-slayer /tmp/vibe-slayer-artifacts/vibe-slayer-linux-x86_64
+            cp target/x86_64-pc-windows-gnu/release/vibe-slayer.exe /tmp/vibe-slayer-artifacts/vibe-slayer-windows-x86_64.exe
+            cp vibeslayer-native-core/bin/libvibeslayer.so /tmp/vibe-slayer-artifacts/libvibeslayer-linux-x86_64.so
+            cp vibeslayer-native-core/sdk_c/vibeslayer.h /tmp/vibe-slayer-artifacts/vibeslayer.h
+            x86_64-w64-mingw32-gcc -O3 -std=c99 -Wall -Wextra -Werror -DVIBESLAYER_BUILD_DLL -shared -o /tmp/vibe-slayer-artifacts/libvibeslayer-windows-x86_64.dll vibeslayer-native-core/sdk_c/vibeslayer.c -lbcrypt
+            chmod +x /tmp/vibe-slayer-artifacts/vibe-slayer-linux-x86_64
+            (cd /tmp && /tmp/vibe-slayer-artifacts/vibe-slayer-linux-x86_64 demo)
+            (cd /tmp/vibe-slayer-artifacts && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - save_cache:
+          key: vibeslayer-cargo-v1-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+            - target
+
+      - store_artifacts:
+          path: /tmp/vibe-slayer-artifacts
+          destination: vibe-slayer-release
+
+workflows:
+  ci:
+    jobs:
+      - verify-all-sdks-and-binaries
