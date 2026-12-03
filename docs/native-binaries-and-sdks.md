@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [Beginner's Guide](./getting-started-beginners.md) · [Web & Web Components](./web-and-web-components.md) · [CLI & Configuration](./cli-and-configuration.md) · [Threat Model](./threat-model-and-benchmarks.md)
 
-Beyond live websites and 3D streams, Vibe-Slayer protects entire source repositories, `.env` secrets, compiled Linux x86-64 `ELF64` binaries (requires host `gcc` + `libc6-dev` at protection time), WebAssembly modules, and AI weights — and ships **wire-compatible `VSPK2` / `VSPK3` native SDKs** across **Rust, C/C++, Go, Python**, plus companion **Node.js** packages (`vibeslayer-suite` including `O(1)` 64 KiB chunked `.vsra` AI weights, and `vibeslayer-policy-kit`).
+Beyond live websites and 3D streams, Vibe-Slayer protects entire source repositories, `.env` secrets, compiled Linux x86-64 `ELF64` binaries (requires host `gcc` + `libc6-dev` at protection time), WebAssembly modules, and AI weights — and ships **wire-compatible `VSPK2` / `VSPK3` native SDKs** across **Rust, C/C++, and Go**, plus companion **Node.js** packages (`vibeslayer-suite` including `O(1)` 64 KiB chunked `.vsra` AI weights, and `vibeslayer-policy-kit`).
 
 ---
 
@@ -54,7 +54,7 @@ Point `./vibe-slayer` at any directory or individual file:
 
 ## 2. Wire-Compatible Container Formats (`VSPK2` & `VSPK3`)
 
-All four native SDKs (`Rust`, `C/C++`, `Go`, `Python`) interoperate over the exact same binary wire formats:
+All three native SDKs (`Rust`, `C/C++`, `Go`) interoperate over the exact same binary wire formats:
 
 - **`VSPK2`**: Self-describing domain/asset/context header + `HKDF-SHA256` per-asset key derivation + `RFC 8439 ChaCha20-Poly1305` AEAD.
 - **`VSPK3`**: Headerless `92 B` prefix (`salt(32) || nonce(12) || CMT4_HMAC(32) || Poly1305_tag(16)`) + `1024 B`-padded ciphertext. Omits plaintext magic bytes and metadata on disk; verifies key-committing `CMT4` in constant time before decrypting.
@@ -119,41 +119,6 @@ Available C exports:
 - `int vs_unseal_vspk2_for_asset(master_key32, expected_domain, expected_asset_id, expected_context, vspk_bytes, vspk_len, plain_out, plain_cap)`
 - `int vs_unseal_vspk3(master_key32, expected_domain, asset_id, expected_context, vspk_bytes, vspk_len, plain_out, plain_cap)`
 
-### Python (`vibeslayer-native-core/sdk_python/vibeslayer.py`)
-
-Backed directly by compiled `../bin/libvibeslayer.so` via Python's standard-library `ctypes` (build first with `make -C vibeslayer-native-core all` and run with `PYTHONPATH=vibeslayer-native-core/sdk_python`):
-
-```python
-from pathlib import Path
-from vibeslayer import ActionRule, ParamSpec, Policy
-
-policy = Policy(
-    master_key_hex=KEY_HEX,
-    enabled=True,  # Fail-closed default is False
-    actions={
-        "billing.load": ActionRule(
-            domain="billing",
-            context="prod-eu",
-            params={
-                "seats": ParamSpec(kind="int", min_val=1, max_val=1000),
-                "tier": ParamSpec(kind="enum", values=["pro", "enterprise"]),
-            },
-        )
-    },
-)
-
-try:
-    vspk3_bytes = Path("rules.vspk3").read_bytes()
-    plaintext = policy.unseal_action_vspk3(
-        action="billing.load",
-        params={"seats": 25, "tier": "enterprise"},
-        asset_id="pricing-rules-v1",
-        vspk_bytes=vspk3_bytes,
-    )
-finally:
-    policy.zeroize()
-```
-
 ### Go (`vibeslayer-native-core/sdk_go/vibeslayer.go`)
 
 Pure Go standard library implementation (no `cgo` required):
@@ -199,7 +164,7 @@ seal_vspk3_v2_stream(
 )?;
 let mut opened = Vec::new();
 unseal_vspk3_v2_stream(
-    &master_key, "billing", "pricing-rules-v1", "prod-eu",
+    &master_key, AeadAlg::Aes256Gcm, "billing", "pricing-rules-v1", "prod-eu",
     Cursor::new(&sealed), &mut opened,
 )?;
 ```

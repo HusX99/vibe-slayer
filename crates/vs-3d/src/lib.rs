@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -165,17 +165,37 @@ pub struct Scene3D {
     pub bbox_max: Vec3,
 }
 
+pub const MAX_GLB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_TOTAL_TEXTURE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SCENE_NODE_DEPTH: usize = 64;
+pub const MAX_VISITED_NODE_INSTANCES: usize = 16_384;
+pub const MAX_SCENE_TRIANGLES: usize = 2_000_000;
+
 impl Scene3D {
     /// Load any glTF 2.0 `.glb` binary from bytes with full recursive node transforms,
     /// negative-determinant winding correction, multi-material PBR textures, and `f64`
     /// NaN-safe unit-sphere normalization.
     pub fn from_glb_bytes(id: impl Into<String>, glb_bytes: &[u8]) -> Result<Self, ThreeDError> {
+        if (glb_bytes.len() as u64) > MAX_GLB_FILE_BYTES {
+            return Err(ThreeDError::Gltf(
+                "glTF/GLB asset exceeds 128 MiB limit".into(),
+            ));
+        }
         let (doc, buffers, images) =
             gltf::import_slice(glb_bytes).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
 
         let mut textures = Vec::with_capacity(images.len());
+        let mut cumulative_rgba_bytes: usize = 0;
         for img in &images {
             if img.width == 0 || img.height == 0 {
+                cumulative_rgba_bytes = cumulative_rgba_bytes
+                    .checked_add(4)
+                    .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
+                if cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+                    return Err(ThreeDError::Gltf(
+                        "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+                    ));
+                }
                 textures.push(Texture2D {
                     width: 1,
                     height: 1,
@@ -191,6 +211,14 @@ impl Scene3D {
                 .ok_or_else(|| ThreeDError::Gltf("texture byte size overflow".into()))?;
             if rgba_bytes > 64 * 1024 * 1024 {
                 return Err(ThreeDError::Gltf("texture exceeds 64 MiB limit".into()));
+            }
+            cumulative_rgba_bytes = cumulative_rgba_bytes
+                .checked_add(rgba_bytes)
+                .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
+            if cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+                return Err(ThreeDError::Gltf(
+                    "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+                ));
             }
             let rgba = match img.format {
                 gltf::image::Format::R8G8B8A8 if img.pixels.len() >= rgba_bytes => {
@@ -280,10 +308,23 @@ impl Scene3D {
         fn visit_node(
             node: &gltf::Node,
             parent_world: Mat4,
+            depth: usize,
+            visited_nodes: &mut usize,
             buffers: &[gltf::buffer::Data],
             default_mat_idx: usize,
             out: &mut Vec<Triangle>,
-        ) {
+        ) -> Result<(), ThreeDError> {
+            if depth > MAX_SCENE_NODE_DEPTH {
+                return Err(ThreeDError::Gltf(format!(
+                    "scene graph exceeds max recursion depth {MAX_SCENE_NODE_DEPTH}"
+                )));
+            }
+            *visited_nodes = visited_nodes.saturating_add(1);
+            if *visited_nodes > MAX_VISITED_NODE_INSTANCES {
+                return Err(ThreeDError::Gltf(format!(
+                    "scene graph exceeds max visited node instances {MAX_VISITED_NODE_INSTANCES}"
+                )));
+            }
             let world = parent_world * node_local_mat(node);
             let m3 = Mat3::from_mat4(world);
             let det = m3.determinant();
@@ -302,10 +343,22 @@ impl Scene3D {
                         ) {
                             continue;
                         }
+                        if let Some(idx_acc) = prim.indices() {
+                            if idx_acc.count() > MAX_SCENE_TRIANGLES * 3 + 2 {
+                                return Err(ThreeDError::Gltf(format!(
+                                    "primitive index count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                                )));
+                            }
+                        }
                         let reader = prim.reader(|b| Some(&buffers[b.index()]));
                         let Some(pos_iter) = reader.read_positions() else {
                             continue;
                         };
+                        if pos_iter.len() > MAX_SCENE_TRIANGLES * 3 + 2 {
+                            return Err(ThreeDError::Gltf(format!(
+                                "primitive vertex count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                            )));
+                        }
                         let positions: Vec<Vec3> = pos_iter.map(Vec3::from_array).collect();
                         let normals: Option<Vec<Vec3>> = reader
                             .read_normals()
@@ -320,7 +373,7 @@ impl Scene3D {
                         };
                         let mat_idx = prim.material().index().unwrap_or(default_mat_idx);
 
-                        let mut push_tri = |a: u32, b: u32, c: u32| {
+                        let mut push_tri = |a: u32, b: u32, c: u32| -> Result<(), ThreeDError> {
                             let (i0, mut i1, mut i2) = (a as usize, b as usize, c as usize);
                             if flip_winding {
                                 std::mem::swap(&mut i1, &mut i2);
@@ -329,13 +382,18 @@ impl Scene3D {
                                 || i1 >= positions.len()
                                 || i2 >= positions.len()
                             {
-                                return;
+                                return Ok(());
                             }
                             let p0 = world.transform_point3(positions[i0]);
                             let p1 = world.transform_point3(positions[i1]);
                             let p2 = world.transform_point3(positions[i2]);
                             if !(p0.is_finite() && p1.is_finite() && p2.is_finite()) {
-                                return;
+                                return Ok(());
+                            }
+                            if out.len() >= MAX_SCENE_TRIANGLES {
+                                return Err(ThreeDError::Gltf(format!(
+                                    "scene exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                                )));
                             }
                             let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
                             let n_at = |idx: usize| -> Vec3 {
@@ -356,26 +414,27 @@ impl Scene3D {
                                 uv: [uv_at(i0), uv_at(i1), uv_at(i2)],
                                 material_idx: mat_idx,
                             });
+                            Ok(())
                         };
 
                         match mode {
                             gltf::mesh::Mode::Triangles => {
                                 for tri in raw_indices.as_chunks::<3>().0 {
-                                    push_tri(tri[0], tri[1], tri[2]);
+                                    push_tri(tri[0], tri[1], tri[2])?;
                                 }
                             }
                             gltf::mesh::Mode::TriangleStrip => {
                                 for i in 0..raw_indices.len().saturating_sub(2) {
                                     if i % 2 == 0 {
-                                        push_tri(raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]);
+                                        push_tri(raw_indices[i], raw_indices[i + 1], raw_indices[i + 2])?;
                                     } else {
-                                        push_tri(raw_indices[i + 1], raw_indices[i], raw_indices[i + 2]);
+                                        push_tri(raw_indices[i + 1], raw_indices[i], raw_indices[i + 2])?;
                                     }
                                 }
                             }
                             gltf::mesh::Mode::TriangleFan => {
                                 for i in 1..raw_indices.len().saturating_sub(1) {
-                                    push_tri(raw_indices[0], raw_indices[i], raw_indices[i + 1]);
+                                    push_tri(raw_indices[0], raw_indices[i], raw_indices[i + 1])?;
                                 }
                             }
                             _ => {}
@@ -384,13 +443,31 @@ impl Scene3D {
                 }
             }
             for child in node.children() {
-                visit_node(&child, world, buffers, default_mat_idx, out);
+                visit_node(
+                    &child,
+                    world,
+                    depth + 1,
+                    visited_nodes,
+                    buffers,
+                    default_mat_idx,
+                    out,
+                )?;
             }
+            Ok(())
         }
 
+        let mut visited_nodes: usize = 0;
         if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
             for root in scene.nodes() {
-                visit_node(&root, Mat4::IDENTITY, &buffers, default_mat_idx, &mut triangles);
+                visit_node(
+                    &root,
+                    Mat4::IDENTITY,
+                    1,
+                    &mut visited_nodes,
+                    &buffers,
+                    default_mat_idx,
+                    &mut triangles,
+                )?;
             }
         } else {
             // Deduplicate root nodes when glTF omits `scenes` array (MED-14)
@@ -402,7 +479,15 @@ impl Scene3D {
             }
             for node in doc.nodes() {
                 if !children.contains(&node.index()) {
-                    visit_node(&node, Mat4::IDENTITY, &buffers, default_mat_idx, &mut triangles);
+                    visit_node(
+                        &node,
+                        Mat4::IDENTITY,
+                        1,
+                        &mut visited_nodes,
+                        &buffers,
+                        default_mat_idx,
+                        &mut triangles,
+                    )?;
                 }
             }
         }
@@ -473,7 +558,21 @@ impl Scene3D {
     }
 
     pub fn from_glb_file(id: impl Into<String>, path: &Path) -> Result<Self, ThreeDError> {
-        let raw = std::fs::read(path)?;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_GLB_FILE_BYTES {
+            return Err(ThreeDError::Gltf(format!(
+                "glTF/GLB file exceeds 128 MiB limit ({} bytes)",
+                meta.len()
+            )));
+        }
+        let mut raw = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+        file.take(MAX_GLB_FILE_BYTES + 1).read_to_end(&mut raw)?;
+        if (raw.len() as u64) > MAX_GLB_FILE_BYTES {
+            return Err(ThreeDError::Gltf(
+                "glTF/GLB file exceeds 128 MiB limit".into(),
+            ));
+        }
         Self::from_glb_bytes(id, &raw)
     }
 }
@@ -1253,5 +1352,90 @@ mod tests {
         assert_eq!(budget.visited_bins(), budget.max_bins_allowed);
         assert!(accepted >= budget.max_bins_allowed);
         assert!(rejected > 100);
+    }
+
+    fn build_synthetic_glb(nodes_json: &str, tri_count: usize) -> Vec<u8> {
+        let mut bin = Vec::with_capacity(tri_count * 36);
+        for _ in 0..tri_count {
+            for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                for c in p {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        let vert_count = tri_count * 3;
+        let root = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"#,
+                r#""nodes":{nodes},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"mode":4}}]}}],"#,
+                r#""buffers":[{{"byteLength":{blen}}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{blen}}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":{vcount},"type":"VEC3","min":[0.0,0.0,0.0],"max":[1.0,1.0,0.0]}}]}}"#
+            ),
+            nodes = nodes_json,
+            blen = bin.len(),
+            vcount = vert_count
+        );
+        let mut json_bytes = root.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn gltf_node_depth_and_dag_instance_caps_prevent_stack_and_memory_exhaustion() {
+        // 1. Linear chain of 70 nodes (> MAX_SCENE_NODE_DEPTH = 64) fails cleanly
+        let mut chain = Vec::new();
+        for i in 0..70usize {
+            if i < 69 {
+                chain.push(format!(r#"{{"children":[{}]}}"#, i + 1));
+            } else {
+                chain.push(r#"{"mesh":0}"#.to_string());
+            }
+        }
+        let deep_glb = build_synthetic_glb(&format!("[{}]", chain.join(",")), 1);
+        let err_deep = Scene3D::from_glb_bytes("deep", &deep_glb).unwrap_err();
+        assert!(err_deep.to_string().contains("recursion depth"));
+
+        // 2. Binary DAG of 16 levels (2^15 = 32,768 leaf instances > 16,384, depth 16 <= 64) fails cleanly
+        let mut dag = Vec::new();
+        for i in 0..16usize {
+            if i < 15 {
+                dag.push(format!(r#"{{"children":[{next},{next}]}}"#, next = i + 1));
+            } else {
+                dag.push(r#"{"mesh":0}"#.to_string());
+            }
+        }
+        let dag_glb = build_synthetic_glb(&format!("[{}]", dag.join(",")), 1);
+        let err_dag = Scene3D::from_glb_bytes("dag", &dag_glb).unwrap_err();
+        assert!(err_dag.to_string().contains("visited node instances"));
+
+        // 3. Binary DAG of 14 levels (16,383 visited instances <= 16,384, 8,192 leaves * 300 tris = 2,457,600 > 2,000,000)
+        let mut tri_dag = Vec::new();
+        for i in 0..14usize {
+            if i < 13 {
+                tri_dag.push(format!(r#"{{"children":[{next},{next}]}}"#, next = i + 1));
+            } else {
+                tri_dag.push(r#"{"mesh":0}"#.to_string());
+            }
+        }
+        let tri_glb = build_synthetic_glb(&format!("[{}]", tri_dag.join(",")), 300);
+        let err_tri = Scene3D::from_glb_bytes("tri_cap", &tri_glb).unwrap_err();
+        assert!(err_tri.to_string().contains("max triangle limit"));
     }
 }

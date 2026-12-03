@@ -8,6 +8,84 @@ function getSubtle() {
   return s;
 }
 
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder("utf-8");
+const AB_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength"
+)?.get;
+const VALID_SUITE_PRODUCTS = new Set([
+  "web",
+  "wasm",
+  "spatial-3d",
+  "native",
+  "desktop",
+  "mobile",
+  "data-ai",
+]);
+
+function isArrayBufferBrand(value) {
+  if (value instanceof ArrayBuffer) return true;
+  if (!value || typeof value !== "object" || !AB_BYTE_LENGTH_GETTER) return false;
+  try {
+    AB_BYTE_LENGTH_GETTER.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function toUint8Array(input) {
+  if (input instanceof Uint8Array) {
+    return input;
+  }
+  if (isArrayBufferBrand(input)) {
+    return new Uint8Array(input);
+  }
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new Error("EXPECTED_BYTE_BUFFER");
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function bytesToBase64Url(bytes) {
+  const u8 = toUint8Array(bytes);
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+  }
+  return globalThis.btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(str) {
+  if (typeof str !== "string") {
+    throw new Error("BAD_BASE64URL");
+  }
+  const clean = str.replace(/[\t\n\r ]+/g, "");
+  if (!/^[A-Za-z0-9+/_=-]*$/.test(clean)) {
+    throw new Error("BAD_BASE64URL");
+  }
+  const b64 = clean.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (b64.length % 4)) % 4;
+  if (b64.length % 4 === 1) {
+    throw new Error("BAD_BASE64URL");
+  }
+  const bin = globalThis.atob(b64 + "=".repeat(padLen));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
 const ANTI_STEALTH_THRESHOLDS = Object.freeze({
   off: Infinity,
   balanced: 4,
@@ -34,7 +112,7 @@ function osFamilyFromStr(val) {
 }
 
 async function sha256HexClient(text) {
-  const bytes = new TextEncoder().encode(text);
+  const bytes = UTF8_ENC.encode(text);
   const digest = await getSubtle().digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -42,7 +120,7 @@ async function sha256HexClient(text) {
 /**
  * Evaluates Tier-4 stealth/anti-detect browser physics invariants (CloakBrowser, GoLogin,
  * AdsPower, noise-injecting Chromium forks) + CDP Runtime.enable & navigator.webdriver.
- * Safe in pure Node.js (returns clean score=0 unless explicit `telemetry` is supplied).
+ * Safe in both browsers and Node.js (zero Node `Buffer` dependency).
  */
 async function collectStealthAttestation({
   mode = "off",
@@ -238,19 +316,28 @@ async function verifyStealthAttestation({
 }
 
 function parseClientVspk(buf) {
-  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-  if (b.length < 36 || b.subarray(0, 4).toString("ascii") !== "VSPK") {
+  const b = toUint8Array(buf);
+  if (
+    b.byteLength < 36 ||
+    b[0] !== 0x56 || // 'V'
+    b[1] !== 0x53 || // 'S'
+    b[2] !== 0x50 || // 'P'
+    b[3] !== 0x4b    // 'K'
+  ) {
     throw new Error("BAD_VSPK");
   }
-  const version = b.readUInt8(4);
-  const cipherId = b.readUInt8(5);
-  const hdrLen = b.readUInt16LE(6);
-  if (version !== 1 || (cipherId !== 1 && cipherId !== 2) || 36 + hdrLen > b.length) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const version = dv.getUint8(4);
+  const cipherId = dv.getUint8(5);
+  const hdrLen = dv.getUint16(6, true);
+  if (version !== 1 || (cipherId !== 1 && cipherId !== 2) || 36 + hdrLen > b.byteLength) {
     throw new Error("BAD_VSPK_HEADER");
   }
-  const iv = b.subarray(8, 20);
-  const tag = b.subarray(20, 36);
-  const header = JSON.parse(b.subarray(36, 36 + hdrLen).toString("utf8"));
+  // Copy into fresh ArrayBuffer-backed Uint8Arrays so SharedArrayBuffer-backed inputs work in WebCrypto
+  const iv = new Uint8Array(b.subarray(8, 20));
+  const tag = new Uint8Array(b.subarray(20, 36));
+  const hdrSlice = new Uint8Array(b.subarray(36, 36 + hdrLen));
+  const header = JSON.parse(UTF8_DEC.decode(hdrSlice));
   if (!header || typeof header !== "object" || Array.isArray(header)) {
     throw new Error("BAD_VSPK_HEADER");
   }
@@ -259,9 +346,15 @@ function parseClientVspk(buf) {
 }
 
 async function verifyGrantEd25519Client(grant, authorityPublicKeySpkiB64) {
-  const pubSpkiB64 = authorityPublicKeySpkiB64;
-  if (!grant || typeof grant.token !== "string" || typeof pubSpkiB64 !== "string" || !pubSpkiB64) {
+  const pubSpkiB64 =
+    typeof authorityPublicKeySpkiB64 === "string"
+      ? authorityPublicKeySpkiB64.replace(/[\t\n\r ]+/g, "")
+      : "";
+  if (!grant || typeof grant.token !== "string" || !pubSpkiB64) {
     throw new Error("MISSING_GRANT_SIGNATURE_KEY");
+  }
+  if (/\s/.test(grant.token)) {
+    throw new Error("MALFORMED_GRANT_TOKEN");
   }
   const parts = grant.token.split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
@@ -270,7 +363,7 @@ async function verifyGrantEd25519Client(grant, authorityPublicKeySpkiB64) {
   const [bodyB64, sigB64] = parts;
   const verifyKey = await getSubtle().importKey(
     "spki",
-    Buffer.from(pubSpkiB64, "base64url"),
+    base64UrlToBytes(pubSpkiB64),
     { name: "Ed25519" },
     false,
     ["verify"]
@@ -278,15 +371,41 @@ async function verifyGrantEd25519Client(grant, authorityPublicKeySpkiB64) {
   const valid = await getSubtle().verify(
     { name: "Ed25519" },
     verifyKey,
-    Buffer.from(sigB64, "base64url"),
-    Buffer.from(bodyB64, "utf8")
+    base64UrlToBytes(sigB64),
+    UTF8_ENC.encode(bodyB64)
   );
   if (!valid) {
     throw new Error("BAD_GRANT_SIGNATURE");
   }
-  const claims = JSON.parse(Buffer.from(bodyB64, "base64url").toString("utf8"));
-  if (!claims || typeof claims !== "object" || !Number.isFinite(claims.exp)) {
+  const claims = JSON.parse(UTF8_DEC.decode(base64UrlToBytes(bodyB64)));
+  if (
+    !claims ||
+    typeof claims !== "object" ||
+    Array.isArray(claims) ||
+    typeof claims.v !== "string" ||
+    typeof claims.jti !== "string" ||
+    !claims.jti ||
+    typeof claims.sub !== "string" ||
+    typeof claims.act !== "string" ||
+    typeof claims.prd !== "string" ||
+    !VALID_SUITE_PRODUCTS.has(claims.prd) ||
+    typeof claims.aid !== "string" ||
+    typeof claims.org !== "string" ||
+    !Number.isFinite(claims.iat) ||
+    !Number.isFinite(claims.exp) ||
+    typeof claims.wmId !== "string" ||
+    (claims.ecdh !== null &&
+      claims.ecdh !== undefined &&
+      (typeof claims.ecdh !== "object" ||
+        Array.isArray(claims.ecdh) ||
+        typeof claims.ecdh.serverPublicKeySpkiB64 !== "string" ||
+        typeof claims.ecdh.wrapIvB64 !== "string" ||
+        typeof claims.ecdh.wrappedKeyWithTagB64 !== "string"))
+  ) {
     throw new Error("MALFORMED_GRANT_CLAIMS");
+  }
+  if (claims.ecdh === undefined) {
+    claims.ecdh = null;
   }
   if (claims.exp <= Date.now()) {
     throw new Error("LEASE_EXPIRED");
@@ -296,8 +415,8 @@ async function verifyGrantEd25519Client(grant, authorityPublicKeySpkiB64) {
 
 async function createBrowserEphemeralSession({ antiStealth = "off", ticket = "", telemetry = null } = {}) {
   const kp = await getSubtle().generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
-  const spki = Buffer.from(await getSubtle().exportKey("spki", kp.publicKey));
-  const publicKeySpkiB64 = spki.toString("base64url");
+  const spki = new Uint8Array(await getSubtle().exportKey("spki", kp.publicKey));
+  const publicKeySpkiB64 = bytesToBase64Url(spki);
   const attest = await collectStealthAttestation({
     mode: antiStealth,
     ticket,
@@ -362,7 +481,7 @@ async function unsealVspkClient({
   const sub = getSubtle();
   const serverPub = await sub.importKey(
     "spki",
-    Buffer.from(claims.ecdh.serverPublicKeySpkiB64, "base64url"),
+    base64UrlToBytes(claims.ecdh.serverPublicKeySpkiB64),
     { name: "ECDH", namedCurve: "P-256" },
     false,
     []
@@ -371,9 +490,9 @@ async function unsealVspkClient({
   const hkdfBase = await sub.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
   new Uint8Array(sharedBits).fill(0);
 
-  const wrapInfo = Buffer.from(`VS_ECDH_WRAP_V1|${claims.prd}|${claims.aid}|${claims.org}`, "utf8");
+  const wrapInfo = UTF8_ENC.encode(`VS_ECDH_WRAP_V1|${claims.prd}|${claims.aid}|${claims.org}`);
   const wrapKey = await sub.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: Buffer.from(claims.jti, "utf8"), info: wrapInfo },
+    { name: "HKDF", hash: "SHA-256", salt: UTF8_ENC.encode(claims.jti), info: wrapInfo },
     hkdfBase,
     { name: "AES-GCM", length: 256 },
     false,
@@ -382,11 +501,11 @@ async function unsealVspkClient({
 
   const contentKey = await sub.unwrapKey(
     "raw",
-    Buffer.from(claims.ecdh.wrappedKeyWithTagB64, "base64url"),
+    base64UrlToBytes(claims.ecdh.wrappedKeyWithTagB64),
     wrapKey,
     {
       name: "AES-GCM",
-      iv: Buffer.from(claims.ecdh.wrapIvB64, "base64url"),
+      iv: base64UrlToBytes(claims.ecdh.wrapIvB64),
       additionalData: wrapInfo,
       tagLength: 128,
     },
@@ -395,13 +514,13 @@ async function unsealVspkClient({
     ["decrypt"]
   );
 
-  const aad = Buffer.from(`VSPK1|${header.domain}|${header.assetId}|${header.origin}`, "utf8");
+  const aad = UTF8_ENC.encode(`VSPK1|${header.domain}|${header.assetId}|${header.origin}`);
   const plainAb = await sub.decrypt(
     { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
     contentKey,
-    Buffer.concat([ciphertext, tag])
+    concatBytes(ciphertext, tag)
   );
-  return Buffer.from(plainAb);
+  return new Uint8Array(plainAb);
 }
 
 module.exports = {
@@ -411,4 +530,6 @@ module.exports = {
   createBrowserEphemeralSession,
   verifyGrantEd25519Client,
   unsealVspkClient,
+  bytesToBase64Url,
+  base64UrlToBytes,
 };

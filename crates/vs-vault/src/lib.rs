@@ -907,7 +907,7 @@ pub fn unseal_vspk3_v1(
     Ok(out)
 }
 
-/// Audited `ring` ChaCha20-Poly1305 legacy **VSPK2** container seal (for C/Go/Python compat).
+/// Audited `ring` ChaCha20-Poly1305 legacy **VSPK2** container seal (for C/Go compat).
 pub fn pack_vspk2(
     master_key: &SecretKey32,
     domain: &str,

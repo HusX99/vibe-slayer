@@ -2,6 +2,8 @@
 
 const { unsealVspkClient } = require("./web-client.js");
 
+const UTF8_DEC = new TextDecoder("utf-8");
+
 async function unsealToGpuBuffersClient({
   vspkBytes,
   grant,
@@ -18,23 +20,30 @@ async function unsealToGpuBuffersClient({
     authorityPublicKeySpkiB64,
   });
   try {
-    if (plain.length < 16 || plain.subarray(0, 4).toString("ascii") !== "VS3D") {
+    if (
+      plain.byteLength < 16 ||
+      plain[0] !== 0x56 || // 'V'
+      plain[1] !== 0x53 || // 'S'
+      plain[2] !== 0x33 || // '3'
+      plain[3] !== 0x44    // 'D'
+    ) {
       throw new Error("BAD_VS3D");
     }
-    const descLen = plain.readUInt32LE(4);
-    const posByteLen = plain.readUInt32LE(8);
-    const binByteLen = plain.readUInt32LE(12);
+    const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+    const descLen = dv.getUint32(4, true);
+    const posByteLen = dv.getUint32(8, true);
+    const binByteLen = dv.getUint32(12, true);
     const posStart = 16 + descLen;
     const binStart = posStart + posByteLen;
-    if ((posByteLen & 1) !== 0 || binStart + binByteLen > plain.length) {
+    if ((posByteLen & 1) !== 0 || binStart + binByteLen > plain.byteLength) {
       throw new Error("TRUNCATED_VS3D");
     }
 
-    const desc = JSON.parse(plain.subarray(16, posStart).toString("utf8"));
-    const alignedPosBuf = Buffer.from(plain.subarray(posStart, binStart));
+    const desc = JSON.parse(UTF8_DEC.decode(plain.subarray(16, posStart)));
+    const alignedPosBytes = plain.slice(posStart, binStart);
     const positionsInt16 = new Int16Array(
-      alignedPosBuf.buffer,
-      alignedPosBuf.byteOffset,
+      alignedPosBytes.buffer,
+      alignedPosBytes.byteOffset,
       posByteLen / 2
     );
 
@@ -44,7 +53,7 @@ async function unsealToGpuBuffersClient({
       boundsMin: desc.boundsMin,
       boundsMax: desc.boundsMax,
       positionsInt16,
-      gpuStreamBytes: Buffer.from(plain.subarray(binStart, binStart + binByteLen)),
+      gpuStreamBytes: plain.slice(binStart, binStart + binByteLen),
     };
   } finally {
     plain.fill(0);

@@ -215,8 +215,8 @@
 
     <rect x="756" y="362" width="248" height="56" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
     <circle cx="771" cy="378" r="3" fill="#10B981"/>
-    <text class="sans node-ttl-sm" x="781" y="381.5">4-Language Polyglot SDKs</text>
-    <text class="mono mono-hi" x="768" y="397.5">Rust · C99 (libvibeslayer) · Go · Py</text>
+    <text class="sans node-ttl-sm" x="781" y="381.5">3-Language Polyglot SDKs</text>
+    <text class="mono mono-hi" x="768" y="397.5">Rust · C99 (libvibeslayer) · Go</text>
     <text class="sans line-lo" x="768" y="411">Wire-identical AEAD + CMT-4 parity</text>
 
     <rect x="756" y="426" width="248" height="56" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>

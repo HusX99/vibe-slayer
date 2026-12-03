@@ -99,8 +99,4 @@ make -C vibeslayer-native-core bench
 # Companion JavaScript packages (including Web Component antiStealth tests)
 npm test --prefix vibeslayer-suite
 npm test --prefix vibeslayer-policy-kit
-
-# Public multi-domain tool comparison (esbuild, terser, javascript-obfuscator, js-confuser, strip, UPX, OpenSSL)
-npm --prefix benchmarks install
-python3 benchmarks/run_unbiased_benchmark.py
 ```

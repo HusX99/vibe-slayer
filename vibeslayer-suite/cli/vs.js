@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
+  CONFIG,
   deriveAssetKey32,
   packVspk,
   parseVspkHeader,
@@ -112,7 +113,7 @@ function parseRunArgs(args) {
 }
 
 function printHelp() {
-  console.log(`vibeslayer-suite CLI (v0.8.0-beta.2)
+  console.log(`vibeslayer-suite CLI (v${CONFIG.VERSION})
 
 Protect a file or an entire repo in one command:
   vs <file-or-folder> [-o <output>] [--standalone] [--seal-all] [--vault]
@@ -170,7 +171,7 @@ async function main() {
       keyFile,
       JSON.stringify(
         {
-          version: "0.8.0-beta.2",
+          version: CONFIG.VERSION,
           masterKeyHex: crypto.randomBytes(32).toString("hex"),
           signingPrivateKeyPem: kp.privateKey.export({ type: "pkcs8", format: "pem" }),
           signingPublicKeyPem: kp.publicKey.export({ type: "spki", format: "pem" }),
@@ -281,7 +282,7 @@ async function main() {
     } else {
       console.log(`[+] Protected repo (${res.counts.total} files): ${res.outputDir}`);
       console.log(
-        `    Engines: vspk3=${res.counts.vspk3}, wrap-elf=${res.counts.wrapElf}, vault-elf=${res.counts.freestandingVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
+        `    Engines: vspk3=${res.counts.vspk3}, vspk3-exec=${res.counts.vspk3Exec}, vault-elf=${res.counts.nativeVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
       );
       console.log(`[+] Manifest (no secrets): ${res.manifestPath}`);
       console.log(`[+] Keys saved (0600, gitignored): ${res.keysFile}`);

@@ -337,7 +337,7 @@ enum Commands {
         out_path: PathBuf,
     },
 
-    /// [Compat] Seal a file into VSPK3 (defaults to v1 for C/Go/Py interop; pass --v2 for 64-bit STREAM)
+    /// [Compat] Seal a file into VSPK3 (defaults to v1 for C/Go interop; pass --v2 for 64-bit STREAM)
     PackV3 {
         #[command(flatten)]
         key_args: KeyArgs,
@@ -607,6 +607,18 @@ fn create_unique_sibling_temp(out_path: &Path) -> Result<(TempFileGuard, File), 
     Err("unable to allocate unique temp file".into())
 }
 
+fn write_atomic_0600(out_path: &Path, data: &[u8]) -> Result<(), String> {
+    let (tmp_guard, mut out_f) = create_unique_sibling_temp(out_path)?;
+    out_f
+        .write_all(data)
+        .map_err(|e| format!("write output failed: {e}"))?;
+    out_f
+        .sync_all()
+        .map_err(|e| format!("sync output failed: {e}"))?;
+    drop(out_f);
+    tmp_guard.persist(out_path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vault_seal_cmd(
     in_path: &Path,
@@ -622,7 +634,7 @@ fn vault_seal_cmd(
         let plain = fs::read(in_path).map_err(|e| format!("read input failed: {e}"))?;
         let sealed =
             seal_vspk3_v1(key, domain, asset_id, context, &plain).map_err(|e| e.to_string())?;
-        fs::write(out_path, &sealed).map_err(|e| format!("write output failed: {e}"))?;
+        write_atomic_0600(out_path, &sealed)?;
         return Ok(serde_json::json!({
             "ok": true,
             "format": "vspk3-v1",
@@ -1100,7 +1112,8 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             let bytes = bundle
                 .to_bytes()
                 .map_err(|e| (1, format!("serialize bundle failed: {e}")))?;
-            fs::write(&out, &bytes).map_err(|e| (1, format!("write bundle failed: {e}")))?;
+            write_atomic_0600(&out, &bytes)
+                .map_err(|e| (1, format!("write bundle failed: {e}")))?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -1136,7 +1149,29 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     "pass --auth-key-file <PATH> (recommended) or explicit --allow-anonymous-public-site".into(),
                 ));
             }
-            let raw = fs::read(&bundle).map_err(|e| (1, format!("read bundle failed: {e}")))?;
+            let bundle_file =
+                File::open(&bundle).map_err(|e| (1, format!("open bundle failed: {e}")))?;
+            let bundle_meta = bundle_file
+                .metadata()
+                .map_err(|e| (1, format!("stat bundle failed: {e}")))?;
+            if bundle_meta.len() > MAX_WEB_BUNDLE_BYTES {
+                return Err((
+                    1,
+                    format!(
+                        "web bundle {} exceeds 128 MiB cap ({} bytes)",
+                        bundle.display(),
+                        bundle_meta.len()
+                    ),
+                ));
+            }
+            let mut raw = Vec::with_capacity((bundle_meta.len() as usize).min(16 * 1024 * 1024));
+            bundle_file
+                .take(MAX_WEB_BUNDLE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| (1, format!("read bundle failed: {e}")))?;
+            if (raw.len() as u64) > MAX_WEB_BUNDLE_BYTES {
+                return Err((1, "web bundle exceeds 128 MiB cap".into()));
+            }
             let wb = WebBundle::from_bytes(master, &raw).map_err(|e| (3, e))?;
             let state = WebServerState::new(
                 Arc::new(wb),
@@ -1273,7 +1308,7 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             let plain = fs::read(&in_path).map_err(|e| (1, format!("read failed: {e}")))?;
             let vspk = pack_vspk2(&k, &domain, &asset_id, &context, &plain)
                 .map_err(|e| (1, e.to_string()))?;
-            fs::write(&out_path, &vspk).map_err(|e| (1, format!("write failed: {e}")))?;
+            write_atomic_0600(&out_path, &vspk).map_err(|e| (1, format!("write failed: {e}")))?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -1297,7 +1332,8 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             let blob = fs::read(&in_path).map_err(|e| (1, format!("read failed: {e}")))?;
             let plain = unseal_vspk2(&k, &domain, asset_id.as_deref(), &context, &blob)
                 .map_err(|e| (3, e.to_string()))?;
-            fs::write(&out_path, &plain).map_err(|e| (1, format!("write failed: {e}")))?;
+            write_atomic_0600(&out_path, &plain)
+                .map_err(|e| (1, format!("write failed: {e}")))?;
             println!("{}", serde_json::json!({ "ok": true, "plainBytes": plain.len() }));
             Ok(())
         }
@@ -1379,6 +1415,7 @@ mod tests {
             "scan ./my-repo",
             "bundle website ./dist",
             "serve ./site.vsweb on port 8081",
+            "serve public ./site.vsweb on port 8081",
             "mint token",
         ];
         for s in samples {

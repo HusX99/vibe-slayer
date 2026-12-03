@@ -123,8 +123,8 @@ sequenceDiagram
 Convert any suspect PNG/JPEG frame (at the exact stream resolution, uncropped/unscaled) back to raw 24-bit `RGB` bytes (`width × height × 3`) and run `trace-stream-frame`:
 
 ```bash
-# Example: convert a captured PNG to raw RGB with Python/Pillow
-python3 -c 'from PIL import Image; open("frame.rgb","wb").write(Image.open("leaked.png").convert("RGB").tobytes())'
+# Example: convert a captured PNG to raw RGB with ImageMagick or ffmpeg
+convert leaked.png -depth 8 rgb:frame.rgb
 
 ./vibe-slayer trace-stream-frame \
   --dir ./dist/hero_shielded \

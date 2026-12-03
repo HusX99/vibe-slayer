@@ -1,0 +1,243 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Workspace & SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Rust clippy (--locked, -D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests (--locked, --release)
+        run: cargo test --locked --workspace --release
+
+      - name: vibeslayer-suite tests & strict Node + DOM TypeScript checks
+        working-directory: vibeslayer-suite
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts .ci_dom_typecheck.mts .ci_dom_tsconfig.json' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import {
+            CONFIG,
+            defineSuitePolicy,
+            createLeaseAuthority,
+            webProduct,
+            wasmProduct,
+            spatial3dProduct,
+            nativeProduct,
+            desktopProduct,
+            mobileProduct,
+            dataAiProduct,
+            autoProtect,
+          } from "vibeslayer-suite";
+          const policy = defineSuitePolicy({
+            enabled: true,
+            masterKey: "00".repeat(32),
+            signingPrivateKeyPem: "pem",
+            signingPublicKeyPem: "pem",
+            actions: {
+              "web.load": { product: "web", params: { seats: { type: "int", min: 1, max: 100 } } },
+            },
+          });
+          const auth = createLeaseAuthority(policy);
+          void CONFIG; void auth; void webProduct; void wasmProduct; void spatial3dProduct;
+          void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+          cat <<'EOF' > .ci_dom_typecheck.mts
+          import { createBrowserEphemeralSession, unsealVspkClient, verifyGrantEd25519Client } from "./src/client/web-client.js";
+          import { instantiateSealedWasmClient } from "./src/client/wasm-client.js";
+          import { unsealToGpuBuffersClient } from "./src/client/spatial3d-client.js";
+          import { unsealSingleChunkBytesClient } from "./src/client/data-ai-client.js";
+          import type { IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims } from "./src/client/types.js";
+          void createBrowserEphemeralSession; void unsealVspkClient; void verifyGrantEd25519Client;
+          void instantiateSealedWasmClient; void unsealToGpuBuffersClient; void unsealSingleChunkBytesClient;
+          export type _DomChecks = [IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims];
+          EOF
+          cat <<'EOF' > .ci_dom_tsconfig.json
+          {
+            "compilerOptions": {
+              "noEmit": true,
+              "strict": true,
+              "module": "nodenext",
+              "moduleResolution": "nodenext",
+              "target": "es2022",
+              "lib": ["ES2022", "DOM"],
+              "types": []
+            },
+            "files": [".ci_dom_typecheck.mts"]
+          }
+          EOF
+          npx tsc -p .ci_dom_tsconfig.json
+
+      - name: vibeslayer-policy-kit tests & strict TypeScript checks
+        working-directory: vibeslayer-policy-kit
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import { definePolicy, createGateway } from "vibeslayer-policy-kit";
+          const policy = definePolicy({
+            signingSecret: "test-secret-0123456789abcdef0123456789",
+            actions: {
+              ping: {
+                mode: "server-only",
+                params: { seats: { type: "int", min: 1, max: 1000 } },
+                handler: ({ params }: { params: { seats: number } }) => ({ ok: true, quoteUsd: params.seats * 49 }),
+              },
+            },
+          });
+          void createGateway(policy);
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: vibe-slayer
+            lib_name: libvibeslayer.so
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: vibe-slayer.exe
+            lib_name: libvibeslayer.dll
+            ext: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: vibe-slayer
+            lib_name: libvibeslayer.dylib
+            ext: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Rust CLI (--locked, --release)
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin vibe-slayer
+
+      - name: Build C99 shared library & stage archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME:-dev}"
+          PKG="vibe-slayer-${VER}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${PKG}/"
+          chmod +x "dist/${PKG}/${{ matrix.bin_name }}"
+          gcc -O3 -fPIC -shared -fvisibility=hidden -fstack-protector-strong \
+            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
+            -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/${PKG}/${{ matrix.lib_name }}"
+          strip --strip-unneeded "dist/${PKG}/${{ matrix.lib_name }}"
+          cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
+          "dist/${PKG}/${{ matrix.bin_name }}" demo
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Build C99 shared library & stage archive (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME:-dev}"
+          PKG="vibe-slayer-${VER}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${PKG}/"
+          chmod +x "dist/${PKG}/${{ matrix.bin_name }}"
+          clang -arch arm64 -O3 -fPIC -dynamiclib -fvisibility=hidden -fstack-protector-strong \
+            -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/${PKG}/${{ matrix.lib_name }}"
+          strip -x "dist/${PKG}/${{ matrix.lib_name }}"
+          cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
+          "dist/${PKG}/${{ matrix.bin_name }}" demo
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Build C99 shared library & stage archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkg = "vibe-slayer-$ver-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/$pkg/"
+          clang --target=x86_64-pc-windows-msvc -O3 -shared -DVIBESLAYER_BUILD_DLL -D_CRT_SECURE_NO_WARNINGS `
+            -Wall -Wextra -Werror `
+            vibeslayer-native-core/sdk_c/vibeslayer.c -o "dist/$pkg/${{ matrix.lib_name }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item vibeslayer-native-core/sdk_c/vibeslayer.h, LICENSE, README.md "dist/$pkg/"
+          & "dist/$pkg/${{ matrix.bin_name }}" demo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+          Remove-Item -Recurse -Force "dist/$pkg"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum vibe-slayer-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/vibe-slayer-*
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -1,7 +1,7 @@
 {
   "name": "vibeslayer-benchmarks",
   "private": true,
-  "description": "Optional dev dependencies for reproducing benchmarks/run_unbiased_benchmark.py",
+  "description": "Optional dev dependencies for JavaScript minifier/obfuscator benchmark baselines",
   "devDependencies": {
     "esbuild": "^0.24.0",
     "terser": "^5.36.0",

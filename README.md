@@ -26,7 +26,7 @@
 
 **Vibe-Slayer** defends proprietary software assets against **"vibe reverse engineering"**: automated pipelines and coding agents (such as **Reverse Engineer Anything / REA**, Playwright/CDP rippers, Frida instrumentation, and LLM decompilers) that bypass static obfuscation in minutes by dumping bundles offline, hooking runtime APIs (`fetch`, `WebAssembly.instantiate`, `gl.bufferData`), and reconstructing logic automatically.
 
-Vibe-Slayer eliminates plaintext at rest with AEAD encryption, keeps true secrets and 3D geometry off the client via server-side execution and streaming (where Frida and CDP cannot reach), and embeds blind forensic watermarks for post-leak attribution. Built as a `#![forbid(unsafe_code)]` Rust CLI and crate workspace with Go, C99, Python, and Node.js (`>= 20`) SDKs.
+Vibe-Slayer eliminates plaintext at rest with AEAD encryption, keeps true secrets and 3D geometry off the client via server-side execution and streaming (where Frida and CDP cannot reach), and embeds blind forensic watermarks for post-leak attribution. Built as a `#![forbid(unsafe_code)]` Rust CLI and crate workspace with Go, C99, and Node.js (`>= 20`) SDKs.
 
 ## Protected Assets
 
@@ -43,18 +43,20 @@ Vibe-Slayer eliminates plaintext at rest with AEAD encryption, keeps true secret
 
 New to the CLI? See the **[Plain-English Beginner's Guide](docs/getting-started-beginners.md)**.
 
-### 1. Build & Run the Local Self-Verification Demo
+### 1. Install Prebuilt Binary or Build from Source
 
-Requires Rust (`cargo`). Add `gcc` for the C99 shared library (`libvibeslayer.so`).
+Download a prebuilt archive (`vibe-slayer` + C99 `libvibeslayer.{so,dylib,dll}` + `vibeslayer.h` + `SHA256SUMS.txt` for Linux `x86_64`, Windows `x86_64`, or macOS Apple Silicon) from **[GitHub Releases](https://github.com/HusX99/vibe-slayer/releases)**, or build from source (requires Rust `cargo`, plus `gcc` for `libvibeslayer.so`):
 
 ```bash
 git clone https://github.com/HusX99/vibe-slayer.git
 cd vibe-slayer
-cargo build --release --bin vibe-slayer
-cp target/release/vibe-slayer ./vibe-slayer
+
+# Build Rust CLI + C99 shared library into ./vibeslayer-native-core/bin/
+make -C vibeslayer-native-core all
+# (Or Rust CLI only: cargo build --locked --release --bin vibe-slayer -> ./target/release/vibe-slayer)
 
 # Runs a local VSPK3 v2 STREAM seal/unseal + blind watermark embed/trace round-trip
-./vibe-slayer demo
+./vibeslayer-native-core/bin/vibe-slayer demo
 ```
 
 ### 2. Core Multi-Asset CLI Workflows
@@ -62,39 +64,41 @@ cp target/release/vibe-slayer ./vibe-slayer
 Supply keys via `--key-file <0600-path>`, `--key-stdin`, or `VIBESLAYER_KEY` (avoiding process-list exposure). All vault outputs commit atomically through `0600` sibling temporary files.
 
 ```bash
+VS_BIN=./vibeslayer-native-core/bin/vibe-slayer
+
 # Generate 0600 master keys
 openssl rand -hex 32 > vault.key && chmod 600 vault.key
 openssl rand -hex 32 > auth.key  && chmod 600 auth.key
 
 # 1) Seal any binary, dataset, or AI model weight into a VSPK3 v2 STREAM AEAD + CMT-4 vault
-#    O(1) RAM, >4 GiB capable; AES-256-GCM (default, Rust<->Go) or --cipher chacha20 (Rust<->C99/Python unseal)
-./vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 \
+#    O(1) RAM, >4 GiB capable; AES-256-GCM (default, Rust<->Go) or --cipher chacha20 (Rust<->C99 unseal)
+"$VS_BIN" vault seal ./weights.safetensors -o ./weights.vsp3 \
   --key-file ./vault.key --asset-id llama-7b
-./vibe-slayer vault inspect ./weights.vsp3 --key-file ./vault.key --asset-id llama-7b
-./vibe-slayer vault unseal ./weights.vsp3 -o ./weights.restored \
+"$VS_BIN" vault inspect ./weights.vsp3 --key-file ./vault.key --asset-id llama-7b
+"$VS_BIN" vault unseal ./weights.vsp3 -o ./weights.restored \
   --key-file ./vault.key --asset-id llama-7b
 
 # 2) Pack & serve an authenticated .vsweb v2 web app bundle (fail-closed ECDH P-256 leases)
-./vibe-slayer website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
-./vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 \
+"$VS_BIN" website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
+"$VS_BIN" serve ./site.vsweb --bind 127.0.0.1:8080 \
   --key-file ./site.key --auth-key-file ./auth.key
 
 # 3) Mint a site-wide scoped bearer grant (omit --asset-id for full bundle) & scan repos for leaked secrets
-./vibe-slayer token mint --key-file ./auth.key --subject buyer-42 \
+"$VS_BIN" token mint --key-file ./auth.key --subject buyer-42 \
   --origin my-app --scope web:lease --ttl 300
-./vibe-slayer scan ./my-repo
+"$VS_BIN" scan ./my-repo
 
 # 4) Optional 3D asset module: server-side pixel streaming + blind forensic leak attribution
-./vibe-slayer serve-3d ./models-dir --bind 127.0.0.1:8790 \
+"$VS_BIN" serve-3d ./models-dir --bind 127.0.0.1:8790 \
   --key-file ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example.com
-./vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key
+"$VS_BIN" trace-3d --image ./leaked.png --key-file ./wm.key
 ```
 
 You can also translate plain English locally via `vs-nl` (deterministic offline parser):
 
 ```bash
-./vibe-slayer explain "protect website ./dist"
-./vibe-slayer ask --dry-run "seal ./weights.safetensors"
+./vibeslayer-native-core/bin/vibe-slayer explain "protect website ./dist"
+./vibeslayer-native-core/bin/vibe-slayer ask --dry-run "seal ./weights.safetensors"
 ```
 
 ### 3. Node.js API Policy Gateway (`vibeslayer-policy-kit`)
@@ -137,7 +141,7 @@ const gateway = createGateway(policy); // Mount with Node http/Express or Web Fe
 | [`crates/vs-watermark`](crates/vs-watermark/Cargo.toml) | Blind Forensic Watermarking | 128×128 2D-FFT sync, mid-band DCT payload + 32-bit keyed HMAC-SHA256 MAC, Chase soft decoding, Tardos collusion codebook. |
 | [`crates/vs-3d`](crates/vs-3d/Cargo.toml) | Optional 3D Module | glTF 2.0 PBR renderer, anti-3DGS camera perturbation, 192-bin spherical view budget, bounded multi-SKU catalog. |
 | [`crates/vs-nl`](crates/vs-nl/Cargo.toml) | Offline NL Translator | Deterministic flag-injection-safe English-to-CLI compiler with POSIX-safe command quoting. |
-| [`vibeslayer-native-core/`](vibeslayer-native-core/README.md) | CLI + Polyglot SDKs | `vibe-slayer` CLI facade + wire-compatible **Go** (AES-256-GCM seal/unseal) and **C99/Python** (`libvibeslayer.so` ChaCha20-Poly1305 unseal) SDKs. |
+| [`vibeslayer-native-core/`](vibeslayer-native-core/README.md) | CLI + Polyglot SDKs | `vibe-slayer` CLI facade + wire-compatible **Go** (AES-256-GCM seal/unseal) and **C99** (`libvibeslayer.so` ChaCha20-Poly1305 unseal) SDKs. |
 | [`vibeslayer-suite/`](vibeslayer-suite/README.md) | Multi-Asset JS Suite | Node.js `>= 20` (built-in modules only) subpath exports: Web, WASM, `VSR2` AI weights, 3D Spatial, plus Native/Desktop/Mobile reference kits. |
 | [`vibeslayer-policy-kit/`](vibeslayer-policy-kit/README.md) | API Policy Gateway | Node.js `>= 20` (built-in modules only) policy gateway + `.d.ts` types: `server-only`, `public-preview`, `client-sealed`, Express/Fetch adapters, opt-in `antiStealth`. |
 
@@ -156,7 +160,7 @@ Suite verification (`cargo test --workspace --release`): blind watermark torture
 ## Security Model & Limits
 
 - **What Vibe-Slayer stops:** Eliminates offline scraping and static reversing of sealed web bundles, WASM, AI weights, and 3D assets (payloads stay encrypted at rest with no embedded keys); keeps proprietary logic and sensitive geometry off the client via `vibeslayer-policy-kit` (`server-only`) and `serve-3d`; enforces fail-closed scoped bearer grants (`web:lease`, `stream:3d`, `forensics:trace`); and adds opt-in heuristic detection (`antiStealth`) in `vibeslayer-policy-kit` and `vibeslayer-suite/web` for headless/CDP markers and synthetic-noise anti-detect browsers (defense-in-depth; bypassable if an attacker modifies browser JS/telemetry).
-- **Primitive audit scope vs. pre-1.0 protocol glue ([SECURITY.md](SECURITY.md)):** All Rust crates run on audited `ring` (BoringSSL constant-time assembly) with `#![forbid(unsafe_code)]`, Node.js packages use Node's OpenSSL/WebCrypto, and Go `VSPK3 v2` uses Go stdlib `crypto/aes` + `crypto/cipher`. The C99 SDK (`libvibeslayer.so`), the Python `ctypes` wrapper, `vibeslayer-suite/native_src/` C templates (`vs_crypto_core.h`), and Go's legacy `VSPK2`/`VSPK3 v1` ChaCha20-Poly1305 path use custom in-tree implementations. None of the higher-level wire formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`) or servers have undergone a third-party external audit.
+- **Primitive audit scope vs. pre-1.0 protocol glue ([SECURITY.md](SECURITY.md)):** All Rust crates run on audited `ring` (BoringSSL constant-time assembly) with `#![forbid(unsafe_code)]`, Node.js packages use Node's OpenSSL/WebCrypto, and Go `VSPK3 v2` uses Go stdlib `crypto/aes` + `crypto/cipher`. The C99 SDK (`libvibeslayer.so`), `vibeslayer-suite/native_src/` C templates (`vs_crypto_core.h`), and Go's legacy `VSPK2`/`VSPK3 v1` ChaCha20-Poly1305 path use custom in-tree implementations. None of the higher-level wire formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`) or servers have undergone a third-party external audit.
 - **Irreducible live-client boundary:** Any JavaScript, WASM module, or unsealed buffer executing inside a browser or host fully controlled by an attacker (custom Chromium inspecting V8 RAM, dynamic `WebAssembly.Module` hooks, or root/Frida instrumentation during an authorized session) can be captured at runtime. Keep true secrets strictly server-side (`server-only` actions or server-side 3D pixel streaming), and use per-session forensic watermarking (`vs-watermark`, `VSR2` F32 tensor watermarks) for post-leak attribution.
 - **`.vsweb v2` scope:** Built for authenticated app/asset bundles (not public SEO/SSR pages). `/__vibeslayer/lease` fails closed (`401`) unless valid `web:lease` bearer tokens are supplied or `--allow-anonymous-public-site` is explicitly enabled.
 
@@ -167,28 +171,29 @@ Suite verification (`cargo test --workspace --release`): blind watermark torture
 - [Threat Model & Anti-Stealth Analysis](docs/threat-model-and-benchmarks.md): Adversary tier matrix across scrapers, AI agents, and stealth browsers.
 - [Beginner's Guide](docs/getting-started-beginners.md): Local `ask` and `explain` recipes.
 - [Websites & Web Components](docs/web-and-web-components.md): `.vsweb` runtime and WebCrypto leases.
-- [Native Binaries & SDKs](docs/native-binaries-and-sdks.md): Rust, C99, Go, and Python SDK integration.
+- [Native Binaries & SDKs](docs/native-binaries-and-sdks.md): Rust, C99, and Go SDK integration.
 - [3D Shield & Stream](docs/3d-shield-and-stream.md): Optional server-side 3D pixel streaming and blind forensic tracing.
 - [Deployment & Proxies](docs/deployment-and-security-proxies.md): Reverse-proxy deployment and `--trust-proxy` CIDR rules (`serve-3d`).
 
 ## Development & Verification
 
-Prerequisites: Rust (`cargo`), `gcc`, `Node.js >= 20`, `Go >= 1.21`, and `Python >= 3.10` (stdlib only for v2 polyglot tests).
+Prerequisites: Rust (`cargo`), `gcc`, `Node.js >= 20`, and `Go >= 1.21` (stdlib only for v2 polyglot tests).
 
 ```bash
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
 make -C vibeslayer-native-core all
-python3 vibeslayer-native-core/tests/test_v2_polyglot.py
-(cd vibeslayer-native-core/sdk_go && go test -v ./...)
+./vibeslayer-native-core/bin/test_c_sdk
+(cd vibeslayer-native-core/sdk_go && go vet ./... && go test -v ./...)
+node --test vibeslayer-native-core/tests/test_v2_polyglot.js
 npm test --prefix vibeslayer-policy-kit
 npm test --prefix vibeslayer-suite
 ```
 
 ## Related Projects
 
-- [ProxySnare](https://github.com/HusX99/proxysnare): Middleware, reverse proxy, browser guard, and Python verifier for detecting and blocking intercepting HTTP proxies and repeaters.
-- [VeilBreak](https://github.com/HusX99/veilbreak): Browser integrity SDK, `<veil-break>` Shadow DOM Web Component, reverse-proxy middleware, and Python verifier for anti-detect browsers across Chromium and Gecko.
+- [ProxySnare](https://github.com/HusX99/proxysnare): Middleware, reverse proxy, and browser guard for detecting and blocking intercepting HTTP proxies and repeaters.
+- [VeilBreak](https://github.com/HusX99/veilbreak): Browser integrity SDK, `<veil-break>` Shadow DOM Web Component, and reverse-proxy middleware for anti-detect browsers across Chromium and Gecko.
 
 ## License
 

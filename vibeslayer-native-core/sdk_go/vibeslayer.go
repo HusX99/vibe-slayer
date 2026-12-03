@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"unicode/utf8"
 )
 
 // ErrVaultAuthFailed is the single unified opaque authentication error returned on any
@@ -104,8 +105,13 @@ func (p *Policy) ValidateAction(name string, args map[string]any) (*ActionRule, 
 				return nil, fmt.Errorf("PARAM_OUT_OF_RANGE:%s", pName)
 			}
 		case ParamStr:
-			if _, ok := val.(string); !ok {
+			sv, ok := val.(string)
+			if !ok {
 				return nil, fmt.Errorf("BAD_PARAM_TYPE:%s", pName)
+			}
+			n := int64(utf8.RuneCountInString(sv))
+			if (rule.Min > 0 && n < rule.Min) || (rule.Max > 0 && n > rule.Max) {
+				return nil, fmt.Errorf("PARAM_OUT_OF_RANGE:%s", pName)
 			}
 		case ParamBool:
 			if _, ok := val.(bool); !ok {

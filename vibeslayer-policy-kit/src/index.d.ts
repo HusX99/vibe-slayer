@@ -74,7 +74,8 @@ export interface PolicyConfig {
   defaultLeaseTtlMs?: number;
   maxBodyBytes?: number;
   onDecision?: (event: PolicyDecisionEvent) => void;
-  actions: Record<string, ActionDefinition>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  actions: Record<string, ActionDefinition<any, any>>;
 }
 
 export interface PolicyGateway {
@@ -127,7 +128,7 @@ export declare function createNodeMiddleware(
 ): (req: IncomingMessage & { originalUrl?: string }, res: ServerResponse, next?: () => void) => void;
 export declare function createFetchHandler(
   gateway: PolicyGateway,
-  opts?: { prefix?: string }
+  opts?: { prefix?: string; getClientIp?: ((request: Request) => string | null | undefined) | null }
 ): (request: Request) => Promise<Response>;
 export declare function buildStealthAttestation(opts?: {
   mode?: AntiStealthMode;

@@ -23,21 +23,64 @@
     "vibeslayer-auto": "./cli/vs.js"
   },
   "main": "./src/index.js",
+  "types": "./src/index.d.ts",
   "exports": {
-    ".": "./src/index.js",
-    "./authority": "./src/core/authority.js",
-    "./auto": "./src/auto.js",
-    "./web": "./src/products/web.js",
-    "./web-client": "./src/client/web-client.js",
-    "./wasm": "./src/products/wasm.js",
-    "./wasm-client": "./src/client/wasm-client.js",
-    "./spatial3d": "./src/products/spatial3d.js",
-    "./spatial3d-client": "./src/client/spatial3d-client.js",
-    "./native": "./src/products/native.js",
-    "./desktop": "./src/products/desktop.js",
-    "./mobile": "./src/products/mobile.js",
-    "./data-ai": "./src/products/dataAi.js",
-    "./data-ai-client": "./src/client/data-ai-client.js",
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./authority": {
+      "types": "./src/core/authority.d.ts",
+      "default": "./src/core/authority.js"
+    },
+    "./auto": {
+      "types": "./src/auto.d.ts",
+      "default": "./src/auto.js"
+    },
+    "./web": {
+      "types": "./src/products/web.d.ts",
+      "default": "./src/products/web.js"
+    },
+    "./web-client": {
+      "types": "./src/client/web-client.d.ts",
+      "default": "./src/client/web-client.js"
+    },
+    "./wasm": {
+      "types": "./src/products/wasm.d.ts",
+      "default": "./src/products/wasm.js"
+    },
+    "./wasm-client": {
+      "types": "./src/client/wasm-client.d.ts",
+      "default": "./src/client/wasm-client.js"
+    },
+    "./spatial3d": {
+      "types": "./src/products/spatial3d.d.ts",
+      "default": "./src/products/spatial3d.js"
+    },
+    "./spatial3d-client": {
+      "types": "./src/client/spatial3d-client.d.ts",
+      "default": "./src/client/spatial3d-client.js"
+    },
+    "./native": {
+      "types": "./src/products/native.d.ts",
+      "default": "./src/products/native.js"
+    },
+    "./desktop": {
+      "types": "./src/products/desktop.d.ts",
+      "default": "./src/products/desktop.js"
+    },
+    "./mobile": {
+      "types": "./src/products/mobile.d.ts",
+      "default": "./src/products/mobile.js"
+    },
+    "./data-ai": {
+      "types": "./src/products/dataAi.d.ts",
+      "default": "./src/products/dataAi.js"
+    },
+    "./data-ai-client": {
+      "types": "./src/client/data-ai-client.d.ts",
+      "default": "./src/client/data-ai-client.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -49,8 +92,8 @@
   ],
   "scripts": {
     "build:native": "node scripts/build-native.js",
-    "test": "node --test test/suite.test.js",
-    "coverage": "node --test --experimental-test-coverage test/suite.test.js",
+    "test": "node --test test/suite.test.js test/auto.test.js",
+    "coverage": "node --test --experimental-test-coverage test/suite.test.js test/auto.test.js",
     "bench": "node bench/benchmark-all-vs-bla.js"
   },
   "engines": {

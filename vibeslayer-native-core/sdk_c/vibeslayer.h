@@ -5,7 +5,13 @@
 #include <stdint.h>
 
 #if defined(_WIN32)
+#if defined(VIBESLAYER_BUILD_DLL)
 #define VS_API __declspec(dllexport)
+#elif defined(VIBESLAYER_DLL)
+#define VS_API __declspec(dllimport)
+#else
+#define VS_API
+#endif
 #elif defined(__GNUC__)
 #define VS_API __attribute__((visibility("default")))
 #else

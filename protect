@@ -1,9 +1,11 @@
 #!/bin/sh
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ -x "$DIR/vibe-slayer" ]; then
-  exec "$DIR/vibe-slayer" "$@"
+if [ -x "$DIR/vibeslayer-native-core/bin/vibe-slayer" ]; then
+  exec "$DIR/vibeslayer-native-core/bin/vibe-slayer" "$@"
 elif [ -x "$DIR/target/release/vibe-slayer" ]; then
   exec "$DIR/target/release/vibe-slayer" "$@"
+elif [ -x "$DIR/vibe-slayer" ]; then
+  exec "$DIR/vibe-slayer" "$@"
 elif [ -x "$DIR/vibeslayer-native-core/rust_core/target/release/vibe-slayer" ]; then
   exec "$DIR/vibeslayer-native-core/rust_core/target/release/vibe-slayer" "$@"
 else

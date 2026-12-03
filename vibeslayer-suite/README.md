@@ -1,4 +1,4 @@
-# `vibeslayer-suite` (`v0.8.0-beta.2`)
+# `vibeslayer-suite` (`2.0.0-alpha.1`)
 
 [← Root README](../README.md) · [Web & Web Components Guide](../docs/web-and-web-components.md) · [Threat Model](../docs/threat-model-and-benchmarks.md)
 
@@ -21,7 +21,7 @@ End-to-end multi-platform protection suite for **client-downloaded assets & loca
      * **3D Spatial (`spatial3dProduct`)**: Strips all scene/node/mesh/material names, bakes `int16` SNORM GPU buffers (`VS3D`), and embeds an imperceptible **1,024-chip spread-spectrum $\pm 1\text{ LSB}$ watermark** (`1024/1024` bit attribution back to the leaking `leaseId`/account).
      * **Data & AI (`dataAiProduct`)**: `64 KiB` `O(1)` random-access `ChaCha20-Poly1305` tensor chunks (`VSRA`) + `±2e-6` FP32 spread-spectrum tensor watermark (full leaker attribution, no inference-loop overhead).
 
-## 2. Measured Footprint & Unseal Latency (`vibeslayer-suite v0.8.0-beta.2`)
+## 2. Measured Footprint & Unseal Latency (`vibeslayer-suite v2.0.0-alpha.1`)
 
 Measured across all 7 exported product modules from `vibeslayer-suite` (`src/index.js`) on identical raw unprotected inputs (`npm run bench --prefix vibeslayer-suite`). For head-to-head comparisons against public tools (`esbuild`, `terser`, `javascript-obfuscator`, `js-confuser`, `strip`, `UPX`, `OpenSSL`), see [`../benchmarks/results.json`](../benchmarks/results.json) and [Vision & Benchmarks](../docs/vision-and-benchmarks.md).
 

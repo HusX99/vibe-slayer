@@ -34,7 +34,7 @@ All tables below report **live, reproducible measurements** on identical inputs 
 
 ### A. Multi-Domain Comparison vs. Standard Public Tools (`benchmarks/results.json`)
 
-Reproduce with `npm --prefix benchmarks install && python3 benchmarks/run_unbiased_benchmark.py`. Node.js JS tools run inside a single warm process so V8 startup is not billed to `esbuild` or `terser`.
+Published baseline measurements in [`benchmarks/results.json`](../benchmarks/results.json). Node.js JS tools run inside a single warm process so V8 startup is not billed to `esbuild` or `terser`.
 
 #### 1. JavaScript Delivery & Protection (`878 B` pricing & license module)
 
@@ -97,7 +97,7 @@ Reproduce loopback server & C SDK microbenchmarks with `make -C vibeslayer-nativ
 | :--- | :--- | :--- |
 | **`vibe-slayer serve` — ECDH P-256 + HKDF + AES-GCM Lease** | **`58,619 leases/sec`** | Pure-Rust Solinas P-256 + AES-NI GCM (`localhost`, 16 keep-alive workers) |
 | **`vibe-slayer serve` — Encrypted `.vsweb` Asset Delivery** | **`196,205 req/sec`** | Multi-threaded RFC 9112 HTTP/1.1 keep-alive worker pool (`localhost`) |
-| **C SDK (`libvibeslayer.so`) `vs_unseal_vspk3` (peak)** | **`3,294 MiB/s`** | L3-hot in-process `CMT4` + `ChaCha20-Poly1305` (Rust/C/Go/Python wire-compatible) |
+| **C SDK (`libvibeslayer.so`) `vs_unseal_vspk3` (peak)** | **`3,294 MiB/s`** | L3-hot in-process `CMT4` + `ChaCha20-Poly1305` (Rust/C99/Go wire-compatible) |
 | **`serve-3d --mode stream` (`1280×820`, 52,965-tri external mesh)** | **`23.7 ms` RTT** (`~42 FPS` cap) | Server software PBR raster + blind 64-bit WM (`0.999` conf) + JPEG + AES-256-GCM |
 | **`VS3D` `decode-wm64` (`±2` LSB coordinate noise, external mesh)** | **`0.984 ms` median** (`64/64` bits) | `O(1)` candidate-free, reference-assisted (`--owner-ref`) correlation (`0.968` mean chip confidence) |
 | **Live Anti-Stealth Verification** | CloakBrowser 146: **denied (anomaly score `11/11`; no leases issued)** · Chrome 158 & Firefox 153 ESR: **no false positives** | Desktop Chrome & Firefox ESR (Firefox via VeilBreak harness); excludes Safari/WebKit & mobile |

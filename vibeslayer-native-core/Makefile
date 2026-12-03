@@ -16,7 +16,7 @@ RUST_SRCS := $(wildcard $(REPO_ROOT)/Cargo.toml $(REPO_ROOT)/crates/*/Cargo.toml
 .PHONY: all windows cross test bench clean
 
 # Default target builds native host Linux artifacts (no Windows cross-compiler required)
-all: $(BIN_DIR)/vibeslayer $(BIN_DIR)/vibe-slayer $(REPO_ROOT)/vibe-slayer $(BIN_DIR)/libvibeslayer.so $(BIN_DIR)/test_c_sdk
+all: $(BIN_DIR)/vibeslayer $(BIN_DIR)/vibe-slayer $(BIN_DIR)/libvibeslayer.so $(BIN_DIR)/test_c_sdk
 
 # Optional Windows PE32+ cross-build (requires rustup target x86_64-pc-windows-gnu & x86_64-w64-mingw32-gcc)
 windows: $(BIN_DIR)/vibeslayer.exe $(BIN_DIR)/vibe-slayer.exe $(BIN_DIR)/vibeslayer.dll
@@ -32,10 +32,6 @@ $(BIN_DIR)/vibeslayer: $(RUST_SRCS) | $(BIN_DIR)
 	chmod +x $@
 
 $(BIN_DIR)/vibe-slayer: $(BIN_DIR)/vibeslayer | $(BIN_DIR)
-	cp $< $@
-	chmod +x $@
-
-$(REPO_ROOT)/vibe-slayer: $(BIN_DIR)/vibeslayer
 	cp $< $@
 	chmod +x $@
 
@@ -60,7 +56,7 @@ $(BIN_DIR)/test_c_sdk: $(BIN_DIR)/libvibeslayer.so $(ROOT_DIR)/sdk_c/test_c_sdk.
 test: all
 	cargo clippy --workspace --all-targets --manifest-path $(REPO_ROOT)/Cargo.toml -- -D warnings
 	cargo test --workspace --release --manifest-path $(REPO_ROOT)/Cargo.toml
-	python3 $(ROOT_DIR)/tests/test_v2_polyglot.py
+	node --test $(ROOT_DIR)/tests/test_v2_polyglot.js
 
 bench: all
 	cargo test --workspace --release --manifest-path $(REPO_ROOT)/Cargo.toml -- --nocapture

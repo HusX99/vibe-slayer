@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
+    tags: ['v*']
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -27,20 +31,143 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Clippy lint across entire Rust workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: 1a. Rust workspace clippy (--locked, -D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run all Rust workspace unit & integration tests (release)
-        run: cargo test --workspace --release
+      - name: 1b. Rust vs-server feature-split checks (web-only & 3d-only)
+        run: |
+          cargo clippy --locked -p vs-server --no-default-features --features web --all-targets -- -D warnings
+          cargo clippy --locked -p vs-server --no-default-features --features 3d --all-targets -- -D warnings
+          cargo test --locked -p vs-server --no-default-features --features web
+          cargo test --locked -p vs-server --no-default-features --features 3d
 
-      - name: Build native CLI and C99 64-bit STREAM SDK
-        run: make -C vibeslayer-native-core all
+      - name: 1c. Rust workspace unit & integration tests (--locked, --release)
+        run: cargo test --locked --workspace --release
 
-      - name: Run 4-language Rust/C/Go/Python VSPK3 v2 polyglot suite
-        run: python3 vibeslayer-native-core/tests/test_v2_polyglot.py
+      - name: 2. Native CLI & C99 SDK build and self-test
+        run: |
+          make -C vibeslayer-native-core all
+          ./vibeslayer-native-core/bin/test_c_sdk
 
-      - name: Test vibeslayer-suite (Node.js)
-        run: npm test --prefix vibeslayer-suite
+      - name: 3. Go SDK vet & unit tests
+        working-directory: vibeslayer-native-core/sdk_go
+        run: |
+          go vet ./...
+          go test -v ./...
 
-      - name: Test vibeslayer-policy-kit (Node.js)
-        run: npm test --prefix vibeslayer-policy-kit
+      - name: 4. 3-language polyglot wire interop (Rust <-> C99 <-> Go)
+        run: node --test vibeslayer-native-core/tests/test_v2_polyglot.js
+
+      - name: 5. vibeslayer-suite tests, strict TypeScript declarations, and pack check
+        working-directory: vibeslayer-suite
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts .ci_dom_typecheck.mts .ci_dom_tsconfig.json' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import {
+            CONFIG,
+            defineSuitePolicy,
+            createLeaseAuthority,
+            webProduct,
+            wasmProduct,
+            spatial3dProduct,
+            nativeProduct,
+            desktopProduct,
+            mobileProduct,
+            dataAiProduct,
+            autoProtect,
+          } from "vibeslayer-suite";
+          import { createBrowserEphemeralSession, unsealVspkClient } from "vibeslayer-suite/web-client";
+          import { unsealToGpuBuffersClient } from "vibeslayer-suite/spatial3d-client";
+          import { instantiateSealedWasmClient } from "vibeslayer-suite/wasm-client";
+          import { packRandomAccessWeights } from "vibeslayer-suite/data-ai";
+          import { unsealSingleChunkBytesClient } from "vibeslayer-suite/data-ai-client";
+          import { scanTarget } from "vibeslayer-suite/auto";
+
+          const policy = defineSuitePolicy({
+            enabled: true,
+            masterKey: "00".repeat(32),
+            signingPrivateKeyPem: "pem",
+            signingPublicKeyPem: "pem",
+            actions: {
+              "web.load": { product: "web", params: { seats: { type: "int", min: 1, max: 100 } } },
+            },
+          });
+          const auth = createLeaseAuthority(policy);
+          const issued = auth.authorizeAndWrapKey({ action: "web.load", params: { seats: 5 }, subject: "u1", assetId: "a1" });
+          const _exp: number = issued.claims.exp;
+          void _exp; void CONFIG; void auth; void webProduct; void wasmProduct; void spatial3dProduct;
+          void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
+          void createBrowserEphemeralSession; void unsealVspkClient; void unsealToGpuBuffersClient;
+          void instantiateSealedWasmClient; void packRandomAccessWeights; void unsealSingleChunkBytesClient; void scanTarget;
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+          cat <<'EOF' > .ci_dom_typecheck.mts
+          import { createBrowserEphemeralSession, unsealVspkClient, verifyGrantEd25519Client } from "./src/client/web-client.js";
+          import { instantiateSealedWasmClient } from "./src/client/wasm-client.js";
+          import { unsealToGpuBuffersClient } from "./src/client/spatial3d-client.js";
+          import { unsealSingleChunkBytesClient } from "./src/client/data-ai-client.js";
+          import type { IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims } from "./src/client/types.js";
+          void createBrowserEphemeralSession; void unsealVspkClient; void verifyGrantEd25519Client;
+          void instantiateSealedWasmClient; void unsealToGpuBuffersClient; void unsealSingleChunkBytesClient;
+          export type _DomChecks = [IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims];
+          EOF
+          cat <<'EOF' > .ci_dom_tsconfig.json
+          {
+            "compilerOptions": {
+              "noEmit": true,
+              "strict": true,
+              "module": "nodenext",
+              "moduleResolution": "nodenext",
+              "target": "es2022",
+              "lib": ["ES2022", "DOM"],
+              "types": []
+            },
+            "files": [".ci_dom_typecheck.mts"]
+          }
+          EOF
+          npx tsc -p .ci_dom_tsconfig.json
+          npm pack --dry-run
+
+      - name: 6. vibeslayer-policy-kit tests, strict TypeScript declarations, and pack check
+        working-directory: vibeslayer-policy-kit
+        run: |
+          npm test
+          npm install --no-save typescript @types/node
+          trap 'rm -f .ci_typecheck.mts' EXIT
+          cat <<'EOF' > .ci_typecheck.mts
+          import {
+            definePolicy,
+            createGateway,
+            createNodeMiddleware,
+            createFetchHandler,
+            createClient,
+            verifyStealthRequest,
+            buildStealthAttestation,
+            buildBoundingBoxPreviewGlb,
+            sealAssetAes256Gcm,
+            unsealAssetAes256Gcm,
+          } from "vibeslayer-policy-kit";
+          const policy = definePolicy({
+            signingSecret: "test-secret-0123456789abcdef0123456789",
+            actions: {
+              ping: {
+                mode: "server-only",
+                allowedOrigins: ["https://app.example.com"],
+                params: { seats: { type: "int", min: 1, max: 1000 } },
+                handler: ({ params }: { params: { seats: number } }) => ({ ok: true, quoteUsd: params.seats * 49 }),
+              },
+            },
+          });
+          const gw = createGateway(policy);
+          const mw = createNodeMiddleware(gw, { prefix: "/v1/action/" });
+          const fh = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: (req) => req.headers.get("x-real-ip") });
+          const fhNull = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: null });
+          const cli = createClient({ baseUrl: "https://app.example.com" });
+          const att = buildStealthAttestation({ mode: "strict", actionName: "ping", origin: "https://app.example.com" });
+          const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att });
+          void mw; void fh; void fhNull; void cli; void sv; void buildBoundingBoxPreviewGlb; void sealAssetAes256Gcm; void unsealAssetAes256Gcm;
+          EOF
+          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
+          npm pack --dry-run

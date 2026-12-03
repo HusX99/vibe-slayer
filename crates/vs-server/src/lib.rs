@@ -119,6 +119,7 @@ mod server_3d {
 
     struct SubjectBudgetEntry {
         budget: ViewCoverageBudget,
+        turntable_mask: u64,
         expires_at: Instant,
     }
 
@@ -337,6 +338,20 @@ mod server_3d {
         }
     }
 
+    fn check_origin_allowlist<'a>(
+        cfg: &Server3dConfig,
+        headers: &'a HeaderMap,
+    ) -> Result<Option<&'a str>, StatusCode> {
+        let Some(raw_org) = headers.get(ORIGIN) else {
+            return Ok(None);
+        };
+        let org = raw_org.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if !cfg.allowed_origins.is_empty() && !cfg.allowed_origins.iter().any(|o| o == org) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(Some(org))
+    }
+
     fn check_bearer_auth(
         cfg: &Server3dConfig,
         headers: &HeaderMap,
@@ -344,6 +359,7 @@ mod server_3d {
         required_scope: &str,
         fail_closed_if_no_key: bool,
     ) -> Result<Option<SessionGrantClaims>, StatusCode> {
+        let req_origin = check_origin_allowlist(cfg, headers)?;
         let Some(ref key) = cfg.auth_signing_key else {
             return if fail_closed_if_no_key {
                 Err(StatusCode::UNAUTHORIZED)
@@ -358,18 +374,10 @@ mod server_3d {
         let token = auth
             .strip_prefix("Bearer ")
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let req_origin = headers.get(ORIGIN).and_then(|v| v.to_str().ok());
         // If browser Origin header is present, enforce allowlist and bind expected_aud = Origin.
         // If absent (server-to-server forensics or same-origin GET), still verify claims.aud against allowlist (Loop 3 MED-5).
         let expected_aud = if !cfg.allowed_origins.is_empty() {
-            if let Some(org) = req_origin {
-                if !cfg.allowed_origins.iter().any(|o| o == org) {
-                    return Err(StatusCode::FORBIDDEN);
-                }
-                Some(org)
-            } else {
-                None
-            }
+            req_origin
         } else {
             None
         };
@@ -508,44 +516,126 @@ mod server_3d {
         Path((asset_id, angle_idx)): Path<(String, u32)>,
         headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let _claims = check_bearer_auth(&st.cfg, &headers, Some(&asset_id), "stream:3d", false)?;
+        let require_auth = st.cfg.auth_signing_key.is_some();
+        let claims =
+            check_bearer_auth(&st.cfg, &headers, Some(&asset_id), "stream:3d", require_auth)?;
+        if !st.catalog.contains(&asset_id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
         let client_ip = extract_client_key(&st.cfg, connect, &headers);
+        let idx = angle_idx % 36;
+        let yaw = (idx as f32) * (2.0 * std::f32::consts::PI / 36.0);
+        let cam = OrbitCamera {
+            yaw,
+            pitch: 0.28,
+            zoom: 2.8,
+            pan_y: 0.0,
+        };
+
         {
+            let now = Instant::now();
+            let now_unix = now_unix_secs();
             let mut inner = st
                 .inner
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if !inner.allow_rate(&format!("tt:{client_ip}"), 30.0, 6.0, Instant::now()) {
+            inner.maybe_prune(now, now_unix);
+            if !inner.allow_rate(&format!("tt:{client_ip}"), 30.0, 6.0, now) {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            if let Some(ref c) = claims {
+                let subj_key = (format!("sub:{}", c.sub), asset_id.clone());
+                let entry = inner
+                    .subject_budgets
+                    .entry(subj_key)
+                    .or_insert_with(|| SubjectBudgetEntry {
+                        budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
+                        turntable_mask: 0,
+                        expires_at: now + st.cfg.session_ttl * 2,
+                    });
+                if entry.expires_at <= now {
+                    entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
+                    entry.turntable_mask = 0;
+                    entry.expires_at = now + st.cfg.session_ttl * 2;
+                }
+                if entry.budget.record(cam).is_err() {
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+                let bit = 1u64 << idx;
+                if (entry.turntable_mask & bit) == 0 {
+                    let safe_frac = if st.cfg.max_sphere_coverage.is_finite() {
+                        st.cfg.max_sphere_coverage.clamp(0.10, 1.0)
+                    } else {
+                        0.35
+                    };
+                    let max_tt_angles = ((36.0 * safe_frac).round() as u32).clamp(6, 36);
+                    if entry.turntable_mask.count_ones() >= max_tt_angles {
+                        return Err(StatusCode::TOO_MANY_REQUESTS);
+                    }
+                    entry.turntable_mask |= bit;
+                }
             }
         }
 
-        let cache_ctl = if st.cfg.auth_signing_key.is_some() {
+        let cache_ctl = if require_auth {
             HeaderValue::from_static("private, no-store")
         } else {
             HeaderValue::from_static("public, max-age=3600")
         };
 
-        let idx = angle_idx % 36;
         let cache_key = (asset_id.clone(), idx);
-        if let Some(hit) = st
-            .turntables
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .get(&cache_key)
-        {
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-            resp_headers.insert(CACHE_CONTROL, cache_ctl);
-            if st.cfg.auth_signing_key.is_some() {
-                resp_headers.insert(VARY, HeaderValue::from_static("Authorization"));
+        if !require_auth {
+            if let Some(hit) = st
+                .turntables
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .get(&cache_key)
+            {
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+                resp_headers.insert(CACHE_CONTROL, cache_ctl);
+                resp_headers.insert(
+                    CONTENT_SECURITY_POLICY,
+                    csp_header_value(&st.cfg.frame_ancestors),
+                );
+                return Ok((StatusCode::OK, resp_headers, hit).into_response());
             }
-            resp_headers.insert(
-                CONTENT_SECURITY_POLICY,
-                csp_header_value(&st.cfg.frame_ancestors),
-            );
-            return Ok((StatusCode::OK, resp_headers, hit).into_response());
         }
+
+        let (buyer_id, proj_seed) = match &claims {
+            Some(c) => {
+                let bid_mac = hmac_sha256_parts(
+                    st.cfg.wm_key.as_bytes(),
+                    &[
+                        b"VS3D_TURNTABLE_BUYER_ID|",
+                        asset_id.as_bytes(),
+                        b"|",
+                        c.sub.as_bytes(),
+                    ],
+                );
+                let bid = u64::from_le_bytes([
+                    bid_mac[0], bid_mac[1], bid_mac[2], bid_mac[3], bid_mac[4], bid_mac[5],
+                    bid_mac[6], bid_mac[7],
+                ]);
+                let seed = hmac_sha256_parts(
+                    st.cfg.wm_key.as_bytes(),
+                    &[
+                        b"VS3D_TURNTABLE_PROJ_SEED|",
+                        asset_id.as_bytes(),
+                        b"|",
+                        c.sub.as_bytes(),
+                    ],
+                );
+                (bid, seed)
+            }
+            None => {
+                let seed = hmac_sha256_parts(
+                    st.cfg.wm_key.as_bytes(),
+                    &[b"VS3D_ANON_TURNTABLE_SEED|", asset_id.as_bytes()],
+                );
+                (0x5455_524E_0000_0000 | (idx as u64), seed)
+            }
+        };
 
         let permit = tokio::time::timeout(
             Duration::from_secs(5),
@@ -557,27 +647,22 @@ mod server_3d {
 
         let catalog = st.catalog.clone();
         let wm_engine = Arc::clone(&st.wm_engine);
+        let anti_3dgs = st.cfg.anti_3dgs;
+        let jpeg_q = st.cfg.jpeg_quality;
         let asset_for_render = asset_id.clone();
         let jpg = tokio::task::spawn_blocking(move || {
             let _p = permit;
             let scene = catalog.get_scene(&asset_for_render)?;
-            let yaw = (idx as f32) * (2.0 * std::f32::consts::PI / 36.0);
-            let cam = OrbitCamera {
-                yaw,
-                pitch: 0.28,
-                zoom: 2.8,
-                pan_y: 0.0,
-            };
             render_watermarked_jpeg_with_engine(
                 &scene,
                 cam,
                 512,
                 320,
                 &wm_engine,
-                0x5455_524E_0000_0000 | (idx as u64),
-                &[0u8; 32],
-                false,
-                82,
+                buyer_id,
+                &proj_seed,
+                anti_3dgs,
+                jpeg_q,
             )
         })
         .await
@@ -585,15 +670,17 @@ mod server_3d {
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
         let bytes = Bytes::from(jpg);
-        st.turntables
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .insert(cache_key, bytes.clone());
+        if !require_auth {
+            st.turntables
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .insert(cache_key, bytes.clone());
+        }
 
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
         resp_headers.insert(CACHE_CONTROL, cache_ctl);
-        if st.cfg.auth_signing_key.is_some() {
+        if require_auth {
             resp_headers.insert(VARY, HeaderValue::from_static("Authorization"));
         }
         resp_headers.insert(
@@ -770,6 +857,7 @@ mod server_3d {
         headers: HeaderMap,
         Json(req): Json<FrameRequest>,
     ) -> Result<Response, StatusCode> {
+        let _ = check_origin_allowlist(&st.cfg, &headers)?;
         let raw_cam = OrbitCamera {
             yaw: req.yaw,
             pitch: req.pitch,
@@ -825,10 +913,12 @@ mod server_3d {
                     .entry(subj_key)
                     .or_insert_with(|| SubjectBudgetEntry {
                         budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
+                        turntable_mask: 0,
                         expires_at: now + st.cfg.session_ttl * 2,
                     });
                 if entry.expires_at <= now {
                     entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
+                    entry.turntable_mask = 0;
                     entry.expires_at = now + st.cfg.session_ttl * 2;
                 }
                 entry.budget.record(cam).is_err()
@@ -1420,6 +1510,179 @@ mod server_3d {
             srv.abort();
         }
 
+        #[tokio::test]
+        async fn origin_allowlist_enforced_without_auth_key_and_authenticated_turntable_traces_per_buyer() {
+            let fixture = StdPath::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../vibeslayer-native-core/tests/fixtures/sample_mesh.glb");
+            if !fixture.exists() {
+                return;
+            }
+            let catalog = AssetCatalog::new();
+            catalog.register_file("hero-sku", &fixture);
+
+            // 1. Keyless server with allowed_origins rejects disallowed Origin on session, frame, and turntable
+            let wm_key = SecretKey32::generate().unwrap();
+            let mut keyless_cfg = Server3dConfig::new(wm_key.clone());
+            keyless_cfg.allowed_origins = vec!["https://allowed.example".into()];
+            let app_keyless = build_3d_router(App3dState::new(catalog.clone(), keyless_cfg));
+            let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr1 = l1.local_addr().unwrap();
+            let srv1 = tokio::spawn(async move {
+                let _ = axum::serve(l1, app_keyless).await;
+            });
+
+            let rng = ring::rand::SystemRandom::new();
+            let c_priv =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                    .unwrap();
+            let c_pub = c_priv.compute_public_key().unwrap();
+            let init_body = serde_json::to_vec(&serde_json::json!({
+                "client_pub_b64": B64.encode(c_pub.as_ref())
+            }))
+            .unwrap();
+
+            let (st_bad_sess, _) = http_post_raw_with_origin(
+                addr1,
+                "/v1/models/hero-sku/session",
+                &init_body,
+                None,
+                Some("https://evil.example"),
+            )
+            .await;
+            assert_eq!(st_bad_sess, 403);
+
+            let (st_ok_sess, sess_raw) = http_post_raw_with_origin(
+                addr1,
+                "/v1/models/hero-sku/session",
+                &init_body,
+                None,
+                Some("https://allowed.example"),
+            )
+            .await;
+            assert_eq!(st_ok_sess, 200);
+            let sess_json: serde_json::Value = serde_json::from_slice(&sess_raw).unwrap();
+            let sid = sess_json["session_id"].as_str().unwrap();
+
+            let frm_body = serde_json::to_vec(&serde_json::json!({
+                "session_id": sid, "yaw": 0.4, "pitch": 0.2
+            }))
+            .unwrap();
+            let (st_bad_frm, _) = http_post_raw_with_origin(
+                addr1,
+                "/v1/models/hero-sku/frame",
+                &frm_body,
+                None,
+                Some("https://evil.example"),
+            )
+            .await;
+            assert_eq!(st_bad_frm, 403);
+
+            let (st_bad_tt, _) =
+                http_get_raw(addr1, "/v1/models/hero-sku/turntable/0", None, Some("https://evil.example")).await;
+            assert_eq!(st_bad_tt, 403);
+            srv1.abort();
+
+            // 2. Authenticated server: turntable requires bearer grant, bypasses shared anon cache, and embeds per-buyer watermark
+            let auth_key = SecretKey32::generate().unwrap();
+            let mut auth_cfg = Server3dConfig::new(wm_key);
+            auth_cfg.auth_signing_key = Some(auth_key.clone());
+            auth_cfg.max_sphere_coverage = 0.05; // clamps to 12 spherical bins
+            let app_auth = build_3d_router(App3dState::new(catalog, auth_cfg));
+            let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr2 = l2.local_addr().unwrap();
+            let srv2 = tokio::spawn(async move {
+                let _ = axum::serve(l2, app_auth).await;
+            });
+
+            let (st_unauth_tt, _) =
+                http_get_raw(addr2, "/v1/models/hero-sku/turntable/0", None, None).await;
+            assert_eq!(st_unauth_tt, 401);
+
+            let now = now_unix_secs();
+            let tok_a = mint_session_grant(
+                &auth_key,
+                &SessionGrantClaims {
+                    sub: "buyer-alice".into(),
+                    aud: "https://shop.example".into(),
+                    asset_id: "hero-sku".into(),
+                    jti: "tt-jti-a".into(),
+                    iat: now,
+                    exp: now + 300,
+                    scopes: vec!["stream:3d".into()],
+                },
+            )
+            .unwrap();
+            let tok_b = mint_session_grant(
+                &auth_key,
+                &SessionGrantClaims {
+                    sub: "buyer-bob".into(),
+                    aud: "https://shop.example".into(),
+                    asset_id: "hero-sku".into(),
+                    jti: "tt-jti-b".into(),
+                    iat: now,
+                    exp: now + 300,
+                    scopes: vec!["stream:3d".into()],
+                },
+            )
+            .unwrap();
+            let tok_trace = mint_session_grant(
+                &auth_key,
+                &SessionGrantClaims {
+                    sub: "admin".into(),
+                    aud: "https://admin.example".into(),
+                    asset_id: String::new(),
+                    jti: "tt-trace".into(),
+                    iat: now,
+                    exp: now + 300,
+                    scopes: vec!["forensics:trace".into()],
+                },
+            )
+            .unwrap();
+
+            let (st_a, jpg_a) =
+                http_get_raw(addr2, "/v1/models/hero-sku/turntable/0", Some(&tok_a), None).await;
+            let (st_b, jpg_b) =
+                http_get_raw(addr2, "/v1/models/hero-sku/turntable/0", Some(&tok_b), None).await;
+            assert_eq!(st_a, 200);
+            assert_eq!(st_b, 200);
+            assert_ne!(jpg_a, jpg_b, "authenticated turntables must not share cached bytes across buyers");
+
+            let (st_ta, tr_a_raw) =
+                http_post_raw(addr2, "/v1/forensics/trace", &jpg_a, Some(&tok_trace)).await;
+            let (st_tb, tr_b_raw) =
+                http_post_raw(addr2, "/v1/forensics/trace", &jpg_b, Some(&tok_trace)).await;
+            assert_eq!(st_ta, 200);
+            assert_eq!(st_tb, 200);
+            let tr_a: serde_json::Value = serde_json::from_slice(&tr_a_raw).unwrap();
+            let tr_b: serde_json::Value = serde_json::from_slice(&tr_b_raw).unwrap();
+            assert_eq!(tr_a["verified_mac"].as_bool(), Some(true));
+            assert_eq!(tr_b["verified_mac"].as_bool(), Some(true));
+            assert_ne!(tr_a["buyer_id_hex"], tr_b["buyer_id_hex"]);
+
+            // Sweeping >12 distinct azimuth bins on turntable hits subject ViewCoverageBudget (429)
+            let mut hit_budget_cap = false;
+            for step in 1..36 {
+                let (st_step, _) = http_get_raw(
+                    addr2,
+                    &format!("/v1/models/hero-sku/turntable/{step}"),
+                    Some(&tok_a),
+                    None,
+                )
+                .await;
+                if st_step == 429 {
+                    hit_budget_cap = true;
+                    break;
+                }
+            }
+            assert!(hit_budget_cap, "expected subject ViewCoverageBudget cap on turntable sweep");
+            // Another buyer on the same IP still has an independent subject budget
+            let (st_b_next, _) =
+                http_get_raw(addr2, "/v1/models/hero-sku/turntable/1", Some(&tok_b), None).await;
+            assert_eq!(st_b_next, 200);
+
+            srv2.abort();
+        }
+
         async fn http_post_json(
             addr: std::net::SocketAddr,
             path: &str,
@@ -1448,6 +1711,75 @@ mod server_3d {
             );
             s.write_all(req.as_bytes()).await.unwrap();
             s.write_all(body).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr_str = String::from_utf8_lossy(&resp[..hdr_end]);
+            let status: u16 = hdr_str
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, resp[hdr_end + 4..].to_vec())
+        }
+
+        async fn http_post_raw_with_origin(
+            addr: std::net::SocketAddr,
+            path: &str,
+            body: &[u8],
+            bearer: Option<&str>,
+            origin: Option<&str>,
+        ) -> (u16, Vec<u8>) {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let auth_line = bearer
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let origin_line = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth_line}{origin_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr_str = String::from_utf8_lossy(&resp[..hdr_end]);
+            let status: u16 = hdr_str
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, resp[hdr_end + 4..].to_vec())
+        }
+
+        async fn http_get_raw(
+            addr: std::net::SocketAddr,
+            path: &str,
+            bearer: Option<&str>,
+            origin: Option<&str>,
+        ) -> (u16, Vec<u8>) {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let auth_line = bearer
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let origin_line = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_line}{origin_line}Connection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
             let mut resp = Vec::new();
             s.read_to_end(&mut resp).await.unwrap();
             let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

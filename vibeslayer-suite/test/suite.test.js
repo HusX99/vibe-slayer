@@ -1372,6 +1372,134 @@ test("14. v2 Data/AI: safetensors header & BF16 zero-corruption, O(1) sealSingle
 
   // Verify package.json subpath exports exist
   const pkg = require("../package.json");
-  assert.equal(pkg.exports["./data-ai"], "./src/products/dataAi.js");
-  assert.equal(pkg.exports["./authority"], "./src/core/authority.js");
+  assert.equal(pkg.exports["./data-ai"].default || pkg.exports["./data-ai"], "./src/products/dataAi.js");
+  assert.equal(pkg.exports["./authority"].default || pkg.exports["./authority"], "./src/core/authority.js");
+});
+
+test("15. Browser client modules avoid Node Buffer, authority bounds watermarkLedger, and mobile runner rejects odd-length hex", async () => {
+  const webClientSrc = fs.readFileSync(path.resolve(__dirname, "../src/client/web-client.js"), "utf8");
+  const s3dClientSrc = fs.readFileSync(path.resolve(__dirname, "../src/client/spatial3d-client.js"), "utf8");
+  assert.equal(/\bBuffer\b/.test(webClientSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "")), false);
+  assert.equal(/\bBuffer\b/.test(s3dClientSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "")), false);
+
+  const webClient = require("../src/client/web-client.js");
+  const { authority } = makeAuthority();
+  const sess = await webClient.createBrowserEphemeralSession();
+  const packed = webProduct.packWebAsset({
+    authority,
+    assetId: "ui-pack-v1",
+    origin: "https://app.vibeslayer.test",
+    plainBytes: Buffer.from("BROWSER_UINT8_OK", "utf8"),
+  });
+  const grant = authority.authorizeAndWrapKey({
+    action: "web.asset.load",
+    params: { bundleId: "ui-pack-v1" },
+    subject: "browser_u8",
+    scopes: ["web:asset"],
+    origin: "https://app.vibeslayer.test",
+    assetId: "ui-pack-v1",
+    clientEphemeralPublicKeySpkiB64: sess.publicKeySpkiB64,
+  });
+  const outU8 = await webClient.unsealVspkClient({
+    vspkBytes: new Uint8Array(packed.vspkBytes),
+    grant,
+    session: sess,
+    expectedProduct: "web",
+    expectedOrigin: "https://app.vibeslayer.test",
+    authorityPublicKeySpkiB64: grant.authorityPublicKeySpkiB64,
+  });
+  assert.equal(outU8 instanceof Uint8Array, true);
+  assert.equal(new TextDecoder().decode(outU8), "BROWSER_UINT8_OK");
+
+  // watermarkLedger bounded at 10,000 entries with oldest eviction
+  const { authority: capAuth } = makeAuthority();
+  const firstGrant = capAuth.authorizeAndWrapKey({
+    action: "web.asset.load",
+    params: { bundleId: "ui-pack-v1" },
+    subject: "oldest_user",
+    scopes: ["web:asset"],
+    origin: "https://app.vibeslayer.test",
+    assetId: "ui-pack-v1",
+  });
+  let lastGrant = firstGrant;
+  for (let i = 0; i < CONFIG.MAX_WATERMARK_LEDGER_ENTRIES; i++) {
+    lastGrant = capAuth.authorizeAndWrapKey({
+      action: "web.asset.load",
+      params: { bundleId: "ui-pack-v1" },
+      subject: `u_${i}`,
+      scopes: ["web:asset"],
+      origin: "https://app.vibeslayer.test",
+      assetId: "ui-pack-v1",
+    });
+  }
+  assert.equal(capAuth.resolveLeaker(firstGrant.watermarkIdHex), null);
+  assert.notEqual(capAuth.resolveLeaker(lastGrant.watermarkIdHex), null);
+
+  // Failed SPKI wrapping must NOT evict oldest watermarkLedger entry
+  const { authority: noEvictAuth } = makeAuthority();
+  const seedGrants = [];
+  for (let i = 0; i < CONFIG.MAX_WATERMARK_LEDGER_ENTRIES; i++) {
+    seedGrants.push(
+      noEvictAuth.authorizeAndWrapKey({
+        action: "web.asset.load",
+        params: { bundleId: "ui-pack-v1" },
+        subject: `keep_${i}`,
+        scopes: ["web:asset"],
+        origin: "https://app.vibeslayer.test",
+        assetId: "ui-pack-v1",
+      })
+    );
+  }
+  assert.throws(() =>
+    noEvictAuth.authorizeAndWrapKey({
+      action: "web.asset.load",
+      params: { bundleId: "ui-pack-v1" },
+      subject: "bad_spki_caller",
+      scopes: ["web:asset"],
+      origin: "https://app.vibeslayer.test",
+      assetId: "ui-pack-v1",
+      clientEphemeralPublicKeySpkiB64: "not-a-valid-spki-der-key",
+    })
+  );
+  assert.notEqual(noEvictAuth.resolveLeaker(seedGrants[0].watermarkIdHex), null);
+
+  // SharedArrayBuffer-backed Uint8Array, cross-realm ArrayBuffer, and whitespace-wrapped SPKI key work in web-client
+  const sab = new SharedArrayBuffer(packed.vspkBytes.byteLength);
+  new Uint8Array(sab).set(packed.vspkBytes);
+  const spacedSpki = `  ${grant.authorityPublicKeySpkiB64.slice(0, 12)}\n${grant.authorityPublicKeySpkiB64.slice(12)}  `;
+  const outSab = await webClient.unsealVspkClient({
+    vspkBytes: new Uint8Array(sab),
+    grant,
+    session: sess,
+    expectedProduct: "web",
+    expectedOrigin: "https://app.vibeslayer.test",
+    authorityPublicKeySpkiB64: spacedSpki,
+  });
+  assert.equal(new TextDecoder().decode(outSab), "BROWSER_UINT8_OK");
+
+  const vm = require("node:vm");
+  const crossRealmAb = vm.runInNewContext(
+    "const u = new Uint8Array(bytes); u.buffer;",
+    { bytes: Array.from(packed.vspkBytes) }
+  );
+  const outCrossRealm = await webClient.unsealVspkClient({
+    vspkBytes: crossRealmAb,
+    grant,
+    session: sess,
+    expectedProduct: "web",
+    expectedOrigin: "https://app.vibeslayer.test",
+    authorityPublicKeySpkiB64: grant.authorityPublicKeySpkiB64,
+  });
+  assert.equal(new TextDecoder().decode(outCrossRealm), "BROWSER_UINT8_OK");
+
+  // vs_mobile_runner rejects odd-length ciphertext hex cleanly
+  const runnerBin = path.resolve(__dirname, "../dist_bin/vs_mobile_runner");
+  const { spawnSync } = require("node:child_process");
+  const oddRes = spawnSync(
+    runnerBin,
+    ["0".repeat(64), "com.pkg", "0".repeat(64), "aid", "0".repeat(24), "0".repeat(32), "abc"],
+    { encoding: "utf8" }
+  );
+  assert.equal(oddRes.status, 1);
+  assert.match(oddRes.stderr, /BAD_HEX/);
 });

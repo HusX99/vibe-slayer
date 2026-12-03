@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #endif
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,8 +161,8 @@ int main(void) {
         }
         if (sscanf(line, "%127s %d", op, &seats) == 2) {
             if (strcmp(op, "compute-license-quote") == 0 && seats >= 1 && seats <= 100000) {
-                long total = (long)seats * (long)unit_usd;
-                printf("{\"ok\":true,\"totalUsd\":%ld,\"enclaveDumpable\":%d}\n", total, dumpable);
+                int64_t total = (int64_t)seats * (int64_t)unit_usd;
+                printf("{\"ok\":true,\"totalUsd\":%" PRId64 ",\"enclaveDumpable\":%d}\n", total, dumpable);
             } else {
                 printf("{\"ok\":false,\"code\":\"UNSUPPORTED_IPC_OP\"}\n");
             }

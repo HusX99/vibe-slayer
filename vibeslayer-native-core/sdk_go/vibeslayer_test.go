@@ -138,7 +138,7 @@ func TestInteropWithRustVspk2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnsealActionVspk2 failed: %v", err)
 	}
-	if string(plain) != "POLYGLOT_PAYLOAD_RUST_TO_C_GO_PYTHON_2026_OK" {
+	if string(plain) != "POLYGLOT_PAYLOAD_RUST_TO_C_GO_2026_OK" {
 		t.Fatalf("unexpected plaintext: %q", string(plain))
 	}
 }
@@ -182,7 +182,7 @@ func TestInteropWithRustVspk3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnsealActionVspk3 failed: %v", err)
 	}
-	if string(plain) != "POLYGLOT_VSPK3_RUST_TO_C_GO_PYTHON_2026_OK" {
+	if string(plain) != "POLYGLOT_VSPK3_RUST_TO_C_GO_2026_OK" {
 		t.Fatalf("unexpected vspk3 plaintext: %q", string(plain))
 	}
 	if _, err := p.UnsealActionVspk3("cfg.read.v3", validArgs, "wrong-asset", blob); !errors.Is(err, ErrVaultAuthFailed) {
@@ -197,5 +197,38 @@ func TestInteropWithRustVspk3(t *testing.T) {
 	pWrong.MasterKey[0] ^= 0x01
 	if _, err := pWrong.UnsealActionVspk3("cfg.read.v3", validArgs, "svc-secrets-v3", blob); !errors.Is(err, ErrVaultAuthFailed) {
 		t.Fatal("expected wrong key to fail with ErrVaultAuthFailed")
+	}
+}
+
+func TestParamStrMinMaxBoundsEnforcement(t *testing.T) {
+	p := &Policy{
+		Enabled: true,
+		Actions: map[string]ActionRule{
+			"user.lookup": {
+				Domain:  "auth",
+				Context: "prod",
+				AssetID: "users",
+				Params: map[string]ParamRule{
+					"handle": {Kind: ParamStr, Min: 3, Max: 8},
+					"note":   {Kind: ParamStr}, // unconstrained when Min==0 && Max==0
+				},
+			},
+		},
+	}
+
+	if _, err := p.ValidateAction("user.lookup", map[string]any{"handle": "alice", "note": ""}); err != nil {
+		t.Fatalf("expected valid ParamStr within [3,8] to succeed, got %v", err)
+	}
+	if _, err := p.ValidateAction("user.lookup", map[string]any{"handle": "a✨b", "note": "unicode-3-runes"}); err != nil {
+		t.Fatalf("expected 3-rune UTF-8 string to satisfy Min=3, got %v", err)
+	}
+	if _, err := p.ValidateAction("user.lookup", map[string]any{"handle": "ab", "note": ""}); err == nil {
+		t.Fatal("expected string shorter than Min=3 to fail")
+	}
+	if _, err := p.ValidateAction("user.lookup", map[string]any{"handle": "123456789", "note": ""}); err == nil {
+		t.Fatal("expected string longer than Max=8 to fail")
+	}
+	if _, err := p.ValidateAction("user.lookup", map[string]any{"handle": 123, "note": ""}); err == nil {
+		t.Fatal("expected non-string value to fail with BAD_PARAM_TYPE")
 	}
 }

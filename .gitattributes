@@ -1,0 +1,10 @@
+*.glb binary
+*.vsp3 binary
+*.vsweb binary
+**/test/** linguist-vendored
+**/tests/** linguist-vendored
+**/bench/** linguist-vendored
+benchmarks/** linguist-vendored
+vibeslayer-suite/** linguist-vendored
+vibeslayer-policy-kit/** linguist-vendored
+vibeslayer-policy-kit/example.policy.js linguist-documentation

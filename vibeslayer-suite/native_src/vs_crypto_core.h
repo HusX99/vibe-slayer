@@ -39,7 +39,11 @@ VS_ALWAYS_INLINE uint64_t vs_core_load64_le(const uint8_t *p) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     uint64_t v;
+#if defined(__GNUC__) || defined(__clang__)
     __builtin_memcpy(&v, p, 8);
+#else
+    memcpy(&v, p, 8);
+#endif
     return v;
 #else
     return ((uint64_t)p[0]) | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
@@ -58,7 +62,11 @@ VS_ALWAYS_INLINE void vs_store32_le(uint8_t *p, uint32_t v) {
 VS_ALWAYS_INLINE void vs_core_store64_le(uint8_t *p, uint64_t v) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#if defined(__GNUC__) || defined(__clang__)
     __builtin_memcpy(p, &v, 8);
+#else
+    memcpy(p, &v, 8);
+#endif
 #else
     for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffU);
 #endif

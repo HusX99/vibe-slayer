@@ -458,7 +458,10 @@ impl WatermarkEngine {
                     }
                 }
             }
-            if mac32 == compute_mac32(&self.key, buyer_id) {
+            if vs_crypto::ct_eq(
+                &mac32.to_le_bytes(),
+                &compute_mac32(&self.key, buyer_id).to_le_bytes(),
+            ) {
                 Some(buyer_id)
             } else {
                 None
