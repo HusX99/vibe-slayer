@@ -49,10 +49,8 @@ vibe-slayer demo
 
 ### Alpine Linux 3.21 (`.apk` / APK)
 
-Alpine prerelease `.apk` versions strip the dot inside the prerelease suffix (`2.0.0-alpha.1` → `2.0.0_alpha1`, producing `vibe-slayer_2.0.0_alpha1_x86_64.apk`):
-
 ```bash
-apk add --allow-untrusted ./vibe-slayer_2.0.0_alpha1_x86_64.apk
+apk add --allow-untrusted ./vibe-slayer_2.0.0_x86_64.apk
 vibe-slayer --version
 vibe-slayer demo
 ```
@@ -132,7 +130,7 @@ Once `.deb`, `.rpm`, and `.apk` artifacts are produced by `.github/workflows/rel
 3. **Self-Hosted GitHub Pages APT Repo (`reprepro`):** Index signed `.deb` packages into a dedicated `apt` branch/repo using `reprepro` and serve over HTTPS with a published detached GPG public key.
 4. **GitHub Container Registry (GHCR) OCI Artifacts:** Distribute release archives and packages via [ORAS](https://oras.land/) to `ghcr.io/husx99/vibe-slayer:<tag>`:
    ```bash
-   oras push ghcr.io/husx99/vibe-slayer:v2.0.0-alpha.1 \
+   oras push ghcr.io/husx99/vibe-slayer:v2.0.0 \
      dist/vibe-slayer_*.deb:application/vnd.debian.binary-package \
      dist/vibe-slayer-*.rpm:application/x-rpm \
      dist/vibe-slayer_*.apk:application/vnd.alpine.apk \
@@ -171,7 +169,7 @@ envsubst < packaging/nfpm.yaml > /tmp/vs-pkg/nfpm.rendered.yaml
 for fmt in deb rpm; do
   /tmp/nfpm package --config /tmp/vs-pkg/nfpm.rendered.yaml --packager "$fmt" --target /tmp/vs-pkg/
 done
-# Normalize Alpine prerelease dot (e.g., 2.0.0-alpha.1 -> 2.0.0-alpha1 -> vibe-slayer_2.0.0_alpha1_x86_64.apk)
+# Build Alpine .apk package (vibe-slayer_2.0.0_x86_64.apk)
 VERSION="$APK_VERSION" envsubst < packaging/nfpm.yaml > /tmp/vs-pkg/nfpm.apk.rendered.yaml
 /tmp/nfpm package --config /tmp/vs-pkg/nfpm.apk.rendered.yaml --packager apk --target /tmp/vs-pkg/
 ```

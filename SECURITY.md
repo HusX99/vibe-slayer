@@ -2,7 +2,7 @@
 
 ## Cryptographic & Audit Status
 
-Vibe-Slayer (`v2.0.0-alpha.1`) is modular Rust (`#![forbid(unsafe_code)]` across all 7 workspace crates) paired with wire-compatible C99, Go, and Node.js (`>= 20`) SDKs.
+Vibe-Slayer (`v2.0.0`) is modular Rust (`#![forbid(unsafe_code)]` across all 7 workspace crates) paired with wire-compatible C99, Go, and Node.js (`>= 20`) SDKs.
 
 - **Audited cryptographic primitives:** All Rust crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vibeslayer-core`) delegate AES-256-GCM, ChaCha20-Poly1305, P-256 ECDH, HKDF-SHA256, HMAC-SHA256, SHA-256, and CSPRNG exclusively to [`ring`](https://github.com/briansmith/ring) (BoringSSL constant-time assembly).
 - **Memory safety & hygiene:** Workspace-level `#![forbid(unsafe_code)]` is enforced on every Rust crate, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, secret keys are wrapped in `Zeroizing` / `SecretKey32` with `Drop` zeroization, and atomic `0600` sibling temporary staging (`mkstemp` + `fchmod(0600)` on POSIX; `CreateFileA` + `MoveFileExA` on Windows; RAII `TempFileGuard` in Rust) ensures failed unseals never truncate existing files or leak partial plaintext.

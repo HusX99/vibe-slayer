@@ -147,7 +147,7 @@ const gateway = createGateway(policy); // Mount with Node http/Express or Web Fe
 
 ## Performance
 
-Measured on Linux `x86_64` release builds (`v2.0.0-alpha.1`):
+Measured on Linux `x86_64` release builds (`v2.0.0`):
 
 | Workload | Throughput / Latency | Peak RSS | Notes |
 | :--- | :--- | :--- | :--- |
