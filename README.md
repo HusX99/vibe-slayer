@@ -1,6 +1,6 @@
 <p align="center">
-  <img src="assets/vibeslayer-hero-dark.svg#gh-dark-mode-only" alt="Vibe-Slayer" width="380" />
-  <img src="assets/vibeslayer-hero-light.svg#gh-light-mode-only" alt="Vibe-Slayer" width="380" />
+  <img src="assets/vibeslayer-hero-dark.svg#gh-dark-mode-only" alt="VibeSlayer" width="300" />
+  <img src="assets/vibeslayer-hero-light.svg#gh-light-mode-only" alt="VibeSlayer" width="300" />
 </p>
 
 <p align="center">
@@ -24,13 +24,13 @@
   <a href="#documentation"><strong>Docs</strong></a>
 </p>
 
-**Vibe-Slayer** defends proprietary software assets against **"vibe reverse engineering"**: automated pipelines and coding agents (such as **Reverse Engineer Anything / REA**, Playwright/CDP rippers, Frida instrumentation, and LLM decompilers) that bypass static obfuscation in minutes by dumping bundles offline, hooking runtime APIs (`fetch`, `WebAssembly.instantiate`, `gl.bufferData`), and reconstructing logic automatically.
+**VibeSlayer** defends proprietary software assets against **"vibe reverse engineering"**: automated pipelines and coding agents (such as **Reverse Engineer Anything / REA**, Playwright/CDP rippers, Frida instrumentation, and LLM decompilers) that bypass static obfuscation in minutes by dumping bundles offline, hooking runtime APIs (`fetch`, `WebAssembly.instantiate`, `gl.bufferData`), and reconstructing logic automatically.
 
-Vibe-Slayer eliminates plaintext at rest with AEAD encryption, keeps true secrets and 3D geometry off the client via server-side execution and streaming (where Frida and CDP cannot reach), and embeds blind forensic watermarks for post-leak attribution. Built as a `#![forbid(unsafe_code)]` Rust CLI and crate workspace with Go, C99, and Node.js (`>= 20`) SDKs.
+VibeSlayer eliminates plaintext at rest with AEAD encryption, keeps true secrets and 3D geometry off the client via server-side execution and streaming (where Frida and CDP cannot reach), pairs with **ProxySnare + VeilBreak** blind server-side shields (100% server-side calculation, Worker-sealed telemetry, parameterized hardness presets, and persistent disk-backed IP/subnet bans), and embeds blind forensic watermarks for post-leak attribution. Built as a `#![forbid(unsafe_code)]` Rust CLI and crate workspace with Go, C99, and Node.js (`>= 20`) SDKs.
 
 ## Protected Assets
 
-| Asset Class | Automated AI / Vibe-RE Threat | Vibe-Slayer Defense |
+| Asset Class | Automated AI / Vibe-RE Threat | VibeSlayer Defense |
 | :--- | :--- | :--- |
 | **Web Apps & JS Bundles** | Offline scraping, static JS dumps, headless browser ripping | Encrypted `.vsweb v2` bundles, fail-closed `web:lease` grants, pubkey-bound ECDH P-256 non-extractable WebCrypto keys; opt-in heuristic `antiStealth` in JS packages |
 | **AI Weights & Datasets** | Direct `.safetensors`/`.onnx`/`.gguf` theft and redistribution | 64-bit `VSPK3 v2 STREAM` AEAD + CMT-4 vaults (`O(1)` RAM, >4 GiB) and `VSR2` chunked weights (`F32` watermarking; `BF16`/quantized pass through unmodified) |
@@ -159,7 +159,7 @@ Suite verification (`cargo test --workspace --release`): blind watermark torture
 
 ## Security Model & Limits
 
-- **What Vibe-Slayer stops:** Eliminates offline scraping and static reversing of sealed web bundles, WASM, AI weights, and 3D assets (payloads stay encrypted at rest with no embedded keys); keeps proprietary logic and sensitive geometry off the client via `vibeslayer-policy-kit` (`server-only`) and `serve-3d`; enforces fail-closed scoped bearer grants (`web:lease`, `stream:3d`, `forensics:trace`); and adds opt-in heuristic detection (`antiStealth`) in `vibeslayer-policy-kit` and `vibeslayer-suite/web` for headless/CDP markers and synthetic-noise anti-detect browsers (defense-in-depth; bypassable if an attacker modifies browser JS/telemetry).
+- **What VibeSlayer stops:** Eliminates offline scraping and static reversing of sealed web bundles, WASM, AI weights, and 3D assets (payloads stay encrypted at rest with no embedded keys); keeps proprietary logic and sensitive geometry off the client via `vibeslayer-policy-kit` (`server-only`) and `serve-3d`; enforces fail-closed scoped bearer grants (`web:lease`, `stream:3d`, `forensics:trace`); and pairs cleanly with **ProxySnare** & **VeilBreak** blind server-side telemetry verification and persistent IP/subnet lockout escalation.
 - **Primitive audit scope vs. pre-1.0 protocol glue ([SECURITY.md](SECURITY.md)):** All Rust crates run on audited `ring` (BoringSSL constant-time assembly) with `#![forbid(unsafe_code)]`, Node.js packages use Node's OpenSSL/WebCrypto, and Go `VSPK3 v2` uses Go stdlib `crypto/aes` + `crypto/cipher`. The C99 SDK (`libvibeslayer.so`), `vibeslayer-suite/native_src/` C templates (`vs_crypto_core.h`), and Go's legacy `VSPK2`/`VSPK3 v1` ChaCha20-Poly1305 path use custom in-tree implementations. None of the higher-level wire formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`) or servers have undergone a third-party external audit.
 - **Irreducible live-client boundary:** Any JavaScript, WASM module, or unsealed buffer executing inside a browser or host fully controlled by an attacker (custom Chromium inspecting V8 RAM, dynamic `WebAssembly.Module` hooks, or root/Frida instrumentation during an authorized session) can be captured at runtime. Keep true secrets strictly server-side (`server-only` actions or server-side 3D pixel streaming), and use per-session forensic watermarking (`vs-watermark`, `VSR2` F32 tensor watermarks) for post-leak attribution.
 - **`.vsweb v2` scope:** Built for authenticated app/asset bundles (not public SEO/SSR pages). `/__vibeslayer/lease` fails closed (`401`) unless valid `web:lease` bearer tokens are supplied or `--allow-anonymous-public-site` is explicitly enabled.
@@ -192,8 +192,8 @@ npm test --prefix vibeslayer-suite
 
 ## Related Projects
 
-- [ProxySnare](https://github.com/HusX99/proxysnare): Middleware, reverse proxy, and browser guard for detecting and blocking intercepting HTTP proxies and repeaters.
-- [VeilBreak](https://github.com/HusX99/veilbreak): Browser integrity SDK, `<veil-break>` Shadow DOM Web Component, and reverse-proxy middleware for anti-detect browsers across Chromium and Gecko.
+- [ProxySnare](https://github.com/HusX99/proxysnare): Middleware, reverse proxy, polymorphic blind-telemetry judge (`evaluateBlindTelemetry`), parameterized hardness profiles, and persistent IP/subnet ban ledger for defeating repeaters & automated agents.
+- [VeilBreak](https://github.com/HusX99/veilbreak): Browser integrity SDK, `<veil-break>` Shadow DOM Web Component, reverse-proxy middleware, and persistent IP/subnet trial rate limiter across Chromium and Gecko.
 
 ## License
 

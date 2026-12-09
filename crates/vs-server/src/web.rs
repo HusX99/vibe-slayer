@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
 };
@@ -380,12 +380,33 @@ async fn handle_shell(State(st): State<WebServerState>) -> impl IntoResponse {
     (StatusCode::OK, headers, Html(html))
 }
 
+#[derive(Debug, Deserialize)]
+struct AssetVersionQuery {
+    v: Option<String>,
+}
+
 async fn handle_asset(
     State(st): State<WebServerState>,
     Path(asset_path): Path<String>,
-) -> Result<Response, StatusCode> {
+    Query(query): Query<AssetVersionQuery>,
+) -> Response {
     let key = asset_path.trim_start_matches('/');
-    let asset = st.bundle.assets.get(key).ok_or(StatusCode::NOT_FOUND)?;
+    let Some(asset) = st.bundle.assets.get(key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(req_v) = query.v.as_deref() {
+        let expected_v: String = asset
+            .etag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(16)
+            .collect();
+        if !expected_v.is_empty() && req_v != expected_v {
+            let mut err_headers = HeaderMap::new();
+            err_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return (StatusCode::CONFLICT, err_headers).into_response();
+        }
+    }
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     headers.insert(
@@ -395,7 +416,7 @@ async fn handle_asset(
     if let Ok(ev) = HeaderValue::from_str(&asset.etag) {
         headers.insert(axum::http::header::ETAG, ev);
     }
-    Ok((StatusCode::OK, headers, asset.blob.clone()).into_response())
+    (StatusCode::OK, headers, asset.blob.clone()).into_response()
 }
 
 fn origin_matches_host(headers: &HeaderMap) -> bool {
@@ -655,7 +676,50 @@ async fn handle_loader_js() -> impl IntoResponse {
     return btoa(bin);
   };
   const leasesByToken = new Map();
+  const liveLeaseEntries = new Set();
+  const activeScriptBlobUrls = new Set();
+  const activeScriptEls = new Set();
+  let leaseSealed = false;
   let pendingSingleUseBearer = null;
+
+  function wipeKeyMap(km) {
+    if (!km) return;
+    for (const meta of km.values()) {
+      try { if (meta && meta.aad) meta.aad.fill(0); } catch (_) {}
+    }
+    km.clear();
+  }
+
+  function retireLeaseEntry(entry) {
+    if (!entry) return;
+    entry.retired = true;
+    if (entry.active === 0 && entry.keys) {
+      wipeKeyMap(entry.keys);
+      entry.keys = null;
+      liveLeaseEntries.delete(entry);
+    }
+  }
+
+  function sealLease() {
+    leaseSealed = true;
+    pendingSingleUseBearer = null;
+    leasesByToken.clear();
+    for (const entry of liveLeaseEntries) {
+      entry.retired = true;
+      wipeKeyMap(entry.keys);
+      entry.keys = null;
+    }
+    liveLeaseEntries.clear();
+    for (const u of activeScriptBlobUrls) {
+      try { URL.revokeObjectURL(u); } catch (_) {}
+    }
+    activeScriptBlobUrls.clear();
+    for (const el of activeScriptEls) {
+      try { el.remove(); } catch (_) {}
+    }
+    activeScriptEls.clear();
+    return true;
+  }
 
   function readStorage(key) {
     try { return sessionStorage.getItem(key) || null; } catch (_) { return null; }
@@ -707,6 +771,7 @@ async fn handle_loader_js() -> impl IntoResponse {
   }
 
   async function initLease(explicitToken) {
+    if (leaseSealed) throw new Error('lease sealed');
     let attempt;
     if (explicitToken) {
       attempt = await requestLeaseWithHeaders({ 'Authorization': `Bearer ${explicitToken}` });
@@ -737,44 +802,87 @@ async fn handle_loader_js() -> impl IntoResponse {
     const srvRaw = b64(lease.server_pub_b64);
     const srvPub = await crypto.subtle.importKey('raw', srvRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
     const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: srvPub }, kp.privateKey, 256);
-    const hkdfKey = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
     const infoPrefix = new TextEncoder().encode(lease.hkdf_info);
     const boundInfo = new Uint8Array(infoPrefix.length + pubRaw.length + srvRaw.length);
     boundInfo.set(infoPrefix, 0);
     boundInfo.set(pubRaw, infoPrefix.length);
     boundInfo.set(srvRaw, infoPrefix.length + pubRaw.length);
-    const wrapKey = await crypto.subtle.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt: b64(lease.hkdf_salt_b64), info: boundInfo },
-      hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
-    );
-    const pt = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: b64(lease.manifest_nonce_b64), additionalData: infoPrefix },
-      wrapKey, b64(lease.manifest_ct_b64)
-    );
-    const entries = JSON.parse(new TextDecoder().decode(pt));
+    let pt;
+    try {
+      const hkdfKey = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+      const wrapKey = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: b64(lease.hkdf_salt_b64), info: boundInfo },
+        hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+      );
+      pt = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: b64(lease.manifest_nonce_b64), additionalData: infoPrefix },
+        wrapKey, b64(lease.manifest_ct_b64)
+      );
+    } finally {
+      try { new Uint8Array(shared).fill(0); } catch (_) {}
+      try { boundInfo.fill(0); } catch (_) {}
+    }
+    const ptBytes = new Uint8Array(pt);
+    let entries;
+    try {
+      entries = JSON.parse(new TextDecoder().decode(ptBytes));
+    } finally {
+      ptBytes.fill(0);
+    }
     const keys = new Map();
     for (const e of entries) {
-      const ck = await crypto.subtle.importKey('raw', b64(e.asset_key_b64), { name: 'AES-GCM' }, false, ['decrypt']);
-      keys.set(e.path, { key: ck, aad: b64(e.aad_b64), contentType: e.content_type });
+      const rawKey = b64(e.asset_key_b64);
+      let ck;
+      try {
+        ck = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
+      } finally {
+        rawKey.fill(0);
+      }
+      const etag = String(e.etag || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16);
+      keys.set(e.path, { key: ck, aad: b64(e.aad_b64), contentType: e.content_type, etag });
+    }
+    if (leaseSealed) {
+      wipeKeyMap(keys);
+      throw new Error('lease sealed');
     }
     return keys;
   }
 
-  function getKeysForToken(token) {
+  function getLeaseEntryForToken(token) {
+    if (leaseSealed) return Promise.reject(new Error('lease sealed'));
     const cacheKey = token ? `tok:${token}` : 'session';
-    let p = leasesByToken.get(cacheKey);
-    if (!p) {
+    let entry = leasesByToken.get(cacheKey);
+    if (!entry) {
       if (leasesByToken.size >= 64) {
-        const oldest = leasesByToken.keys().next().value;
-        leasesByToken.delete(oldest);
+        const oldestKey = leasesByToken.keys().next().value;
+        const oldestEntry = leasesByToken.get(oldestKey);
+        leasesByToken.delete(oldestKey);
+        retireLeaseEntry(oldestEntry);
       }
-      p = initLease(token).catch((err) => {
-        if (leasesByToken.get(cacheKey) === p) leasesByToken.delete(cacheKey);
-        throw err;
-      });
-      leasesByToken.set(cacheKey, p);
+      entry = { keys: null, active: 0, retired: false, promise: null };
+      entry.promise = initLease(token).then(
+        (keys) => {
+          if (leaseSealed || entry.retired) {
+            wipeKeyMap(keys);
+            throw new Error('lease sealed');
+          }
+          entry.keys = keys;
+          liveLeaseEntries.add(entry);
+          return entry;
+        },
+        (err) => {
+          if (leasesByToken.get(cacheKey) === entry) leasesByToken.delete(cacheKey);
+          liveLeaseEntries.delete(entry);
+          throw err;
+        }
+      );
+      leasesByToken.set(cacheKey, entry);
     }
-    return p;
+    return entry.promise;
+  }
+
+  function getKeysForToken(token) {
+    return getLeaseEntryForToken(token).then((entry) => entry.keys);
   }
 
   function normalizeBundlePath(rawPath, baseDir = '') {
@@ -803,22 +911,55 @@ async fn handle_loader_js() -> impl IntoResponse {
     return idx >= 0 ? bundlePath.slice(0, idx) : '';
   }
 
-  async function decryptAsset(assetPath, token) {
-    const keys = await getKeysForToken(token);
-    const clean = normalizeBundlePath(assetPath, '') || String(assetPath || '').replace(/^\/+/, '');
-    const meta = keys.get(clean);
-    if (!meta) throw new Error(`asset not leased: ${clean}`);
-    const res = await fetch(`/assets/${clean}`);
-    if (!res.ok) throw new Error(`fetch failed: ${res.status}`);
-    const blob = new Uint8Array(await res.arrayBuffer());
-    const iv = new Uint8Array(blob.subarray(0, 12));
-    const ct = blob.subarray(12);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: meta.aad }, meta.key, ct);
-    return { bytes: new Uint8Array(plain), contentType: meta.contentType };
+  async function decryptAsset(assetPath, token, opts) {
+    if (leaseSealed) throw new Error('lease sealed');
+    const entry = await getLeaseEntryForToken(token);
+    if (leaseSealed || !entry.keys) throw new Error('lease sealed');
+    entry.active += 1;
+    let aadCopy = null;
+    try {
+      const keys = entry.keys;
+      const clean = normalizeBundlePath(assetPath, '') || String(assetPath || '').replace(/^\/+/, '');
+      const meta = keys.get(clean);
+      if (!meta) throw new Error(`asset not leased: ${clean}`);
+      aadCopy = new Uint8Array(meta.aad);
+      const qs = meta.etag ? `?v=${meta.etag}` : '';
+      const res = await fetch(`/assets/${clean}${qs}`);
+      if (!res.ok) throw new Error(`fetch failed: ${res.status}`);
+      if (leaseSealed) throw new Error('lease sealed');
+      const blob = new Uint8Array(await res.arrayBuffer());
+      if (leaseSealed) throw new Error('lease sealed');
+      const iv = new Uint8Array(blob.subarray(0, 12));
+      const ct = blob.subarray(12);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aadCopy }, meta.key, ct);
+      const plainBytes = new Uint8Array(plain);
+      if (leaseSealed) {
+        plainBytes.fill(0);
+        throw new Error('lease sealed');
+      }
+      if (opts && opts.burn === true) {
+        try { meta.aad.fill(0); } catch (_) {}
+        keys.delete(clean);
+      }
+      return { bytes: plainBytes, contentType: meta.contentType };
+    } finally {
+      if (aadCopy) { try { aadCopy.fill(0); } catch (_) {} }
+      entry.active -= 1;
+      if (entry.retired && entry.active === 0 && entry.keys) {
+        wipeKeyMap(entry.keys);
+        entry.keys = null;
+        liveLeaseEntries.delete(entry);
+      }
+    }
   }
 
   Object.defineProperty(window, 'vibeSlayerDecryptAsset', {
     value: decryptAsset,
+    writable: false,
+    configurable: false
+  });
+  Object.defineProperty(window, 'vibeSlayerSeal', {
+    value: sealLease,
     writable: false,
     configurable: false
   });
@@ -888,6 +1029,7 @@ async fn handle_loader_js() -> impl IntoResponse {
         const rewritten = await rewriteRelativeImports(rawCode, dirnameOf(p), nextVisit);
         const url = URL.createObjectURL(new Blob([rewritten], { type: 'text/javascript' }));
         jsBlobUrls.set(p, url);
+        activeScriptBlobUrls.add(url);
         return url;
       };
 
@@ -959,6 +1101,7 @@ async fn handle_loader_js() -> impl IntoResponse {
       mount.replaceChildren(...Array.from(parsed.body.childNodes).map((n) => n.cloneNode(true)));
 
       const buildExecutableScript = async (oldScript) => {
+        if (leaseSealed) return null;
         const src = oldScript.getAttribute('src');
         const nextScript = document.createElement('script');
         for (const attr of Array.from(oldScript.attributes)) {
@@ -967,22 +1110,50 @@ async fn handle_loader_js() -> impl IntoResponse {
         if (src) {
           const cleanSrc = normalizeBundlePath(src, '');
           if (cleanSrc && keys.has(cleanSrc)) {
-            nextScript.src = await ensureJsBlobUrl(cleanSrc);
+            const url = await ensureJsBlobUrl(cleanSrc);
+            if (leaseSealed) {
+              try { URL.revokeObjectURL(url); } catch (_) {}
+              activeScriptBlobUrls.delete(url);
+              return null;
+            }
+            nextScript.src = url;
           } else {
             nextScript.src = src;
           }
         } else {
           const inlineCode = await rewriteRelativeImports(oldScript.textContent || '', '', new Set());
-          nextScript.src = URL.createObjectURL(new Blob([inlineCode], { type: 'text/javascript' }));
+          if (leaseSealed) return null;
+          const inlineUrl = URL.createObjectURL(new Blob([inlineCode], { type: 'text/javascript' }));
+          if (leaseSealed) {
+            try { URL.revokeObjectURL(inlineUrl); } catch (_) {}
+            return null;
+          }
+          activeScriptBlobUrls.add(inlineUrl);
+          nextScript.src = inlineUrl;
         }
+        if (leaseSealed) return null;
+        activeScriptEls.add(nextScript);
         return nextScript;
       };
 
+      const autoSealMeta = parsed.head.querySelector('meta[name="vs-auto-seal"]');
       for (const headScript of Array.from(parsed.head.querySelectorAll('script'))) {
-        document.head.appendChild(await buildExecutableScript(headScript));
+        if (leaseSealed) break;
+        const built = await buildExecutableScript(headScript);
+        if (!built || leaseSealed) break;
+        document.head.appendChild(built);
       }
       for (const bodyScript of Array.from(mount.querySelectorAll('script'))) {
-        bodyScript.replaceWith(await buildExecutableScript(bodyScript));
+        if (leaseSealed) break;
+        const built = await buildExecutableScript(bodyScript);
+        if (!built || leaseSealed) break;
+        bodyScript.replaceWith(built);
+      }
+      if (autoSealMeta) {
+        const delayMs = Number(autoSealMeta.getAttribute('content') || '0');
+        if (Number.isFinite(delayMs) && delayMs >= 0) {
+          setTimeout(sealLease, Math.min(delayMs, 300000));
+        }
       }
     } catch (_) {
       // Unauthenticated shell waits until caller supplies a token via vibeSlayerDecryptAsset or #vs_token
@@ -1083,9 +1254,11 @@ mod tests {
         assert!(resp_spa.contains("/__vibeslayer/loader.js"));
         assert!(resp_spa.to_ascii_lowercase().contains("content-security-policy:"));
 
-        // 1b. loader.js includes both vibeSlayerDecryptAsset and #app / index.html / vs_token bootstrap
+        // 1b. loader.js includes vibeSlayerDecryptAsset, vibeSlayerSeal, and #app / index.html / vs_token bootstrap
         let resp_loader = raw_http(addr, "GET /__vibeslayer/loader.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
         assert!(resp_loader.contains("vibeSlayerDecryptAsset"));
+        assert!(resp_loader.contains("vibeSlayerSeal"));
+        assert!(resp_loader.contains("lease sealed"));
         assert!(resp_loader.contains("index.html"));
         assert!(resp_loader.contains("vs_token"));
 

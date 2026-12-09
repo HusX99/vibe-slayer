@@ -1,6 +1,7 @@
 # Compiled binaries & build artifacts (rebuilt via `make -C vibeslayer-native-core all`)
 /vibe-slayer
 /target/
+crates/vs-web-wasm/target/
 vibeslayer-native-core/bin/
 vibeslayer-native-core/rust_core/target/
 *.vstmp
@@ -15,3 +16,6 @@ node_modules/
 *.vsshield.key
 .env
 .env.*
+
+# Local agent instructions (never commit)
+AGENT.md

@@ -1,0 +1,18 @@
+[package]
+name = "vs-web-wasm"
+version = "2.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust WebAssembly AES-256-GCM + private in-WASM key vault for Vibe-Slayer"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
