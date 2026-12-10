@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Native Binaries & SDKs](./native-binaries-and-sdks.md)
 
-`vibe-slayer` (`v2.1.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
+`vibe-slayer` (`v2.1.1`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
 
 ## Key input options
 

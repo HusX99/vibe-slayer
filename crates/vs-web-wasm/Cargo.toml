@@ -1,6 +1,6 @@
 [package]
 name = "vs-web-wasm"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Pure-Rust WebAssembly key vault using audited constant-time RustCrypto aes-gcm for Vibe-Slayer"

@@ -1,4 +1,4 @@
-# Maintainer: Houssem eddine Benazzi <HUSMUS9999@users.noreply.github.com>
+# Maintainer: HusX <95679389+HusX99@users.noreply.github.com>
 # Ready-to-push Arch Linux AUR (-bin) package template for Vibe-Slayer.
 # Before pushing to AUR: update `pkgver` and populate real SHA-256 digests from
 # the release's `SHA256SUMS.txt` (or run `updpkgsums`), then regenerate `.SRCINFO`

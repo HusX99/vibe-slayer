@@ -3,6 +3,12 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.1] - 2026-12-10
+
+### Changed
+- Updated packaging maintainer metadata (`packaging/nfpm.yaml`, `packaging/aur/PKGBUILD`) to `HusX <95679389+HusX99@users.noreply.github.com>`.
+- Extended `.gitignore` to exclude local agent instructions and offline memory artifacts (`AGENTS.md`, `MEMORY.md`, `.memory/`, `.planning/`, `.visual-qa/`).
+
 ## [2.1.0] - 2026-12-10
 
 ### Added

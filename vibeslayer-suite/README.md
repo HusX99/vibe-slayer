@@ -1,4 +1,4 @@
-# `vibeslayer-suite` (`v2.1.0`)
+# `vibeslayer-suite` (`v2.1.1`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md) | [Threat Model](../docs/threat-model-and-benchmarks.md)
 

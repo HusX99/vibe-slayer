@@ -5,7 +5,7 @@ version: "${VERSION}"
 version_schema: "semver"
 section: "utils"
 priority: "optional"
-maintainer: "Houssem eddine Benazzi <HUSMUS9999@users.noreply.github.com>"
+maintainer: "HusX <95679389+HusX99@users.noreply.github.com>"
 description: |
   Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing
   Vibe-Slayer defends proprietary software assets with VSPK3 v2 STREAM AEAD + CMT-4 vaults,
