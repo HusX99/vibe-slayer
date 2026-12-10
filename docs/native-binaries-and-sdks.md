@@ -1,129 +1,108 @@
-# Native Binaries, Repository Auto-Protection & Polyglot SDKs
+# Streaming File Vaults & Multi-Language SDKs
 
-[← Back to README](../README.md) · [Beginner's Guide](./getting-started-beginners.md) · [Web & Web Components](./web-and-web-components.md) · [CLI & Configuration](./cli-and-configuration.md) · [Threat Model](./threat-model-and-benchmarks.md)
+[Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [CLI & Configuration](./cli-and-configuration.md) | [Websites & Web Components](./web-and-web-components.md) | [Threat Model](./threat-model-and-benchmarks.md)
 
-Beyond live websites and 3D streams, Vibe-Slayer protects entire source repositories, `.env` secrets, compiled Linux x86-64 `ELF64` binaries (requires host `gcc` + `libc6-dev` at protection time), WebAssembly modules, and AI weights — and ships **wire-compatible `VSPK2` / `VSPK3` native SDKs** across **Rust, C/C++, and Go**, plus companion **Node.js** packages (`vibeslayer-suite` including `O(1)` 64 KiB chunked `.vsra` AI weights, and `vibeslayer-policy-kit`).
+VibeSlayer encrypts multi-GB AI model weights (`.safetensors`, `.onnx`, `.gguf`), binaries, and archives into streaming `VSPK3 v2` vaults using a ~134 KiB streaming buffer (~13 MiB total process RAM), with compatible SDKs in **Rust, Go, and C99**, plus companion **Node.js** packages (`vibeslayer-suite` and `vibeslayer-policy-kit`).
 
----
-
-## 1. Repository & File Auto-Protection
-
-Point `./vibe-slayer` at any directory or individual file:
+## 1. Encrypting and verifying files with `vault`
 
 ```bash
-# Audit first (dry run: shows file classifications & redacted credential warnings)
-./vibe-slayer scan ./my-repo
+VS=./target/release/vibe-slayer
 
-# Protect an entire repository -> outputs ./my-repo-protected + 0600 keys vault
-./vibe-slayer ./my-repo
+# Create a 32-byte key once (0600 permissions; fails if the file already exists)
+(umask 077; set -C; openssl rand -hex 32 > ./vault.key)
 
-# Encrypt even public scaffold files (README.md, CSS, images)
-./vibe-slayer ./my-repo --seal-all
+# Seal a file using streaming VSPK3 v2 (default cipher: aes-gcm; or --cipher chacha20)
+"$VS" vault seal ./weights.safetensors \
+  --out ./weights.vsp3 \
+  --key-file ./vault.key \
+  --domain billing \
+  --asset-id model-v1 \
+  --context prod
 
-# Protect a single source file or compiled Linux ELF64 executable
-./vibe-slayer ./app.py                 # -> ./app.py.vspk3
-./vibe-slayer ./my_program             # -> ./my_program.protected (lease-bound)
-./vibe-slayer ./my_program --standalone # -> ./my_program.protected (runs directly)
+# Verify header and final chunk integrity without writing plaintext
+"$VS" vault inspect ./weights.vsp3 \
+  --key-file ./vault.key \
+  --domain billing \
+  --asset-id model-v1 \
+  --context prod
 
-# Verify integrity & restore losslessly
-./vibe-slayer test ./my-repo-protected
-./vibe-slayer unseal ./my-repo-protected -o ./my-repo-restored
+# Unseal safely (atomic 0600 temp file staged before rename)
+"$VS" vault unseal ./weights.vsp3 \
+  --out ./weights.restored.safetensors \
+  --key-file ./vault.key \
+  --domain billing \
+  --asset-id model-v1 \
+  --context prod
 ```
 
-### Automatic Engine Routing
+How `VSPK3 v2` works in plain terms:
 
-| Input Type | Output / Engine | Cryptographic & Runtime Properties |
+- Splits any file into 64 KiB authenticated chunks so multi-GB models stream in constant memory.
+- Uses `HKDF-SHA256` to bind the encryption key to your `domain`, `asset-id`, and `context` labels.
+- Supports `AES-256-GCM` (`--cipher aes-gcm`, Rust + Go) and `ChaCha20-Poly1305` (`--cipher chacha20`, Rust + C99).
+- Leaves no plaintext file headers on disk and rejects any modified byte or mismatched label with a generic authentication error.
+- Pass `--v1` (or use `pack-v3` / `unseal-v3`) when you need legacy `VSPK3 v1` compatibility.
+
+## 2. Workspace crates and packages
+
+| Crate or Package | Path | Role |
 | :--- | :--- | :--- |
-| **Source Code, Configs, `.wasm`, AI Weights** (`.py`, `.rs`, `.go`, `.c`, `.cpp`, `.js`, `.ts`, `.java`, `.cs`, `.wasm`, `.safetensors`, `.onnx`, `.gguf`, `.pt`, `.ckpt`) | `VSPK3` (`.vspk3`) | Whole-file headerless key-committing AEAD (`HKDF-SHA256` + `HMAC-SHA256` `CMT4` + `ChaCha20-Poly1305`), `1024 B` pad-then-encrypt, no plaintext magic bytes, `>= 7.0` bits/B entropy *(for `O(1)` 64 KiB random-access chunked AI weights, use `.vsra` in `vibeslayer-suite`)* |
-| **Compiled Linux `ELF64` Executables** (excluding `.so`/`.node`/`.o`/`.a`) | `wrap-elf` (`.protected`) | Freestanding `-nostdlib` static-PIE wrapper stub (no `PT_INTERP`/`DT_NEEDED`, Intel CET `IBT` + `SHSTK`), scrubs all `LD_*` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, etc.) + `GCONV_PATH`/`LOCPATH`/`HOSTALIASES`/`VS_LEASE_FD`, blocks pre-exec `ptrace` (`TracerPid` + `PR_SET_DUMPABLE=0`), hashes non-writable `PT_LOAD` segment, executes from sealed `memfd_create` via `SYS_execveat(AT_EMPTY_PATH)` *(note: Linux resets `PR_SET_DUMPABLE` on `execveat`; call `vs_harden_process()` inside the inner binary if post-exec dump hardening is needed)* |
-| **Small Secrets (`<= 4096 B`)** (`.vault`, `.secret`, or `--vault`) | `freestanding-vault` | Static-PIE ELF data vault allocating decrypted payload inside kernel `SYS_memfd_secret(0)` (with `MADV_DONTDUMP` + `mlock` fallback) |
-| **3D Models (`.glb`)** | Dual `VSPK3` + keyed `VS3D` | Lossless `.glb.vspk3` for exact SHA-256 restoration + keyed `.glb.vs3d` coordinate stream supporting `WM64` 64-bit spread-spectrum watermarking (use `shield-3d` for full glTF 2.0 web/stream rendering) |
-| **Secrets & Private Keys** (`.env`, `.pem`, `.key`, `.p12`, `.pfx`, or detected credentials) | `VSPK3` (`.vspk3`) | Automatically forced into encryption even if filename looks public; vault keys stored in `<project>/.vibeslayer/keys.json` (`0600`) and auto-added to `.gitignore` |
+| `vs-crypto` | `crates/vs-crypto` | Authenticated encryption, key derivation (HKDF), session grants, and clearing keys from memory (using `ring`) |
+| `vs-vault` | `crates/vs-vault` | Streaming `VSPK3 v2` vault seal, unseal, inspect, and random access |
+| `vs-watermark` | `crates/vs-watermark` | Crop- and JPEG-resilient 64-bit forensic image watermarking |
+| `vs-3d` | `crates/vs-3d` | Server-side glTF/GLB software 3D renderer |
+| `vs-server` | `crates/vs-server` | Async Tokio/Axum `.vsweb` web server and multi-SKU 3D streaming server |
+| `vs-nl` | `crates/vs-nl` | Offline plain-English translator (`explain` / `ask`) |
+| `vs-web-wasm` | `crates/vs-web-wasm` | Pure-Rust WebAssembly AES-256-GCM in-WASM key vault |
+| `vibeslayer-native-core` | [`vibeslayer-native-core/`](../vibeslayer-native-core/README.md) | `vibe-slayer` CLI binary plus Go and C99 `VSPK3` SDKs |
+| `vibeslayer-suite` | [`vibeslayer-suite/`](../vibeslayer-suite/README.md) | Zero-dependency Node.js toolkit for Web, WASM, 3D, Native Linux, Desktop, Mobile, and 64 KiB random-access `.vsra` AI weights |
+| `vibeslayer-policy-kit` | [`vibeslayer-policy-kit/`](../vibeslayer-policy-kit/README.md) | Zero-dependency Node.js policy gateway (`server-only`, `public-preview`, `client-sealed`) |
+| `skills/vibe-slayer` | [`skills/vibe-slayer/SKILL.md`](../skills/vibe-slayer/SKILL.md) | Coding-agent skill for choosing and verifying the VibeSlayer stack |
 
-### Executing Protected Linux Binaries
+## 3. Native SDK examples
 
-```bash
-# Lease-bound binary (master/lease key stays out of the executable, passed via private FD 3 pipe)
-./vibe-slayer run ./my_program.protected -- --port 9000
+### Rust (`crates/vs-vault`)
 
-# Standalone binary (compiled with --standalone; self-contained wrapper — key is derived inside the binary, so treat --standalone as obfuscated deterrence rather than external-key encryption)
-./my_program.protected --port 9000
+```rust
+use std::io::Cursor;
+use vs_crypto::{AeadAlg, SecretKey32};
+use vs_vault::{seal_vspk3_v2_stream, unseal_vspk3_v2_stream};
+
+let mut sealed = Vec::new();
+seal_vspk3_v2_stream(
+    &master_key,
+    AeadAlg::Aes256Gcm,
+    "billing",
+    "pricing-rules-v1",
+    "prod-eu",
+    Cursor::new(plaintext),
+    &mut sealed,
+)?;
+
+let mut opened = Vec::new();
+unseal_vspk3_v2_stream(
+    &master_key,
+    AeadAlg::Aes256Gcm,
+    "billing",
+    "pricing-rules-v1",
+    "prod-eu",
+    Cursor::new(&sealed),
+    &mut opened,
+)?;
 ```
-
----
-
-## 2. Wire-Compatible Container Formats (`VSPK2` & `VSPK3`)
-
-All three native SDKs (`Rust`, `C/C++`, `Go`) interoperate over the exact same binary wire formats:
-
-- **`VSPK2`**: Self-describing domain/asset/context header + `HKDF-SHA256` per-asset key derivation + `RFC 8439 ChaCha20-Poly1305` AEAD.
-- **`VSPK3`**: Headerless `92 B` prefix (`salt(32) || nonce(12) || CMT4_HMAC(32) || Poly1305_tag(16)`) + `1024 B`-padded ciphertext. Omits plaintext magic bytes and metadata on disk; verifies key-committing `CMT4` in constant time before decrypting.
-
-Pack an asset once from the CLI and unseal it in any language:
-
-```bash
-KEY_HEX=$(openssl rand -hex 32)
-./vibe-slayer pack-v3 \
-  --key "$KEY_HEX" \
-  --domain "billing" \
-  --asset-id "pricing-rules-v1" \
-  --context "prod-eu" \
-  --in ./rules.json \
-  --out ./rules.vspk3
-```
-
----
-
-## 3. Native SDK Usage Examples
-
-### C / C++ (`vibeslayer-native-core/sdk_c/vibeslayer.h`)
-
-Build the shared library with `make -C vibeslayer-native-core all` and link against `vibeslayer-native-core/bin/libvibeslayer.so` (Linux) or `bin/vibeslayer.dll` (Windows):
-
-```bash
-gcc -O2 my_app.c -Ivibeslayer-native-core/sdk_c -Lvibeslayer-native-core/bin -lvibeslayer -Wl,-rpath,'$ORIGIN/vibeslayer-native-core/bin' -o my_app
-```
-
-```c
-#include <stdio.h>
-#include <stdint.h>
-#include "vibeslayer.h"
-
-int load_rules(const uint8_t master_key[32], const uint8_t *vspk3, size_t vspk3_len) {
-    /* Sets PR_SET_DUMPABLE=0 on Linux to harden against core dumps / ptrace */
-    vs_harden_process();
-
-    uint8_t plain[4096];
-    int n = vs_unseal_vspk3(
-        master_key,
-        "billing",          /* expected_domain */
-        "pricing-rules-v1", /* asset_id */
-        "prod-eu",          /* expected_context */
-        vspk3,
-        vspk3_len,
-        plain,
-        sizeof(plain)
-    );
-    if (n < 0) {
-        /* VS_ERR_AUTH (-1) on any auth, commitment, padding, or bounds failure */
-        return n;
-    }
-    /* Use plain[0..n], then zeroize before returning */
-    return n;
-}
-```
-
-Available C exports:
-- `int vs_harden_process(void)`
-- `int vs_unseal_vspk2(master_key32, expected_domain, expected_context, vspk_bytes, vspk_len, plain_out, plain_cap)`
-- `int vs_unseal_vspk2_for_asset(master_key32, expected_domain, expected_asset_id, expected_context, vspk_bytes, vspk_len, plain_out, plain_cap)`
-- `int vs_unseal_vspk3(master_key32, expected_domain, asset_id, expected_context, vspk_bytes, vspk_len, plain_out, plain_cap)`
 
 ### Go (`vibeslayer-native-core/sdk_go/vibeslayer.go`)
 
-Pure Go standard library implementation (no `cgo` required):
+Pure Go standard library (`AES-256-GCM` for `VSPK3 v2`, no `cgo` required):
 
 ```go
+// Direct streaming seal/unseal
+_, err := vibeslayer.SealVspk3V2Stream(
+    masterKey32, "billing", "pricing-rules-v1", "prod-eu", inFile, outFile,
+)
+
+// Or validate typed action parameters before unsealing
 policy := &vibeslayer.Policy{
     Enabled:   true,
     MasterKey: masterKey32,
@@ -140,40 +119,77 @@ policy := &vibeslayer.Policy{
     },
 }
 
-plain, err := policy.UnsealActionVspk3(
+_, err = policy.UnsealActionVspk3V2(
     "billing.load",
     map[string]any{"seats": int64(25), "tier": "enterprise"},
     "pricing-rules-v1",
-    vspk3Bytes,
+    vaultReader,
+    plainWriter,
 )
 ```
 
-### Rust (`crates/vs-vault`)
+### C / C++ (`vibeslayer-native-core/sdk_c/vibeslayer.h`)
 
-Import `vs-vault` and `vs-crypto` directly from the workspace:
+The C99 streaming unsealer reads `ChaCha20-Poly1305` vaults, so seal inputs with `--cipher chacha20`:
 
-```rust
-use std::io::Cursor;
-use vs_crypto::{AeadAlg, SecretKey32};
-use vs_vault::{seal_vspk3_v2_stream, unseal_vspk3_v2_stream};
-
-let mut sealed = Vec::new();
-seal_vspk3_v2_stream(
-    &master_key, AeadAlg::Aes256Gcm, "billing", "pricing-rules-v1", "prod-eu",
-    Cursor::new(plaintext), &mut sealed,
-)?;
-let mut opened = Vec::new();
-unseal_vspk3_v2_stream(
-    &master_key, AeadAlg::Aes256Gcm, "billing", "pricing-rules-v1", "prod-eu",
-    Cursor::new(&sealed), &mut opened,
-)?;
+```bash
+"$VS" vault seal ./weights.safetensors \
+  --out ./weights-chacha.vsp3 \
+  --key-file ./vault.key \
+  --domain billing \
+  --asset-id model-v1 \
+  --context prod \
+  --cipher chacha20
 ```
 
----
+Build the shared library on Linux with `make -C vibeslayer-native-core all`, then link against `vibeslayer-native-core/bin/libvibeslayer.so`:
 
-## 4. Companion Node.js Packages
+```bash
+gcc -O2 my_app.c \
+  -Ivibeslayer-native-core/sdk_c \
+  -Lvibeslayer-native-core/bin \
+  -lvibeslayer \
+  -Wl,-rpath,'$ORIGIN/vibeslayer-native-core/bin' \
+  -o my_app
+```
 
-| Package | Path | Purpose |
-| :--- | :--- | :--- |
-| **`vibeslayer-suite`** | [`vibeslayer-suite/`](../vibeslayer-suite/README.md) | Programmatic lease authority + 7 product engines (`webProduct`, `wasmProduct`, `spatial3dProduct`, `nativeProduct`, `desktopProduct`, `mobileProduct`, `dataAiProduct`) + `antiStealth` Web Component CloakBrowser denial |
-| **`vibeslayer-policy-kit`** | [`vibeslayer-policy-kit/`](../vibeslayer-policy-kit/README.md) | Source-configured HTTP policy gateway (`public-preview`, `server-only`, `client-sealed`) with typed param schemas, replay/rate limits, field redaction, and `antiStealth` CloakBrowser denial |
+```c
+#include <stdint.h>
+#include "vibeslayer.h"
+
+int64_t load_model(const uint8_t master_key[32]) {
+    /* Sets PR_SET_DUMPABLE=0 on Linux to harden against core dumps and ptrace */
+    vs_harden_process();
+
+    /* Streams VSPK3 v2 ChaCha20-Poly1305 in ~132 KiB buffer RAM (handles multi-GB files) */
+    return vs_unseal_vspk3_v2_chacha20_file(
+        master_key,
+        "billing",
+        "model-v1",
+        "prod",
+        "./weights-chacha.vsp3",
+        "./weights.bin"
+    );
+}
+```
+
+Legacy in-memory functions (`vs_unseal_vspk3`, `vs_unseal_vspk2`, `vs_unseal_vspk2_for_asset`) are also exported for existing callers. Every function returns `VS_ERR_AUTH` (`-1`) on any authentication or bounds error.
+
+## 4. Build and verification commands
+
+```bash
+# Rust workspace lint and tests (safe Rust, zero unsafe)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
+
+# Linux C99 SDK + cross-language polyglot tests (Rust <-> Go <-> C99)
+make -C vibeslayer-native-core all
+./vibeslayer-native-core/bin/test_c_sdk
+node --test vibeslayer-native-core/tests/test_v2_polyglot.js
+(cd vibeslayer-native-core/sdk_go && go test -v ./...)
+
+# Companion Node.js toolkits and AI agent skill self-test
+npm test --prefix vibeslayer-suite
+npm test --prefix vibeslayer-policy-kit
+VS_REQUIRE_NATIVE=1 node skills/vibe-slayer/scripts/self-test.js
+```

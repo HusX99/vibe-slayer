@@ -5,13 +5,13 @@
 # with `makepkg --printsrcinfo > .SRCINFO`.
 
 pkgname=vibe-slayer-bin
-pkgver=2.0.0_alpha.1
-_tag="v${pkgver//_/-}"
+pkgver=2.0.0
+_tag="v${pkgver}"
 pkgrel=1
 pkgdesc="Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing"
 arch=('x86_64' 'aarch64')
 url="https://github.com/HusX99/vibe-slayer"
-license=('MIT')
+license=('Apache-2.0')
 depends=()
 provides=('vibe-slayer')
 conflicts=('vibe-slayer')
@@ -20,9 +20,9 @@ options=('!strip' '!debug')
 source_x86_64=("${url}/releases/download/${_tag}/vibe-slayer-${_tag}-x86_64-unknown-linux-musl.tar.gz")
 source_aarch64=("${url}/releases/download/${_tag}/vibe-slayer-${_tag}-aarch64-unknown-linux-musl.tar.gz")
 
-# Verified SHA-256 digests from GitHub Release v2.0.0-alpha.1 SHA256SUMS.txt:
-sha256sums_x86_64=('0d55640642daed0f65869efc89e283ef0b751a2ad46b04605f37dae047138303')
-sha256sums_aarch64=('2f82823be0bfdc90ebee30983efbfbd4c3430fb6b4cd027063ab56311279701b')
+# Verified SHA-256 digests from GitHub Release v2.0.0 SHA256SUMS.txt:
+sha256sums_x86_64=('3bf66d7a93a18695c1645a4ee26e978fab53020d3f590f26e142815923fd7350')
+sha256sums_aarch64=('8d4e861c45bd0147257d0eb7246a662fa785c05829f51941f90dae5c7fef6ff0')
 
 package() {
   local _dir="${srcdir}/vibe-slayer-${_tag}-${CARCH}-unknown-linux-musl"

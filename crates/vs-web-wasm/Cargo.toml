@@ -2,7 +2,7 @@
 name = "vs-web-wasm"
 version = "2.0.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Zero-dependency pure-Rust WebAssembly AES-256-GCM + private in-WASM key vault for Vibe-Slayer"
 
 [workspace]

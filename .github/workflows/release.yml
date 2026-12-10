@@ -704,7 +704,7 @@ jobs:
             desc "Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing"
             homepage "https://github.com/HusX99/vibe-slayer"
             version "${VERSION}"
-            license "MIT"
+            license "Apache-2.0"
 
             on_macos do
               on_arm do
@@ -843,7 +843,7 @@ jobs:
             "$(printf '\t')url = https://github.com/HusX99/vibe-slayer" \
             "$(printf '\t')arch = x86_64" \
             "$(printf '\t')arch = aarch64" \
-            "$(printf '\t')license = MIT" \
+            "$(printf '\t')license = Apache-2.0" \
             "$(printf '\t')provides = vibe-slayer" \
             "$(printf '\t')conflicts = vibe-slayer" \
             "$(printf '\t')options = !strip" \

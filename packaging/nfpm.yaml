@@ -13,7 +13,7 @@ description: |
   watermarking. Packaged as a statically linked musl ELF binary with the C99 FFI header.
 vendor: "HusX99"
 homepage: "https://github.com/HusX99/vibe-slayer"
-license: "MIT"
+license: "Apache-2.0"
 contents:
   - src: "${BIN_PATH}"
     dst: "/usr/bin/vibe-slayer"

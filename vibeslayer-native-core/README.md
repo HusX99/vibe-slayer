@@ -1,33 +1,41 @@
 # `vibeslayer-native-core` (`v2.0.0`)
 
-[← Root README](../README.md) · [Native Binaries & SDKs](../docs/native-binaries-and-sdks.md) · [Security Policy](../SECURITY.md)
+[Back to README](../README.md) | [Native Binaries & SDKs](../docs/native-binaries-and-sdks.md) | [Security Policy](../SECURITY.md)
 
-Thin feature-gated **Rust** CLI (`vibe-slayer`) built on the `#![forbid(unsafe_code)]` workspace crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vs-nl`), paired with wire-compatible **Go** and **C99** (`libvibeslayer.so`) `VSPK3 v2 STREAM` SDKs.
+The native core pairs the standalone **Rust CLI** (`vibe-slayer`) with compatible **Go** and **C99** SDKs for reading and writing encrypted `VSPK3 v2` vaults.
 
-## Artifacts (`bin/` & `target/release/`)
+## Build outputs
 
-- `target/release/vibe-slayer` (and `bin/vibe-slayer` via `Makefile`) — Standalone CLI facade (`demo`, `vault`, `website`, `serve`, `token`, `scan`, `audit-ux`, `serve-3d`, `trace-3d`, `explain`, `ask`, plus legacy `pack`/`unseal`/`pack-v3`/`unseal-v3`).
-- `bin/libvibeslayer.so` (or `vibeslayer.dll` on Windows) — C99 shared library (`VSPK2`, `VSPK3 v1`, and `VSPK3 v2 STREAM` ChaCha20-Poly1305 unseal) consumed by C/C++ and FFI callers.
+- `target/release/vibe-slayer` (and `bin/vibe-slayer` via `make`): standalone CLI supporting `demo`, `vault`, `website`, `serve`, `token`, `scan`, `audit-ux`, `serve-3d`, `trace-3d`, `explain`, and `ask`.
+- `bin/libvibeslayer.so` (or `.dll`/`.dylib`): C99 shared library for C, C++, and FFI callers.
 
-## Polyglot `VSPK3 v2 STREAM` Wire Parity
+## SDK support
 
-| SDK | Location | Supported `VSPK3 v2 STREAM` Operations | Crypto Backend |
+| SDK | Path | Supported `VSPK3 v2` operations | Crypto backend |
 | :--- | :--- | :--- | :--- |
-| **Rust (`vs-vault`)** | `crates/vs-vault`, `rust_core/` | Seal, Unseal, Inspect, `O(1)` Random Access (`AES-256-GCM` & `ChaCha20-Poly1305`) | `ring` (BoringSSL) |
-| **Go** | `sdk_go/vibeslayer.go` | Seal & Unseal (`AES-256-GCM`) + legacy `VSPK2`/`VSPK3 v1` | Go stdlib `crypto/aes` + `crypto/cipher` (v2); in-tree ChaCha20-Poly1305 (legacy v1) |
+| **Rust** | `crates/vs-vault`, `rust_core/` | Seal, unseal, inspect, random access (`AES-256-GCM` & `ChaCha20-Poly1305`) | `ring` (BoringSSL) |
+| **Go** | `sdk_go/vibeslayer.go` | Seal & unseal (`AES-256-GCM`) + legacy `VSPK2`/`VSPK3 v1` | Go stdlib `crypto/*` (v2); in-tree (legacy v1) |
 | **C99** | `sdk_c/vibeslayer.c` | Unseal (`ChaCha20-Poly1305`) + legacy `VSPK2`/`VSPK3 v1` | In-tree C99 (`vs_crypto_core.h`) |
 
-## Build & Verify
+## Build and test
 
 ```bash
-# Build native CLI + C99 shared library
+# Cross-platform Rust CLI only
+cargo build --locked --release --bin vibe-slayer
+
+# Linux: build Rust CLI + C99 shared library (requires gcc)
 make -C vibeslayer-native-core all
+./vibeslayer-native-core/bin/test_c_sdk
 
-# Workspace lint & Rust unit/integration tests
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
+# Workspace lint and tests
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
 
-# Polyglot VSPK3 v2 STREAM parity tests (Rust <-> Go, Rust <-> C99)
+# Cross-language vault compatibility tests (Rust <-> Go <-> C99)
 node --test vibeslayer-native-core/tests/test_v2_polyglot.js
 (cd vibeslayer-native-core/sdk_go && go test -v ./...)
 ```
+
+## License
+
+Apache License 2.0. See [LICENSE](../LICENSE).

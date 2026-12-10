@@ -6,7 +6,7 @@ description: >-
   SPAs, APIs, AI model weights (.onnx/.safetensors/.gguf), 3D (.glb) showrooms,
   compiled binaries, or large archives against automated AI reverse engineering,
   headless scrapers (Playwright, Puppeteer, Firecrawl), Burp/Caido Repeater replay,
-  or asset leaks — or when auditing silent human UX, cross-page session continuity,
+  or asset leaks, or when auditing silent human UX, cross-page session continuity,
   tablet/mobile hero WCAG contrast, and social in-app browser compatibility.
 license: Apache-2.0
 ---
@@ -17,7 +17,7 @@ Choose the smallest right tool stack for the asset you are protecting, configure
 
 > **Path convention:** Replace `<skill-dir>` with the directory containing this `SKILL.md` (for example `~/.agents/skills/vibe-slayer`, or `skills/vibe-slayer` inside the `vibe-slayer` repository).
 
-## Step 1 — Pick the Right Tool Stack Deterministically
+## Step 1: Pick the Right Tool Stack Deterministically
 
 Never guess which tool or hardness preset fits a repository. Run the deterministic advisor first:
 
@@ -36,9 +36,9 @@ Quick decision matrix (full breakdown in [references/tool-matrix.md](references/
 | Web app against Playwright, Puppeteer, Firecrawl & anti-detect browsers | `veilbreak protect` (`VB_HS_V4` + progressive IP/subnet bans) | `proxysnare/unified` for replay-proof API requests | `--hardness hardened --stealth` (zero client-side scoring leaks) |
 | AI model weights (`.onnx`, `.safetensors`, `.gguf`) or sensitive binaries | `vibe-slayer vault seal` (`VSPK3 v2` 64-bit STREAM AEAD) | Rust / Go / C99 / Node SDKs | Keep 32-byte key in `0600` `--key-file` or `VIBESLAYER_KEY` env (never `--key` argv in prod) |
 | 3D `.glb` / `.gltf` product models against mesh ripping & 3DGS sweeps | `vibe-slayer serve-3d` (server-rendered pixel streaming) | `vibe-slayer trace-3d` + `token mint --scope stream:3d` | Pair `--auth-key-file` + `--allow-origin` + `--max-sphere-coverage 0.35` |
-| Multi-GB datasets / backups / release archives across 1–100+ hosts | `crushgrid pack` (`.sqz v3`, BLAKE3 dedup, 6 bundled codecs) | `crushgrid worker` over AES-256-GCM TCP | `--preset small` (ratio/speed balance) or `--preset max` (cold archival) |
+| Multi-GB datasets / backups / release archives across 1 to 100+ hosts | `crushgrid pack` (`.sqz v3`, BLAKE3 dedup, 6 bundled codecs) | `crushgrid worker` over AES-256-GCM TCP | `--preset small` (ratio/speed balance) or `--preset max` (cold archival) |
 
-## Step 2 — Verified Exact Commands
+## Step 2: Verified Exact Commands
 
 Every command below matches the live CLI `--help` contracts:
 
@@ -83,7 +83,7 @@ crushgrid pack ./dataset --local --preset small -o ./dataset.sqz
 crushgrid unpack ./dataset.sqz --local -o ./dataset-out
 ```
 
-## Step 3 — Non-Negotiable UX & Security Guardrails
+## Step 3: Non-Negotiable UX & Security Guardrails
 
 Follow [references/ux-security-playbook.md](references/ux-security-playbook.md) before touching any shield or frontend deployment:
 
@@ -92,7 +92,7 @@ Follow [references/ux-security-playbook.md](references/ux-security-playbook.md) 
 - **Zero Production Dev Bypasses**: Never put `ALLOW_PLAYWRIGHT` or dev bypass tokens in production shields; keep Playwright visual QA strictly on loopback (`127.0.0.1`) dev servers.
 - **All-Platform Zero-FP**: Verify Desktop (`1440x900`), Tablet (`768x1024`), Mobile (`390x844`), and Social In-App Browsers (`WKWebView` / Android WebView + OG previews) with clean routes, viewport meta, and WCAG AA (`>= 4.5:1`) hero contrast.
 
-## Step 4 — Deterministic Verification Gate
+## Step 4: Deterministic Verification Gate
 
 Run before declaring any protection setup or release complete:
 

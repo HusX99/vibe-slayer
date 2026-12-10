@@ -1,7 +1,7 @@
 {
   "name": "vibeslayer-policy-kit",
   "version": "2.0.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": "https://github.com/HusX99/vibe-slayer",
   "homepage": "https://github.com/HusX99/vibe-slayer#readme",
   "description": "Source-configured anti-reverse-engineering API policy gateway with server-only execution, strict param schemas, field redaction, opt-in antiStealth, and AES-256-GCM lease sealing",

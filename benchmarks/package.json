@@ -1,6 +1,7 @@
 {
   "name": "vibeslayer-benchmarks",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Optional dev dependencies for JavaScript minifier/obfuscator benchmark baselines",
   "devDependencies": {
     "esbuild": "^0.24.0",

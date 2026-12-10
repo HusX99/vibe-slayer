@@ -1,291 +1,183 @@
-# CLI Reference & Configuration
+# CLI & Configuration
 
-[← Back to README](../README.md) · [Beginner's Guide](./getting-started-beginners.md) · [Web & Web Components](./web-and-web-components.md) · [3D Shield](./3d-shield-and-stream.md) · [Native Binaries & SDKs](./native-binaries-and-sdks.md)
+[Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Native Binaries & SDKs](./native-binaries-and-sdks.md)
 
-`vibe-slayer` is a standalone Rust binary. Every build and runtime command supports **one-flag security presets** (`--preset fast | balanced | paranoid`), **human-editable JSON config files** (`--config vibeslayer.config.json`), **environment variables**, and **per-flag CLI overrides** with strict fail-closed validation.
+`vibe-slayer` (`v2.0.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
 
----
+## Key input options
 
-## Configuration Precedence
+Every command that takes a 32-byte (64-hex-character) key supports the same four inputs:
 
-Settings resolve deterministically in the following order (highest priority first):
+| Option | Notes |
+| :--- | :--- |
+| `--key-file <PATH>` | **Recommended.** Reads a 64-hex-char key from a `0600` file on Unix. Refuses group/world-readable files unless `--allow-insecure-key-file` is passed. |
+| `--key-stdin` | Reads the 64-hex-char key from standard input (useful in scripts and CI). |
+| `VIBESLAYER_KEY` | Environment variable carrying the 64-hex-char key. |
+| `--key <HEX>` | Direct CLI argument. Avoid on multi-user machines because command arguments appear in process listings. |
 
-```text
-1. Explicit CLI flags       (--anti-stealth strict, --mode stream, ...)
-2. --config <file.json>     (section-specific key, falling back to root key)
-3. Environment variables    (VIBESLAYER_PRESET, VIBESLAYER_ORIGIN, ...)
-4. --preset defaults        (fast | balanced | paranoid; defaults to balanced)
-```
-
-### Supported Environment Variables
-
-| Environment Variable | Applies To | Description |
-| :--- | :--- | :--- |
-| `VIBESLAYER_PRESET` | `website`, `serve`, `shield-3d`, `serve-3d` | Default preset (`fast`, `balanced`, `paranoid`) when `--preset` and `config.preset` are unset |
-| `VIBESLAYER_KEY_FILE` | `shield-3d`, `serve-3d` | Path to the 32-byte `.vsshield.key` file stored outside the webroot |
-| `VIBESLAYER_ORIGIN` | `serve`, `serve-3d` | Strict `Origin` allow-list target (e.g. `https://app.example.com`) |
-| `VIBESLAYER_AUTH_SECRET` | `serve`, `serve-3d` | Static shared bearer/header secret for gating leases |
-| `VIBESLAYER_AUTH_HMAC_KEY` | `serve`, `serve-3d` | 64-hex-char (32-byte) HMAC-SHA256 signing key for per-buyer tokens minted via `mint-token` |
-| `VIBESLAYER_TRUST_PROXY` | `serve`, `serve-3d` | Comma-separated trusted reverse-proxy IPs (e.g. `127.0.0.1,10.0.0.2`) enabling `X-Forwarded-For` and `X-Forwarded-Host` |
-
----
-
-## Security Presets at a Glance
-
-| Parameter | `--preset fast` | `--preset balanced` (default) | `--preset paranoid` |
-| :--- | :--- | :--- | :--- |
-| **Aliases** | `dev`, `light` | `default`, `standard` | `max`, `strict`, `hardened` |
-| **Website: `--harden-js`** | `off` | `off` | `on` (`rtKey` offline-dead strings) |
-| **Website: `--min-str-len`** | `6` | `4` | `3` |
-| **Website: `--js-bloat-kb`** | `0` KB | `0` KB | `96` KB (~48K+ LLM decoy tokens/file) |
-| **Website / 3D: `--anti-hook`** | `off` | `on` | `on` |
-| **Website / 3D: `--anti-cdp`** | `off` | `on` | `on` |
-| **Website / 3D: `--anti-stealth`** | `off` | `balanced` (score ≥ 4) | `strict` (score ≥ 2 + server SHA-256 attest + headless UA block) |
-| **Website / 3D: `--csp`** | `relaxed` | `strict` | `strict` |
-| **3D Build: `--gpu-stages` / `--chaff-pct`** | `32` / `20%` | `96` / `37.5%` | `128` / `50%` |
-| **3D Build: `--tile-grid` / `--tex-quality`** | `8` / `85` | `16` / `90` | `16` / `92` |
-| **3D Serve: `--mode`** | `gpu` (WebGL2) | `gpu` (WebGL2) | `stream` (Server-rendered AES-256-GCM frames) |
-| **3D Serve: `--stream-width` × `--stream-height`** | `800×540` (q `80`) | `960×640` (q `84`) | `960×640` (q `86`) |
-| **3D Serve: `--wm-strength` / `--camera-jitter`** | `1.0` / `0.5` | `1.2` / `1.0` | `1.8` / `1.5` |
-| **Runtime: `--ticket-ttl` / `--session-ttl`** | `60s` / `1800s` | `30s` / `600s` | `20s` / `180s` |
-| **Runtime: `--max-leases-per-min` / `--max-conns-per-ip`** | `180` / `64` | `60` / `32` | `30` / `16` |
-| **Runtime: `--header-timeout-ms` / `--body-timeout-ms`** | `5000` / `8000` | `3000` / `5000` | `2000` / `4000` |
-
----
-
-## Generating & Editing `vibeslayer.config.json`
-
-Generate a ready-to-edit config file for any preset with `init-config`:
-
-```bash
-./vibe-slayer init-config --preset paranoid -o vibeslayer.config.json
-```
-
-All four top-level sections (`shield3d`, `serve3d`, `website`, `serve`) can live in one shared config file:
-
-```json
-{
-  "preset": "paranoid",
-  "shield3d": {
-    "gpuStages": 128,
-    "chaffPercent": 50,
-    "maxTexDim": 4096,
-    "tileGrid": 16,
-    "pngMode": "optimal",
-    "texFormat": "auto",
-    "texQuality": 92,
-    "keyFile": null
-  },
-  "serve3d": {
-    "renderMode": "stream",
-    "streamWidth": 960,
-    "streamHeight": 640,
-    "streamQuality": 86,
-    "addr": "127.0.0.1:8790",
-    "origin": null,
-    "keyFile": null,
-    "authSecret": null,
-    "authHmacKey": null,
-    "title": null,
-    "watermark": true,
-    "watermarkStrength": 1.8,
-    "antiHook": true,
-    "antiCdp": true,
-    "antiStealth": "strict",
-    "cspMode": "strict",
-    "cameraJitter": 1.5,
-    "ticketTtlSec": 20,
-    "sessionTtlSec": 180,
-    "cameraBudget": 4000,
-    "assetBudget": 12,
-    "maxLeasesPerMin": 30,
-    "maxSessions": 2048,
-    "maxConnsPerIp": 16,
-    "maxTexConcurrency": 2,
-    "headerTimeoutMs": 2000,
-    "bodyTimeoutMs": 4000,
-    "workers": 0,
-    "trustProxy": null
-  },
-  "website": {
-    "hardenJs": true,
-    "minStrLen": 3,
-    "jsBloatKb": 96,
-    "antiHook": true,
-    "antiCdp": true,
-    "antiStealth": "strict",
-    "title": "Protected by Vibe-Slayer"
-  },
-  "serve": {
-    "addr": "127.0.0.1:8080",
-    "origin": null,
-    "authSecret": null,
-    "authHmacKey": null,
-    "cspMode": "strict",
-    "antiStealth": "strict",
-    "ticketTtlSec": 20,
-    "maxLeasesPerMin": 30,
-    "maxConnsPerIp": 16,
-    "headerTimeoutMs": 2000,
-    "bodyTimeoutMs": 4000,
-    "workers": 0,
-    "trustProxy": null
-  }
-}
-```
-
-Pass the config file to any command and optionally override individual flags on the command line:
-
-```bash
-./vibe-slayer website ./dist -o ./dist-protected --config vibeslayer.config.json --js-bloat-kb 64
-./vibe-slayer serve ./dist-protected --config vibeslayer.config.json --origin https://app.example.com
-```
-
----
-
-## Subcommand Reference
-
-### 0. Plain-English Natural-Language Commands (Beginners)
-
-Translate everyday English requests into exact, verified `vibe-slayer` commands (runs offline in Rust):
-
-| Command | Usage | Purpose |
-| :--- | :--- | :--- |
-| **`ask`** / **`do`** / **`nl`** | `./vibe-slayer ask "<plain English>" [--dry-run] [--json]` | Prints the translated command + plain-English explanation of each option, then executes it |
-| **`explain`** | `./vibe-slayer explain "<plain English>" [--json]` | Always dry-run: previews the exact command, rationale, and follow-up step without modifying files |
-
-See the **[Beginner's Guide](./getting-started-beginners.md)** for copy-paste examples.
-
-### 1. High-Level Repository & File Auto-Protection
-
-| Command | Usage | Purpose |
-| :--- | :--- | :--- |
-| **`demo`** | `./vibe-slayer demo [--json]` | Creates a sample repo, protects it, verifies outputs, executes wrapped ELF, watermarks & traces a 3D leak, and restores files |
-| **`scan`** | `./vibe-slayer scan <target> [--json]` | Dry-run classification and secret scanner (AWS, OpenAI, GitHub, Google, private keys, `.env`) |
-| **`protect`** / **`auto`** | `./vibe-slayer <target> [-o <out>] [--standalone] [--seal-all] [--vault] [--no-gitignore] [--keys <path>] [--registry <path>] [--json]` | Auto-protects a file or repository and immediately runs cryptographic self-verification |
-| **`test`** | `./vibe-slayer test <protected-target> [--keys <path>] [--registry <path>] [--json]` | Runs entropy, tamper rejection, wrong-key, ELF anti-debug/CET, and lossless unseal checks |
-| **`run`** | `./vibe-slayer run <protected-elf> [--keys <path>] [-- args...]` | Executes a protected ELF binary by injecting its lease key over private FD 3 (with `LD_PRELOAD` scrubbed) |
-| **`unseal`** | `./vibe-slayer unseal <protected-target> [-o <dest>] [--keys <path>] [--registry <path>] [--json]` | Losslessly restores encrypted files and verifies original SHA-256 digests |
-| **`watermark`** | `./vibe-slayer watermark <model.vs3d> [--buyer <id> \| --id <16hex>] [-o <pos.bin>] [--json]` | Embeds a 64-bit BPSK spread-spectrum `WM64` watermark into cooked `VS3D` vertex positions |
-| **`trace`** | `./vibe-slayer trace <positions.bin> [--model <file.vs3d>] [--json]` | Decodes a `WM64` watermark back to the leaking buyer ID (`O(1)` correlation, survives `±2` LSB noise) |
-
-### 2. Live Website & Web Components Protection
-
-#### `website`
-
-```bash
-./vibe-slayer website <site-dir> [-o <out-dir>] [options]
-```
-
-| Flag | Config Key (`website.*`) | Valid Values / Range | Description |
-| :--- | :--- | :--- | :--- |
-| `--preset` | `preset` | `fast`, `balanced`, `paranoid` | Base preset |
-| `--config` | — | File path | Load JSON configuration |
-| `--origin` | — | Origin URL | Bind default expected `Origin` in metadata |
-| `--harden-js` / `--no-harden-js` | `hardenJs` | boolean | Enable/disable `rtKey`-masked string tables, decoy VM, and inline Web Component anti-stealth guard |
-| `--min-str-len` | `minStrLen` | `2..=64` | Minimum JS string literal length to encrypt when `--harden-js` is enabled |
-| `--js-bloat-kb` | `jsBloatKb` | `0..=512` | Polymorphic unreachable decoy state-machine size (KB) appended per hardened JS/MJS file |
-| `--anti-hook` | `antiHook` | `on` \| `off` | Native WebCrypto prototype tampering check in boot loader |
-| `--anti-cdp` | `antiCdp` | `on` \| `off` | Block `navigator.webdriver` and active CDP `Runtime.enable` / DevTools consoles before leasing |
-| `--anti-stealth` | `antiStealth` | `off` \| `balanced` \| `strict` | Tier-4 anti-stealth rendering & OS probes in loader (protects all Web Components pre-lease); when `--harden-js` is also enabled, embeds an inline synchronous self-defense guard inside every `.js`/`.mjs` Web Component |
-| `--title` | `title` | string (HTML-escaped) | Bootstrap `<title>` displayed prior to decryption |
-| `--keys`, `--registry`, `--no-gitignore`, `--json` | — | path / flag | Vault/registry location, `.gitignore` toggle, JSON output |
-
-#### `serve`
-
-```bash
-./vibe-slayer serve <protected-site-dir> [options]
-```
-
-| Flag | Config Key (`serve.*`) | Valid Values / Range | Description |
-| :--- | :--- | :--- | :--- |
-| `--preset` / `--config` | `preset` | `fast`, `balanced`, `paranoid` | Base preset and/or JSON config file |
-| `--addr` | `addr` | `host:port` (default `127.0.0.1:8080`) | Bind address |
-| `--origin` | `origin` | `https://...` | Strict allowed `Origin` header |
-| `--auth-secret` | `authSecret` | string | Shared secret checked via `Authorization: Bearer` / `X-VS-Auth` / `vs_auth` cookie |
-| `--auth-hmac-key` | `authHmacKey` | 64 hex chars | Verify per-buyer signed tokens minted by `mint-token` |
-| `--trust-proxy` | `trustProxy` | `ip1,ip2` | Trust `X-Forwarded-For` and `X-Forwarded-Host` only from these peer IPs |
-| `--csp` | `cspMode` | `strict`, `relaxed`, `off` | `Content-Security-Policy` header profile |
-| `--anti-stealth` | `antiStealth` | `off`, `balanced`, `strict` | Enforce server-side OS-header consistency, headless UA denial (`strict`), and SHA-256 hardware attestation |
-| `--ticket-ttl` | `ticketTtlSec` | `5..=300` | Single-use HMAC ticket lifetime in seconds |
-| `--max-leases-per-min` | `maxLeasesPerMin` | `1..=100000000` | Per-IP lease rate limit per 60-second window |
-| `--max-conns-per-ip` | `maxConnsPerIp` | `2..=1024` | Concurrent TCP connections allowed per client IP |
-| `--header-timeout-ms` | `headerTimeoutMs` | `500..=30000` | Slowloris HTTP header read timeout |
-| `--body-timeout-ms` | `bodyTimeoutMs` | `500..=60000` | HTTP request body read timeout |
-| `--workers` | `workers` | `0` (auto) or `4..=128` | HTTP worker thread pool size (`0` = `clamp(cores * 4, 32, 64)`) |
-
-### 3. 3D Shield & Encrypted Stream Commands
-
-#### `shield-3d`
-
-```bash
-./vibe-slayer shield-3d --in <model.glb> --out <out-dir> [options]
-```
-
-| Flag | Config Key (`shield3d.*`) | Valid Values / Range | Description |
-| :--- | :--- | :--- | :--- |
-| `--in` (or positional) | — | `.glb` path | Input glTF 2.0 binary model |
-| `--out` / `-o` | — | directory | Output bundle directory (default `<in>.shielded`) |
-| `--asset-id` | — | string | Asset identifier (default file stem) |
-| `--key` | — | 64 hex chars | Explicit 32-byte master key (otherwise CSPRNG-generated) |
-| `--key-file` | `keyFile` | file path | Store `.vsshield.key` (`0600`) outside the served bundle directory |
-| `--gpu-stages` | `gpuStages` | `16..=192` | Nonlinear GPU vertex cipher stages for `--mode gpu` |
-| `--chaff-pct` | `chaffPercent` | `0..=75` | Decoy triangle ratio injected into encrypted geometry |
-| `--max-tex-dim` | `maxTexDim` | `256..=8192` | Maximum texture dimension during cooking |
-| `--tile-grid` | `tileGrid` | `0`, `4`, `8`, `16` | Scrambled texture tile grid (`0` disables tiling) |
-| `--png-mode` | `pngMode` | `fast`, `optimal` | PNG compression effort for alpha/lossless textures |
-| `--tex-format` | `texFormat` | `auto`, `jpeg`, `png` | Texture encoding (`auto` uses JPEG for opaque, PNG for alpha) |
-| `--tex-quality` | `texQuality` | `50..=98` | JPEG quality for scrambled opaque textures |
-
-#### `serve-3d`
-
-```bash
-./vibe-slayer serve-3d <shielded-dir> [options]
-```
-
-Supports the shared HTTP/security runtime flags (`--preset`, `--config`, `--addr` [default `127.0.0.1:8790`], `--origin`, `--auth-secret`, `--auth-hmac-key`, `--trust-proxy`, `--csp`, `--anti-stealth`, `--ticket-ttl`, `--max-leases-per-min`, `--max-conns-per-ip`, `--header-timeout-ms`, `--body-timeout-ms`, `--workers`) plus the following 3D-specific options:
-
-| Flag | Config Key (`serve3d.*`) | Valid Values / Range | Description |
-| :--- | :--- | :--- | :--- |
-| `--mode` | `renderMode` | `gpu`, `stream` | `gpu`: WebGL2 encrypted-vertex viewer; `stream`: server-rasterized AES-256-GCM pixel stream |
-| `--stream-width` | `streamWidth` | `320..=1920` | Stream frame width in pixels |
-| `--stream-height` | `streamHeight` | `240..=1080` | Stream frame height in pixels |
-| `--stream-quality` | `streamQuality` | `50..=96` | Stream JPEG quality before AES-256-GCM frame encryption |
-| `--key-file` | `keyFile` | file path | External `.vsshield.key` path (replaces `--keys`/`--registry` used by `serve`) |
-| `--title` | `title` | string | Viewer page title (HTML-escaped) |
-| `--watermark` | `watermark` | `on` \| `off` | Enable per-buyer 64-bit forensic watermarking |
-| `--wm-strength` | `watermarkStrength` | `0.0..=5.0` | Watermark amplitude multiplier |
-| `--anti-hook` | `antiHook` | `on` \| `off` | Prototype/WebGL hook detection |
-| `--anti-cdp` | `antiCdp` | `on` \| `off` | Block `navigator.webdriver` and CDP `Runtime.enable` |
-| `--camera-jitter` | `cameraJitter` | `0.0..=3.0` | Anti-photogrammetry view/focal perturbation scale |
-| `--session-ttl` | `sessionTtlSec` | `30..=86400` | Session lease TTL in seconds |
-| `--camera-budget` | `cameraBudget` | `100..=1000000` | Maximum camera/frame updates per session |
-| `--asset-budget` | `assetBudget` | `6..=1000` | Maximum protected asset fetches per session |
-| `--max-sessions` | `maxSessions` | `16..=65536` | Global active session cap |
-| `--max-tex-concurrency` | `maxTexConcurrency` | `1..=32` | Max concurrent server-side texture scramblers |
-
-#### Forensic Tracing & Token Minting
-
-```bash
-# Mint a per-buyer HMAC-SHA256 signed access token
-# Note: --buyer accepts 1..=128 ASCII alphanumeric or [-_@:] characters (no '.' dots)
-./vibe-slayer mint-token --key <64-hex-hmac-key> --buyer "alice@acme" --ttl 3600
-
-# Trace a 64-bit buyer ID from ripped WebGL2 int32 world positions (12 bytes/vertex)
-./vibe-slayer trace-shield-3d --dir <shielded-dir> [--key-file <key>] --ripped-wp <wp.bin>
-
-# Blind-trace a 64-bit buyer ID from a captured 2D RGB stream frame (3 bytes/pixel)
-./vibe-slayer trace-stream-frame --dir <shielded-dir> [--key-file <key>] --rgb <frame.rgb> --width 960 --height 640
-```
-
-### 4. Low-Level Cryptographic & Binary Primitives
+## Subcommand overview
 
 | Command | Purpose |
 | :--- | :--- |
-| `pack` / `unseal` *(with `--key` & `--in`)* | Pack or unseal low-level `VSPK2` containers (`HKDF-SHA256` + `ChaCha20-Poly1305`). Without `--key`/`--in`, `unseal <dir>` dispatches to high-level `VSPK3` auto-restore above |
-| `pack-v3` / `unseal-v3` | Pack or unseal headerless whole-file key-committing `VSPK3` (`CMT4` + `1024 B` padding) |
-| `cook-glb` / `unseal-glb-lease` / `trace-glb` | Low-level keyed `VS3D` coordinate-stream fingerprint cooking and 1,024-chip watermark tracing (use `shield-3d` for full glTF 2.0 mesh parsing) |
-| `embed-wm64` / `decode-wm64` | Low-level 64-bit `O(1)` BPSK coordinate watermarking |
-| `build-elf` / `build-elf-elite` / `build-elf-freestanding` / `wrap-elf` | Build hardened Linux x86-64 static-PIE ELF64 vaults (`--vault` `memfd_secret`) and executable wrappers (`wrap-elf` `memfd_create` + `execveat`; requires host `gcc` + `libc6-dev`) |
-| `homo-keygen` / `homo-encrypt` / `homo-eval` / `homo-decrypt` | **Experimental prototype**: leveled Ring-LWE BFV homomorphic evaluation (`add`/`sub`/`mul`/`quad`) using small educational parameters (`N=256`, `q=2^56`) — **not for production cryptographic confidentiality** |
-| `version` | Print binary version JSON (`{"version":"1.0.0-beta.3"}`) |
+| `demo` | Run the built-in vault and watermark self-test |
+| `version` | Print version metadata as JSON |
+| `explain` / `ask` | Preview or execute a plain-English request offline |
+| `scan` | Read-only scan for hardcoded secrets and private keys |
+| `audit-ux` | Check a site for verify-human popups, broken URLs, session continuity, and contrast |
+| `website` | Pack a static site or SPA directory into a sealed `.vsweb` v2 bundle |
+| `serve` | Serve a `.vsweb` v2 bundle over HTTP/1.1 and HTTP/2 |
+| `vault` | Streaming `VSPK3 v2` file encryption (`seal`, `unseal`, `inspect`) |
+| `token` | Mint or verify signed HMAC-SHA256 session tokens (`mint`, `verify`) |
+| `serve-3d` | Serve one `.glb` model or a folder of models via server-rendered pixel streaming |
+| `trace-3d` | Extract the 64-bit forensic buyer ID from a leaked 3D screenshot |
+| `pack` / `unseal` | Compatibility aliases for legacy `VSPK2` files |
+| `pack-v3` / `unseal-v3` | Compatibility aliases for `VSPK3 v1` (or `--v2` streaming) |
+
+## Plain-English helpers, audit, and secret scan
+
+```bash
+# Preview the exact command without running it
+vibe-slayer explain "stream ./hero.glb on port 8790" [--json]
+
+# Preview or execute from plain English
+vibe-slayer ask "scan ./my-repo for leaked keys" [--dry-run] [--json]
+
+# Scan a file or directory for accidental secrets
+vibe-slayer scan <PATH>
+
+# Audit a web or shield directory for silent UX, clean URLs, and contrast
+vibe-slayer audit-ux [PATH] [--strict] [--json]
+```
+
+`audit-ux` checks for blocking cursor prompts on page switches, missing cross-route session persistence, messy `/index.html` links, and tablet/mobile hero contrast issues. With `--strict`, warnings return a non-zero exit code for CI checks.
+
+## Streaming file vaults (`vault`)
+
+`vault` uses 64 KiB streaming chunks with a ~134 KiB streaming buffer (~13 MiB total process RAM) so multi-GB files encrypt and decrypt safely.
+
+### `vault seal`
+
+```bash
+vibe-slayer vault seal <INPUT> --out <OUTPUT> [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--in <PATH>` or positional | required | Input file to encrypt |
+| `-o, --out <PATH>` | required | Output vault path |
+| `--domain <DOMAIN>` | `default` | Domain label bound into key derivation |
+| `--asset-id <ASSET_ID>` | `asset` | Asset identifier bound into key derivation |
+| `--context <CONTEXT>` | `prod` | Environment/context label bound into key derivation |
+| `--cipher <CIPHER>` | `aes-gcm` | `aes-gcm` (AES-256-GCM) or `chacha20` (ChaCha20-Poly1305) |
+| `--v1` | off | Write legacy `VSPK3 v1` format instead of `VSPK3 v2` STREAM |
+
+### `vault unseal`
+
+```bash
+vibe-slayer vault unseal <VAULT> --out <OUTPUT> [OPTIONS]
+```
+
+Auto-detects `VSPK3 v2` STREAM or legacy `VSPK3 v1` and stages decrypted output through an atomic `0600` temp file before renaming into place. Pass the same `--domain`, `--asset-id`, `--context`, and (if needed) `--cipher` used during `seal`.
+
+### `vault inspect`
+
+```bash
+vibe-slayer vault inspect <VAULT> [OPTIONS]
+```
+
+Verifies the header and final chunk integrity tag of a `VSPK3 v2` STREAM file and prints its layout without writing plaintext to disk.
+
+## Sealed websites (`website` and `serve`)
+
+### `website`
+
+```bash
+vibe-slayer website <DIR> --out <BUNDLE.vsweb> [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<DIR>` | required | Static site or SPA directory (`HTML`/`JS`/`CSS`/assets) |
+| `-o, --out <OUT>` | required | Output `.vsweb` v2 archive path |
+| `--key-out <PATH>` | none | Generate a new 32-byte bundle key and write it to a `0600` file |
+| `--site-id <ID>` | `vibe-slayer-app` | Site identifier (also bound as the `aud` claim in session tokens) |
+
+### `serve`
+
+```bash
+vibe-slayer serve <BUNDLE.vsweb> [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<BUNDLE>` | required | Path to `.vsweb` v2 archive |
+| `--bind <HOST:PORT>` | `127.0.0.1:8080` | Listen address |
+| `--auth-key-file <PATH>` | none | HMAC key file required for `web:lease` bearer tokens on `/__vibeslayer/lease` |
+| `--allow-anonymous-public-site` | off | Explicit opt-in for public sites that do not require bearer tokens |
+| `--no-spa-fallback` | off | Return `404` on unknown routes instead of serving the SPA bootstrap shell |
+| `--mode <MODE>` | `observe` | Non-blocking guard mode (`off` or `observe`) |
+
+You must specify either `--auth-key-file` (for private apps) or `--allow-anonymous-public-site` (for public sites). `serve` refuses to start if neither is set.
+
+## Session grant tokens (`token`)
+
+Signed HMAC-SHA256 tokens bind a subject, origin, optional asset ID, scopes, and expiry time without locking to a client IP address (so mobile networks switching Wi-Fi/cellular stay signed in).
+
+### `token mint`
+
+```bash
+vibe-slayer token mint --key-file <AUTH_KEY> --subject <USER_ID> [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--subject <SUBJECT>` | required | Buyer or user identifier |
+| `--origin <ORIGIN>` | `vibe-slayer-app` | Expected browser origin or site ID |
+| `--asset-id <ASSET_ID>` | `""` | Restrict token to a single 3D model or asset (empty = any) |
+| `--scope <SCOPE>` | `stream:3d` | Repeatable scope: `stream:3d`, `forensics:trace`, or `web:lease` |
+| `--ttl <SECONDS>` | `900` | Token lifetime in seconds |
+
+### `token verify`
+
+```bash
+vibe-slayer token verify --key-file <AUTH_KEY> --token <TOKEN> [--origin <ORIGIN>] [--asset-id <ASSET_ID>]
+```
+
+## 3D streaming and leak tracing (`serve-3d` and `trace-3d`)
+
+### `serve-3d`
+
+```bash
+vibe-slayer serve-3d <GLB_OR_DIR> [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<PATH>` | required | Single `.glb` file or directory containing `.glb` models |
+| `--bind <HOST:PORT>` | `127.0.0.1:8090` | Listen address |
+| `--key-out <PATH>` | none | Generate a new watermark key and save to a `0600` file |
+| `--auth-key-file <PATH>` | none | Require signed bearer tokens (`stream:3d` / `forensics:trace`) |
+| `--allow-unauthenticated-trace` | off | Local dev only: allow `/v1/forensics/trace` without a token |
+| `--allow-origin <ORIGIN>` | none | Repeatable allowed CORS origin (for example `https://shop.example.com`) |
+| `--allow-any-origin` | off | Local dev only: allow wildcard CORS |
+| `--frame-ancestors <CSP>` | `'self'` | `Content-Security-Policy` `frame-ancestors` value |
+| `--max-sphere-coverage <FLOAT>` | `0.35` | Max fraction of 192 view-sphere bins per session (slows 3D reconstruction) |
+| `--disable-perturbation` | off | Turn off subtle camera jitter (used to disrupt 3D reconstruction tools) |
+| `--trust-proxy <CIDR>` | none | Repeatable trusted reverse-proxy IP range (CIDR), for example `10.0.0.0/8` |
+| `--jpeg-quality <60..95>` | `84` | Rendered frame JPEG quality |
+
+### `trace-3d`
+
+```bash
+vibe-slayer trace-3d --image <SCREENSHOT> --key-file <WATERMARK_KEY>
+```
+
+Accepts PNG, JPEG, or WebP screenshots (or a positional image path) and extracts the verified 64-bit forensic `buyer_id`, surviving crops, scaling, and JPEG recompression.
+
+## Compatibility commands (`pack`, `unseal`, `pack-v3`, `unseal-v3`)
+
+Kept for existing scripts and cross-language `VSPK2` / `VSPK3 v1` interoperability:
+
+- `vibe-slayer pack` / `unseal`: seal or unseal legacy `VSPK2` containers.
+- `vibe-slayer pack-v3 --asset-id <ID> --in <IN> --out <OUT> [--v2]`: defaults to `VSPK3 v1` for legacy C/Go callers; add `--v2` for `VSPK3 v2` STREAM.
+- `vibe-slayer unseal-v3 --asset-id <ID> --in <IN> --out <OUT>`: auto-detects `VSPK3 v1` or `VSPK3 v2`.

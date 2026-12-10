@@ -1,7 +1,7 @@
 {
   "name": "vibeslayer-suite",
   "version": "2.0.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": "https://github.com/HusX99/vibe-slayer",
   "homepage": "https://github.com/HusX99/vibe-slayer#readme",
   "description": "Multi-asset anti-reverse-engineering protection suite against AI reversing agents (Web, WASM, Data/AI Weights, 3D Spatial, plus Native/Desktop/Mobile reference kits)",

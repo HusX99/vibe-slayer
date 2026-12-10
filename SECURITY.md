@@ -1,26 +1,32 @@
 # Security Policy
 
-## Cryptographic & Audit Status
+[Back to README](README.md)
 
-Vibe-Slayer (`v2.0.0`) is modular Rust (`#![forbid(unsafe_code)]` across all 7 workspace crates) paired with wire-compatible C99, Go, and Node.js (`>= 20`) SDKs.
+This page explains how VibeSlayer (`v2.0.0`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
 
-- **Audited cryptographic primitives:** All Rust crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vibeslayer-core`) delegate AES-256-GCM, ChaCha20-Poly1305, P-256 ECDH, HKDF-SHA256, HMAC-SHA256, SHA-256, and CSPRNG exclusively to [`ring`](https://github.com/briansmith/ring) (BoringSSL constant-time assembly).
-- **Memory safety & hygiene:** Workspace-level `#![forbid(unsafe_code)]` is enforced on every Rust crate, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, secret keys are wrapped in `Zeroizing` / `SecretKey32` with `Drop` zeroization, and atomic `0600` sibling temporary staging (`mkstemp` + `fchmod(0600)` on POSIX; `CreateFileA` + `MoveFileExA` on Windows; RAII `TempFileGuard` in Rust) ensures failed unseals never truncate existing files or leak partial plaintext.
-- **Async HTTP/1.1 & HTTP/2 server:** `vs-server` runs on `tokio`, `hyper`, `axum`, and `tower-http` with per-route body caps (`16 KiB` JSON / `4 MiB` forensics), 20s request timeouts, bounded render/forensics semaphores (`503` backpressure), decompression-bomb limits (`2048×2048` / `32 MiB`), fail-closed scoped bearer grants (`stream:3d`, `web:lease`, `forensics:trace`) with `jti` replay tracking, and full multi-header `X-Forwarded-For` trusted-proxy CIDR resolution.
-- **Independent external audit status & crypto provenance:** All Rust workspace crates delegate cryptographic primitives to audited `ring` (BoringSSL constant-time assembly), Node.js packages use Node's built-in OpenSSL/WebCrypto, and the Go SDK's `VSPK3 v2 STREAM` path uses Go stdlib `crypto/aes`, `crypto/cipher`, `crypto/hmac`, and `crypto/sha256`. By contrast, the C99 SDK (`libvibeslayer.so`), the `vibeslayer-suite/native_src/` C reference templates (`vs_crypto_core.h`), and Go's legacy `VSPK2`/`VSPK3 v1` ChaCha20-Poly1305 path use custom in-tree implementations. Neither those C/legacy implementations nor the higher-level protocol glue (`VSPK3 v2 STREAM`, `.vsweb v2`, `VSR2`, `vs-server`) have undergone a formal third-party external audit. Evaluate accordingly before regulated or high-assurance production deployment.
+## How cryptography is built
 
-## Threat Boundaries (In Scope vs. Out of Scope)
+- **Rust workspace crates:** All 7 workspace crates forbid `unsafe` Rust and use [`ring`](https://github.com/briansmith/ring) (BoringSSL assembly) for encryption, key exchange, hashing, and random numbers. Keys are cleared from memory on drop, and file writes stage to a `0600` temporary file before replacing the destination.
+- **Node.js and Go:** Node.js packages use Node's built-in OpenSSL and WebCrypto APIs. The Go SDK's `VSPK3 v2` vault path uses Go's standard `crypto/aes`, `crypto/cipher`, `crypto/hmac`, and `crypto/sha256` packages.
+- **C library, WASM vault, and legacy paths:** The C99 shared library (`libvibeslayer.so`), the standalone browser WASM crate (`crates/vs-web-wasm`, which uses minimal `unsafe` for WASM memory allocation), the C reference templates under `vibeslayer-suite/native_src/`, and Go's legacy `VSPK2`/`VSPK3 v1` path use custom in-tree implementations.
+- **Server limits:** The built-in HTTP server (`vs-server`) enforces request body size limits (`16 KiB` JSON, `4 MiB` image uploads), 20-second timeouts, render concurrency limits, image decompression caps (`2048x2048` / `32 MiB`), scoped bearer tokens with replay checks, and trusted-proxy IP ranges (CIDR).
 
-### In Scope
-- Cryptographic or protocol flaws in `VSPK3 v2 STREAM` (`66,656 B` atomic lookahead, CMT-4 header/chunk commitments, chunk ordering/truncation), `.vsweb v2` HMAC-authenticated bundles & ECDH P-256 pubkey-bound leases, `VSR2` metadata-authenticated AI weight chunks, or bearer grant / `jti` replay verification
-- Authentication, authorization, CORS, CSP, or decompression-bomb/DoS flaws in `vs-server` (`3d` / `web`) or `vibeslayer-policy-kit`
-- Path-normalization bypasses, header-smuggling, or memory-safety bugs in the Rust workspace, C99 SDK (`libvibeslayer.so`), Go SDK, or JS companions
+> [!NOTE]
+> **Audit status:** While the underlying primitives in Rust (`ring`), Node.js, and Go stdlib are widely audited, VibeSlayer's higher-level file formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`), C99 library, WASM vault, and servers have not had a formal third-party security audit. Evaluate this before regulated or high-assurance deployments.
 
-### Out of Scope (Known Architectural Limits)
-- **Live V8/browser RAM dumps on attacker-controlled clients:** Any JavaScript or decrypted asset executed inside a browser fully controlled by an attacker can be read from process memory. Keep true secrets and proprietary geometry strictly server-side via `vs-server` (`serve-3d`) or `vibeslayer-policy-kit` (`server-only`).
-- **Physical screen capture of rendered pixels:** Server-side 3D pixel streaming prevents geometry, UV, and shader extraction because mesh data never leaves the server, and `vs-watermark` embeds a blind 64-bit payload + 32-bit keyed HMAC-SHA256 watermark resilient to JPEG Q70, 20% cropping, and 85% downscaling for leak attribution, but cannot physically prevent a human from photographing their monitor.
-- **Root / kernel debugging of local CLI key material:** Userspace `0600` key files and memory zeroization cannot defend against a privileged root/kernel adversary with `ptrace` or physical RAM access on the host running `vibe-slayer`.
+## What is in scope
 
-## Reporting a Vulnerability
+- Flaws in file vault encryption, chunk ordering, truncation checks, or header verification (`VSPK3 v2`).
+- Flaws in `.vsweb v2` web bundles, session key exchange, token verification, or replay checks.
+- Authentication, CORS, CSP, path-traversal, header-smuggling, or denial-of-service bugs in `vs-server` or `vibeslayer-policy-kit`.
+- Memory-safety bugs in the Rust crates, C99 SDK, or Go SDK.
 
-Please report suspected security issues via GitHub Security Advisories on [`HusX99/vibe-slayer`](https://github.com/HusX99/vibe-slayer/security/advisories/new). Include reproduction steps, affected crate/package version, and concrete impact.
+## Known limits (out of scope)
+
+- **Attacker-controlled browsers or devices:** Any JavaScript or asset decrypted inside a browser that an attacker fully controls can be read from RAM. Keep real secrets and proprietary geometry on your server (`serve-3d` or `vibeslayer-policy-kit` `server-only`).
+- **Camera or screen recording:** Server-side 3D streaming prevents mesh and shader extraction because raw 3D data never leaves the server. Invisible watermarks help trace leaked screenshots back to a user, even after cropping, scaling, or JPEG recompression, but no tool can stop someone from photographing a screen.
+- **Root access on the host:** Local `0600` key files and memory zeroing cannot defend against a root or kernel debugger (`ptrace`) on the machine running the CLI.
+
+## Reporting a vulnerability
+
+Report suspected security issues privately via [GitHub Security Advisories](https://github.com/HusX99/vibe-slayer/security/advisories/new). Include reproduction steps, the affected version, and the impact.

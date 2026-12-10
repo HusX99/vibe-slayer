@@ -1,102 +1,53 @@
-# Threat Model, Anti-Stealth Analysis & Benchmarks
+# Threat Model & Security Boundaries
 
-[← Back to README](../README.md) · [Web & Web Components](./web-and-web-components.md) · [3D Shield & Stream](./3d-shield-and-stream.md)
+[Back to README](../README.md) | [Security Policy](../SECURITY.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Vision & Benchmarks](./vision-and-benchmarks.md)
 
-This document outlines what Vibe-Slayer blocks across adversary tiers, how its anti-stealth checks behave against **CloakBrowser 146** and unmodified desktop browsers, and where client-side protection boundaries end.
+This page explains what VibeSlayer stops, when to pair it with [ProxySnare](https://github.com/HusX99/proxysnare) and [VeilBreak](https://github.com/HusX99/veilbreak), and where client-side protection ends.
 
----
+## 1. What each attacker sees
 
-## 1. Adversary Tier Matrix
-
-| Adversary Tier | Website & Web Components (`--preset paranoid`) | 3D Shield `--mode gpu` (`balanced`) | 3D Encrypted Stream `--mode stream` (`paranoid`) |
+| Attacker type | Sealed website (`website` + `serve`) | 3D pixel streaming (`serve-3d`) | Encrypted file vault (`vault`) |
 | :--- | :--- | :--- | :--- |
-| **Tier 1: Scrapers, `curl`, `wget`, HTTrack, Static Rippers** | **Blocked (no plaintext served).** `GET /` returns an empty shell; assets are `AES-256-GCM` `.vsweb` blobs; manifest fails closed (`403`). | **Blocked.** No `.glb`/`.gltf` served; geometry & textures encrypted at rest. | **Blocked.** No 3D files or WebGL endpoints exist. |
-| **Tier 2: Standard Headless Automation (Playwright, Puppeteer, Selenium)** | **Blocked before lease.** `--anti-cdp` catches `navigator.webdriver` & `Runtime.enable`; `strict` blocks `HeadlessChrome` UAs server-side (no leases issued, no components mounted). | **Blocked before init.** `AUTOMATION_DENIED`, no WebGL buffers uploaded. | **Blocked before init.** `AUTOMATION_DENIED`, no frames rendered. |
-| **Tier 3: AI-Agent Reversers (CDP `Fetch.enable` / `Debugger.getScriptSource` + Transform Feedback)** | **Blocked by default (`Runtime.enable` caught).** If an attacker patches out `Runtime.enable` and dumps `blob:` JS from V8, dumped `.mjs`/`.js` is **offline-dead** (`VS_RUNTIME_KEY_REQUIRED` without live ECDH `rtKey`), carries the optional `96 KB` (`--js-bloat-kb`) decoy VM per file, and runs the inline `STEALTH_BROWSER_DENIED` guard. | **Normal-oracle killed; server-baked watermark survives.** Multi-view Transform Feedback / GPU capture can still approximate unwatermarked geometry up to Kruppa/SVD error (~1–6% Frobenius residual), while ripped world positions remain **64/64-bit forensically traceable** (`trace-shield-3d`) even if shader uniforms are stripped. | **Geometry withheld on server.** No vertices, indices, UVs, textures, or shaders are sent to the browser, and the viewer never creates a WebGL context. Wire frames are `AES-256-GCM` ciphertext; every decoded JPEG carries a visually invisible **`0.999`-confidence 64-bit buyer watermark**. |
-| **Tier 4a: Fingerprint-Noise Anti-Detect Browsers (CloakBrowser 146)** | **Denied (`STEALTH_BROWSER_DENIED`).** Blocked at loader (score `11/11`, no leases issued), server attestation (`403`), and inline inside extracted hardened Web Component `.mjs` files before `customElements.define(...)`. | **Denied (`STEALTH_BROWSER_DENIED`, blocked before handshake).** | **Denied (`STEALTH_BROWSER_DENIED`, blocked before handshake).** |
-| **Tier 4b: Custom Patched Chromium (No Fingerprint Noise) + Human-In-The-Loop / Photogrammetry (3DGS / COLMAP)** | **Irreducible client-JS boundary.** Any code executing in a browser the attacker builds from C++ source without synthetic noise and with human I/O can be read from V8 RAM during an authorized session. Keep truly secret formulas/keys **server-only** (`vibeslayer-policy-kit`). | **Multi-view / GPU driver dump possible by authorized user**, mitigated by chaff, scrambled tiles, budgets, and **64-bit server-baked buyer watermarking** for attribution. | **No mesh/UV/PBR recovery.** Attacker obtains only rate-limited, single-in-flight, focal/light-drifted, tilt-shifted 2D frames — every frame carries the **64-bit blind buyer watermark** (`trace-stream-frame`). |
+| **Static scrapers (`curl`, `wget`, CDN mirrors)** | Blocked. `GET /` returns only a bootstrap shell; assets stay encrypted as `.vsweb` chunks. | Blocked. No `.glb` mesh or WebGL endpoints exist. | Blocked. Ciphertext only; no embedded keys and no plaintext headers. |
+| **Headless browsers & AI coding agents** | Pair with [VeilBreak](https://github.com/HusX99/veilbreak) and [ProxySnare](https://github.com/HusX99/proxysnare) to block automation and replay before a lease is issued. | Geometry stays on the server; view-sphere cap (`--max-sphere-coverage`) and camera jitter disrupt 3D reconstruction. | Files stay encrypted on disk until an authorized process provides the key. |
+| **Anti-detect browsers (such as CloakBrowser)** | Blocked when paired with [VeilBreak](https://github.com/HusX99/veilbreak) or the Node.js SDK `antiStealth` gate. | Blocked before session init when paired with VeilBreak; mesh never leaves the server regardless. | Not applicable (server/native key control). |
+| **Authorized user who controls their own browser or OS** | Client-side limit: any code running in a browser the user controls can be read from memory once unlocked. Keep true secrets server-side (`vibeslayer-policy-kit`). | No `.glb` mesh or texture recovery. Only rate-limited 2D frames leave the server, each carrying an invisible 64-bit forensic watermark (`trace-3d`). | Host-root limit: an attacker with root access on the host running decryption can inspect live RAM. |
 
----
+## 2. Where secrets belong
 
-## 2. How Anti-Detect Browsers Were Tested & Blocked (6 Invariants)
+Keep this rule simple:
 
-Before `--anti-stealth`, **CloakBrowser** (`chromium-146.0.7680.177.5` with C++ fingerprint spoofing) bypassed `navigator.webdriver` and `Runtime.enable` traps because it strips Playwright/CDP signals directly inside the browser binary.
+- **Secrets you cannot afford to expose** (API keys, private pricing formulas, billing logic, raw 3D geometry): **keep them on your server** using `vibeslayer-policy-kit` (`server-only` actions) or `serve-3d`.
+- **Assets that must ship to the client** (front-end UI bundles, offline AI weights, native payloads): **encrypt them at rest** with `website` / `vault` / `vibeslayer-suite`, gate access with signed tokens (`token mint`), and watermark leaks where supported.
+- **Active bot and proxy blocking:** Place [ProxySnare](https://github.com/HusX99/proxysnare) (for Burp/Caido/`curl`/tampering) and [VeilBreak](https://github.com/HusX99/veilbreak) (for Playwright/Puppeteer/Firecrawl/stealth browsers) in front of your web or 3D server.
 
-Empirical side-by-side probing of live **CloakBrowser 146** versus unmodified **Google Chrome 158** and **Firefox 153 ESR** identified **6 invariants** that synthetic fingerprint-noise injectors violate while unmodified desktop browsers do not:
+## 3. Operational boundaries to keep in mind
 
-| # | Hardware / Rendering Invariant | Unmodified Desktop Chrome 158 | CloakBrowser 146 (Live Measured) | Score Weight |
-| :---: | :--- | :--- | :--- | :---: |
-| 1 | **2D Canvas Solid `#808080` `fillRect`** | `1` unique RGB (`128,128,128`) | `5` unique RGBs (synthetic pixel noise) | `+2` |
-| 2 | **WebGL `gl.clear(128/255, ...)` `readPixels` (`DITHER` off)** | `1` unique RGB (`128,128,128`) | `5` unique RGBs (synthetic readback noise) | `+2` |
-| 3 | **Silent `OfflineAudioContext(1, 256, 44100)`** | `0 / 256` non-zero samples | `256 / 256` non-zero samples (audio noise) | `+2` |
-| 4 | **Integer-DPR `getBoundingClientRect()`** (`left:10, top:20`) | Exact `[10, 20]` | Poisoned `[9.953125, 19.984375]` | `+2` |
-| 5 | **OS Platform vs. Core System Fonts** (`Win32` / `MacIntel`) | Real OS matches installed core fonts | Spoofs `Win32` on Linux with `0/4` Windows fonts (`Segoe UI`, `Tahoma`, `Consolas`, `Calibri`) | `+2` |
-| 6 | **D3D11 NVIDIA/RTX WebGL Extension Parity** | Real D3D11 exposes `KHR_parallel_shader_compile` (`30+` exts) | Spoofed D3D11 RTX string missing `KHR_parallel_shader_compile` (`< 30` exts) | `+1` |
-| | **Total Anomaly Score** | **`0 / 11` (No False Positives)** | **`11 / 11` (`8 / 11` even with `--fingerprint-platform=linux`)** | Threshold: `balanced >= 4`, `strict >= 2` |
+1. **Public vs. private web sites:** `--allow-anonymous-public-site` lets any visitor request a web lease so public sites work without logins. Use `--auth-key-file` (plus ProxySnare/VeilBreak in front) when access must be gated.
+2. **Privacy browsers and open DevTools (Node.js SDK `antiStealth`):** Setting `antiStealth: "strict"` in `vibeslayer-suite` or `vibeslayer-policy-kit` can block Tor Browser, Brave Aggressive Shields, Firefox `privacy.resistFingerprinting`, or open DevTools. Use `balanced` or `off` if your audience relies on those tools.
+3. **Root access on the decryption host:** Userspace memory hardening (such as `vs_harden_process()` setting `PR_SET_DUMPABLE=0` on Linux) raises the bar against casual dumps, but an attacker with `root` or kernel privileges on the same machine can still inspect live RAM.
+4. **3D watermark limits:** `trace-3d` survives crops, scaling, and normal JPEG recompression, but heavy blurring, extreme downscaling, or painting over the image will reduce recovery confidence.
 
-### Why Flag Tweaks Alone Do Not Evade Detection
-- Passing `--fingerprint-platform=linux` eliminates invariants #5 and #6, yet CloakBrowser still scores **`8 / 11`** (Canvas2D + WebGL + Audio + DOMRect) — exceeding both `strict` (`>= 2`) and `balanced` (`>= 4`).
-- In `--mode stream` (where WebGL is intentionally absent from the client loader), CloakBrowser still scores **`8 / 8`** (or `6 / 6` on Linux spoof), exceeding both thresholds.
-- Disabling the noise engine completely leaves a standard headless/automation profile unless the adversary builds a custom noise-free browser from scratch (Tier 4b). For multi-engine coverage across 19 live browsers (including Camoufox, Patchright, Rebrowser, SeleniumBase UC, and Nodriver), see **[VeilBreak](https://github.com/HusX99/veilbreak)**.
+For vulnerability reporting and the full list of security invariants, see [SECURITY.md](../SECURITY.md).
 
----
-
-## 3. Operational Caveats & Cryptographic Scope
-
-1. **`VS_ATTEST_V1` Attestation vs. Authenticated Sessions**:
-   - The browser-computed `VS_ATTEST_V1` SHA-256 digest binds probe outputs to the server-issued nonce and `User-Agent` to catch naive replay or header tampering. Because the digest algorithm is public and unkeyed on the client, it is **telemetry integrity**, not a secret client proof of possession. When stronger request authorization is required, enable `--auth-hmac-key` (or place behind your authenticated application session / [`vibeslayer-policy-kit`](../vibeslayer-policy-kit/README.md)).
-2. **Privacy-Hardened Browsers & Open DevTools**:
-   - `--anti-stealth strict` (`>= 2`) will intentionally flag browsers that inject synthetic Canvas, Audio, or DOMRect noise. `--preset balanced` (`--anti-stealth balanced`, threshold `>= 4`) tolerates single-API farbling (score `2`), whereas multi-API privacy modes (Tor Browser, LibreWolf, Firefox `privacy.resistFingerprinting`, Brave Shields Aggressive) can score `4–6` and trigger **both** `strict` and `balanced` — use `--anti-stealth off` if those browsers must pass.
-   - `--anti-cdp on` intentionally traps DevTools `Runtime.enable`; legitimate developers or users with DevTools open will trigger the trap. Disable via `--anti-cdp off` in development or staging environments.
-3. **Native ELF64 Memory Boundaries (`wrap-elf` vs. `build-elf-freestanding`)**:
-   - `wrap-elf` (used by repository auto-protect) executes the decrypted payload via a sealed `memfd_create` + `execveat` inside a static-PIE Intel CET wrapper (no `PT_INTERP`/`DT_NEEDED`, `LD_*` env scrubbing).
-   - `build-elf-freestanding` (`--vault`) additionally maps secret key/payload buffers via Linux `SYS_memfd_secret` (with automatic `mmap` + `MADV_DONTDUMP` + `mlock` fallback when the kernel does not expose `memfd_secret`).
-   - On a machine where the adversary holds `root` / kernel privileges, live physical RAM inspection remains outside any userspace protector's boundary.
-
----
-
-## 4. Measured Performance Benchmarks
-
-Reproducible locally with `make -C vibeslayer-native-core bench` and `npm run bench --prefix vibeslayer-suite`.
-
-### Core Runtime & Cryptographic Throughput
-
-| Subsystem | Measured Performance | Notes |
-| :--- | :--- | :--- |
-| **`vibe-slayer serve` — ECDH P-256 Lease Handshake** | **`58,619 leases/sec`** | Pure-Rust Solinas P-256 + HKDF-SHA256 + AES-NI GCM (`localhost`) |
-| **`vibe-slayer serve` — Encrypted `.vsweb` Asset Throughput** | **`196,205 req/sec`** | Multi-threaded Rust HTTP/1.1 keep-alive pool (`localhost`) |
-| **C SDK (`libvibeslayer.so`) `vs_unseal_vspk3`** | **`3,294 MiB/s`** | L3-hot in-process `ChaCha20-Poly1305` + `CMT4` key-committing AEAD |
-| **`serve-3d --mode stream` (`1280×820`, 52,965-tri PBR mesh)** | **`23.7 ms` RTT** (`~42 FPS` cap) | Server software PBR raster + blind WM64 + JPEG + AES-256-GCM |
-| **Stream Post-JPEG Blind Watermark (`trace-stream-frame`)** | **`0.999` mean conf** (`64/64` bits) | Visually imperceptible Weber-Fechner `±1`/`±2` amplitude clamp |
-| **Hardened Web Component JS Runtime Overhead** | **`~0 ms`** steady-state penalty | V8 lazily skips uncalled decoy VM; decoded string table cached in `Map` |
-
-### `vibeslayer-suite` 7-Product Footprint & Latency (`npm run bench --prefix vibeslayer-suite`)
-
-| Target | Raw Size | Sealed Size | Overhead | Cold Unseal Latency |
-| :--- | ---: | ---: | ---: | ---: |
-| **Web Asset (`.vspk`)** | `116 B` | `233 B` | `2.01×` | `2.46 ms` |
-| **WASM Module (`.vspk`)** | `100 B` | `220 B` | `2.20×` (no plaintext `\0asm` bytes) | `0.97 ms` (unseal + instantiate) |
-| **3D Spatial (`.vs3d.vspk`)** | `581,260 B` | `749,679 B` | `1.29×` (`7.9998` bits/B) | `4.71 ms` (no per-frame overhead) |
-| **AI Weights (`.vsra`, 64 KiB chunks)** | `262,231 B` | `262,303 B` | `1.0003×` (`+72 B`) | `1.45 ms` (`O(1)` chunk) |
-
----
-
-## 5. Reproducing All Audits & Benchmarks Locally
+## 4. Reproducing tests and benchmarks locally
 
 ```bash
-# Build Linux ELF64 binary and C99 SDK shared library
+# Rust workspace lint and tests (safe Rust, zero unsafe)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
+
+# Built-in vault + watermark self-test
+./target/release/vibe-slayer demo
+
+# C99 SDK + cross-language polyglot tests (Rust <-> Go <-> C99)
 make -C vibeslayer-native-core all
+./vibeslayer-native-core/bin/test_c_sdk
+node --test vibeslayer-native-core/tests/test_v2_polyglot.js
+(cd vibeslayer-native-core/sdk_go && go test -v ./...)
 
-# Rust unit tests (crypto vectors, AES-NI/Solinas parity, JPEG/PNG, WM64, presets, NL parser)
-cargo test --manifest-path vibeslayer-native-core/rust_core/Cargo.toml --release
-
-# Full native + polyglot + adversarial red-team + proxy compliance test suite
-make -C vibeslayer-native-core test
-
-# Optional loopback throughput microbenchmarks
-make -C vibeslayer-native-core bench
-
-# Companion JavaScript packages (including Web Component antiStealth tests)
+# Companion Node.js packages and AI agent skill self-test
 npm test --prefix vibeslayer-suite
 npm test --prefix vibeslayer-policy-kit
+VS_REQUIRE_NATIVE=1 node skills/vibe-slayer/scripts/self-test.js
 ```
