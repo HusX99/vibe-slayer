@@ -1,4 +1,4 @@
-# `vibeslayer-policy-kit` (`v2.0.0`)
+# `vibeslayer-policy-kit` (`v2.1.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md)
 
@@ -62,4 +62,4 @@ node vibeslayer-policy-kit/example.policy.js
 
 ## License
 
-Apache License 2.0. See [LICENSE](../LICENSE).
+Apache License 2.0. See [LICENSE](./LICENSE).

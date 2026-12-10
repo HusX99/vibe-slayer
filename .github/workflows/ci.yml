@@ -204,18 +204,17 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Build & self-test hardened C99 SDK under Debian 13 GCC 14
+      - name: Build & self-test Rust vs-ffi C ABI library under Debian 13 GCC 14
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p vibeslayer-native-core/bin
-          gcc -O3 -std=c99 -fPIC -shared -fvisibility=hidden -fstack-protector-strong \
-            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
-            -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
-            vibeslayer-native-core/sdk_c/vibeslayer.c -o vibeslayer-native-core/bin/libvibeslayer.so
+          cargo build --locked --release -p vs-ffi
+          cp target/release/libvibeslayer.so vibeslayer-native-core/bin/libvibeslayer.so
+          cp target/release/libvibeslayer.a vibeslayer-native-core/bin/libvibeslayer.a
           gcc -O3 -std=c99 -fPIE -pie -fstack-protector-strong \
             -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
-            -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
+            -Wl,-z,relro,-z,now -Wall -Wextra -Werror \
             vibeslayer-native-core/sdk_c/test_c_sdk.c \
             -Lvibeslayer-native-core/bin -lvibeslayer -Wl,-rpath,'$ORIGIN' \
             -o vibeslayer-native-core/bin/test_c_sdk
@@ -260,19 +259,35 @@ jobs:
           cargo test --locked --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build & smoke-test CLI and C99 DLL (MSVC)
+      - name: Build & smoke-test CLI and Rust vs-ffi DLL (MSVC)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cargo build --locked --bin vibe-slayer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p vs-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\debug\vibe-slayer.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\debug\vibe-slayer.exe demo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          clang --target=x86_64-pc-windows-msvc -O3 -shared -DVIBESLAYER_BUILD_DLL -D_CRT_SECURE_NO_WARNINGS `
+          if (-not (Test-Path .\target\debug\vibeslayer.dll)) {
+            throw "Expected target\debug\vibeslayer.dll from vs-ffi"
+          }
+          if (-not (Test-Path .\target\debug\vibeslayer.dll.lib)) {
+            throw "Expected target\debug\vibeslayer.dll.lib from vs-ffi"
+          }
+          $distWin = Join-Path $env:RUNNER_TEMP "dist-win"
+          New-Item -ItemType Directory -Force -Path $distWin | Out-Null
+          Copy-Item .\target\debug\vibeslayer.dll $distWin\
+          Copy-Item .\target\debug\vibeslayer.dll.lib $distWin\
+          clang --target=x86_64-pc-windows-msvc -O2 -std=c99 -D_CRT_SECURE_NO_WARNINGS `
             -Wall -Wextra -Werror `
-            vibeslayer-native-core/sdk_c/vibeslayer.c -o "$env:RUNNER_TEMP/libvibeslayer.dll"
+            vibeslayer-native-core/sdk_c/test_c_sdk.c `
+            "$distWin\vibeslayer.dll.lib" `
+            -o "$distWin\test_c_sdk.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$distWin\test_c_sdk.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos-check:
@@ -292,9 +307,15 @@ jobs:
           cargo check --locked --workspace --all-targets
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Compile C99 dylib check (arm64)
+      - name: Build & self-test Rust vs-ffi dylib (arm64)
         run: |
           set -euo pipefail
-          clang -arch arm64 -O3 -fPIC -dynamiclib -fvisibility=hidden -fstack-protector-strong \
+          cargo build --locked --release -p vs-ffi
+          mkdir -p "$RUNNER_TEMP/dist-lib"
+          cp target/release/libvibeslayer.dylib "$RUNNER_TEMP/dist-lib/libvibeslayer.dylib"
+          clang -arch arm64 -O3 -std=c99 -fstack-protector-strong \
             -Wall -Wextra -Werror \
-            vibeslayer-native-core/sdk_c/vibeslayer.c -o "$RUNNER_TEMP/libvibeslayer.dylib"
+            vibeslayer-native-core/sdk_c/test_c_sdk.c \
+            -L"$RUNNER_TEMP/dist-lib" -lvibeslayer -Wl,-rpath,"$RUNNER_TEMP/dist-lib" \
+            -o "$RUNNER_TEMP/test_c_sdk"
+          "$RUNNER_TEMP/test_c_sdk"

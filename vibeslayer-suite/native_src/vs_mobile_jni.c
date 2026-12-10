@@ -8,7 +8,8 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #endif
-#include "vs_crypto_core.h"
+#include "vs_util.h"
+#include "vibeslayer.h"
 
 #if defined(__GNUC__)
 #define VS_EXPORT __attribute__((visibility("default")))
@@ -46,6 +47,20 @@ VS_EXPORT int vs_mobile_unseal_asset(
         !asset_id || !nonce12 || !tag16 || (!ciphertext && ciphertext_len > 0) || !plain_out) {
         return -1;
     }
+    if (package_name[0] == '\0' || asset_id[0] == '\0' ||
+        strchr(package_name, '|') != NULL ||
+        strchr(runtime_apk_cert_sha256_hex, '|') != NULL ||
+        strchr(asset_id, '|') != NULL) {
+        return -1;
+    }
+    if (strlen(runtime_apk_cert_sha256_hex) != 64U) {
+        return -1;
+    }
+    for (size_t i = 0U; i < 64U; i++) {
+        if (vs_hex_nibble(runtime_apk_cert_sha256_hex[i]) < 0) {
+            return -1;
+        }
+    }
 
     char info[512];
     int info_len = snprintf(
@@ -58,12 +73,16 @@ VS_EXPORT int vs_mobile_unseal_asset(
     }
 
     uint8_t derived_key[32];
-    vs_hkdf_sha256_32(
-        lease_root_key32, 32,
-        (const uint8_t *)asset_id, strlen(asset_id),
-        (const uint8_t *)info, (size_t)info_len,
-        derived_key
-    );
+    if (vs_hkdf_sha256_32(
+            lease_root_key32, 32,
+            (const uint8_t *)asset_id, strlen(asset_id),
+            (const uint8_t *)info, (size_t)info_len,
+            derived_key
+        ) != 0) {
+        vs_secure_zero(derived_key, sizeof(derived_key));
+        vs_secure_zero(info, sizeof(info));
+        return -1;
+    }
 
     int rc = vs_chacha20_poly1305_open(
         derived_key,

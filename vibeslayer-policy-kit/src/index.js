@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const http = require("node:http");
 
 const CONFIG = Object.freeze({
-  VERSION: "2.0.0",
+  VERSION: "2.1.0",
   DEFAULT_ENABLED: false,
   DEFAULT_LEASE_TTL_MS: 30_000,
   DEFAULT_REPLAY_WINDOW_MS: 30_000,

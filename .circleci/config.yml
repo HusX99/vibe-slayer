@@ -35,19 +35,24 @@ jobs:
             - vibeslayer-cargo-v2-
 
       - run:
-          name: 1. Verify Rust Workspace (Clippy -D warnings, feature splits & release tests)
+          name: 1. Verify Rust Workspace & WASM Vault (Clippy -D warnings, feature splits & release tests)
           command: |
             set -euo pipefail
             cargo clippy --locked --workspace --all-targets -- -D warnings
             cargo check --locked -p vs-server --no-default-features --features web
             cargo check --locked -p vs-server --no-default-features --features 3d
             cargo test --locked --workspace --release
+            rustup target add wasm32-unknown-unknown
+            cargo clippy --locked --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+            cargo test --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml
+            cargo build --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown
 
       - run:
           name: 2. Verify Hardened C99 SDK & Shared Library
           command: |
             set -euo pipefail
-            make -C vibeslayer-native-core clean all
+            rm -rf vibeslayer-native-core/bin
+            make -C vibeslayer-native-core all
             ./vibeslayer-native-core/bin/test_c_sdk
 
       - run:
@@ -120,19 +125,28 @@ jobs:
             "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl" --version
             (cd /tmp && "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl" demo)
 
-            # Build baseline glibc 2.36 libvibeslayer.so inside Debian 12 for portable C99/Go FFI
+            # Build baseline glibc 2.36 Rust vs-ffi libvibeslayer.so inside Debian 12 for portable C99/Go FFI
+            DEB12_TARGET_DIR="/tmp/vs-deb12-target"
+            DEB12_CARGO_HOME="/tmp/vs-deb12-cargo"
+            mkdir -p "$DEB12_TARGET_DIR" "$DEB12_CARGO_HOME"
             docker run --rm \
               -v "$PWD:/work:ro" \
               -v "$ARTIFACTS_DIR:/out" \
+              -v "$DEB12_TARGET_DIR:/target" \
+              -v "$DEB12_CARGO_HOME:/cargo-home" \
               -w /work \
+              -e CARGO_TARGET_DIR=/target \
+              -e CARGO_HOME=/cargo-home \
+              -e RUSTUP_HOME=/cargo-home/rustup \
               debian:12-slim sh -euxc '
                 apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev binutils
-                gcc -O3 -std=c99 -fPIC -shared -fvisibility=hidden -fstack-protector-strong \
-                  -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
-                  -Wl,-z,relro,-z,now -Wl,-z,ibt,-z,shstk -Wall -Wextra -Werror \
-                  vibeslayer-native-core/sdk_c/vibeslayer.c -o /out/libvibeslayer.so
-                strip --strip-unneeded /out/libvibeslayer.so
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev curl ca-certificates
+                if [ ! -x /cargo-home/bin/cargo ]; then
+                  curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+                fi
+                export PATH="/cargo-home/bin:$PATH"
+                cargo build --locked --release -p vs-ffi
+                cp /target/release/libvibeslayer.so /out/libvibeslayer.so
               '
             cp vibeslayer-native-core/sdk_c/vibeslayer.h "$ARTIFACTS_DIR/vibeslayer.h"
 

@@ -10,8 +10,8 @@ Every tagged GitHub Release (`v*`) publishes portable binaries and native packag
 | :--- | :--- |
 | `vibe-slayer-v<ver>-x86_64-unknown-linux-musl.tar.gz` | Static Linux x86_64 CLI (zero `glibc` dependency; works on Debian, Ubuntu, Fedora, Rocky/RHEL, Arch, Alpine) |
 | `vibe-slayer-v<ver>-aarch64-unknown-linux-musl.tar.gz` | Static Linux ARM64 CLI (zero `glibc` dependency) |
-| `vibe-slayer-v<ver>-x86_64-unknown-linux-gnu.tar.gz` | CLI + C99 `libvibeslayer.so` + `vibeslayer.h` built on Debian 12 (`glibc 2.36`) for broad C/Go FFI compatibility |
-| `vibe-slayer-v<ver>-x86_64-pc-windows-msvc.zip` | Windows `vibe-slayer.exe` + `libvibeslayer.dll` + `vibeslayer.h` |
+| `vibe-slayer-v<ver>-x86_64-unknown-linux-gnu.tar.gz` | CLI + Rust `vs-ffi` `libvibeslayer.so`/`libvibeslayer.a` + `vibeslayer.h` built on Debian 12 (`glibc 2.36`) for broad C/Go FFI compatibility |
+| `vibe-slayer-v<ver>-x86_64-pc-windows-msvc.zip` | Windows `vibe-slayer.exe` + `vibeslayer.dll` (+ `vibeslayer.dll.lib`) + `vibeslayer.h` |
 | `vibe-slayer-v<ver>-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon `vibe-slayer` + `libvibeslayer.dylib` + `vibeslayer.h` |
 | `.deb`, `.rpm`, `.apk` (`amd64` / `arm64`) | Native distro packages installing `/usr/bin/vibe-slayer`, `/usr/include/vibeslayer.h`, and docs in `/usr/share/doc/vibe-slayer/` |
 

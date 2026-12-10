@@ -115,6 +115,18 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Streaming multi-part SHA-256 digest.
+pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    for p in parts {
+        ctx.update(p);
+    }
+    let d = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// HMAC-SHA256 over a single message.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);

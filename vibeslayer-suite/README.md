@@ -1,4 +1,4 @@
-# `vibeslayer-suite` (`v2.0.0`)
+# `vibeslayer-suite` (`v2.1.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md) | [Threat Model](../docs/threat-model-and-benchmarks.md)
 
@@ -39,6 +39,8 @@ npm run coverage --prefix vibeslayer-suite
 npm run bench --prefix vibeslayer-suite
 ```
 
+When building the optional native/desktop/mobile binaries outside the Cargo workspace, point `VIBESLAYER_FFI_LIB` to `libvibeslayer.a` and `VIBESLAYER_FFI_INCLUDE` to the directory containing `vibeslayer.h`.
+
 ## License
 
-Apache License 2.0. See [LICENSE](../LICENSE).
+Apache License 2.0. See [LICENSE](./LICENSE).

@@ -40,7 +40,7 @@ How `VSPK3 v2` works in plain terms:
 
 - Splits any file into 64 KiB authenticated chunks so multi-GB models stream in constant memory.
 - Uses `HKDF-SHA256` to bind the encryption key to your `domain`, `asset-id`, and `context` labels.
-- Supports `AES-256-GCM` (`--cipher aes-gcm`, Rust + Go) and `ChaCha20-Poly1305` (`--cipher chacha20`, Rust + C99).
+- Supports `AES-256-GCM` (`--cipher aes-gcm`, Rust + Go + C) and `ChaCha20-Poly1305` (`--cipher chacha20`, Rust + C; Go VSPK3 v2 streaming uses `AES-256-GCM`).
 - Leaves no plaintext file headers on disk and rejects any modified byte or mismatched label with a generic authentication error.
 - Pass `--v1` (or use `pack-v3` / `unseal-v3`) when you need legacy `VSPK3 v1` compatibility.
 
@@ -50,11 +50,12 @@ How `VSPK3 v2` works in plain terms:
 | :--- | :--- | :--- |
 | `vs-crypto` | `crates/vs-crypto` | Authenticated encryption, key derivation (HKDF), session grants, and clearing keys from memory (using `ring`) |
 | `vs-vault` | `crates/vs-vault` | Streaming `VSPK3 v2` vault seal, unseal, inspect, and random access |
+| `vs-ffi` | `crates/vs-ffi` | Single-source C ABI (`libvibeslayer`) exposing `ring`-backed `vs-vault` and `vs-crypto` to C, Go, and native enclaves |
 | `vs-watermark` | `crates/vs-watermark` | Crop- and JPEG-resilient 64-bit forensic image watermarking |
 | `vs-3d` | `crates/vs-3d` | Server-side glTF/GLB software 3D renderer |
 | `vs-server` | `crates/vs-server` | Async Tokio/Axum `.vsweb` web server and multi-SKU 3D streaming server |
 | `vs-nl` | `crates/vs-nl` | Offline plain-English translator (`explain` / `ask`) |
-| `vs-web-wasm` | `crates/vs-web-wasm` | Pure-Rust WebAssembly AES-256-GCM in-WASM key vault |
+| `vs-web-wasm` | `crates/vs-web-wasm` | Audited constant-time RustCrypto (`aes-gcm`) WebAssembly in-WASM key vault |
 | `vibeslayer-native-core` | [`vibeslayer-native-core/`](../vibeslayer-native-core/README.md) | `vibe-slayer` CLI binary plus Go and C99 `VSPK3` SDKs |
 | `vibeslayer-suite` | [`vibeslayer-suite/`](../vibeslayer-suite/README.md) | Zero-dependency Node.js toolkit for Web, WASM, 3D, Native Linux, Desktop, Mobile, and 64 KiB random-access `.vsra` AI weights |
 | `vibeslayer-policy-kit` | [`vibeslayer-policy-kit/`](../vibeslayer-policy-kit/README.md) | Zero-dependency Node.js policy gateway (`server-only`, `public-preview`, `client-sealed`) |
@@ -94,7 +95,11 @@ unseal_vspk3_v2_stream(
 
 ### Go (`vibeslayer-native-core/sdk_go/vibeslayer.go`)
 
-Pure Go standard library (`AES-256-GCM` for `VSPK3 v2`, no `cgo` required):
+Backed by the single audited Rust `vs-ffi` (`ring`) library via `cgo`. Stage `libvibeslayer.a` before building Go:
+
+- **Linux:** `make -C vibeslayer-native-core all`
+- **macOS:** `cargo build --locked --release -p vs-ffi && mkdir -p vibeslayer-native-core/bin && cp target/release/libvibeslayer.a vibeslayer-native-core/bin/`
+- **Windows (MinGW GNU):** `make -C vibeslayer-native-core windows` (stages `vibeslayer-native-core/bin/win64/libvibeslayer.a`)
 
 ```go
 // Direct streaming seal/unseal
@@ -130,7 +135,7 @@ _, err = policy.UnsealActionVspk3V2(
 
 ### C / C++ (`vibeslayer-native-core/sdk_c/vibeslayer.h`)
 
-The C99 streaming unsealer reads `ChaCha20-Poly1305` vaults, so seal inputs with `--cipher chacha20`:
+The C ABI (`vs-ffi`) supports streaming both `AES-256-GCM` (`VS_ALG_AES256_GCM`) and `ChaCha20-Poly1305` (`VS_ALG_CHACHA20_POLY1305`) via `vs_seal_vspk3_v2_file` / `vs_unseal_vspk3_v2_file`, plus the convenience wrapper `vs_unseal_vspk3_v2_chacha20_file` for ChaCha20 vaults:
 
 ```bash
 "$VS" vault seal ./weights.safetensors \
@@ -186,7 +191,7 @@ cargo test --locked --workspace --release
 make -C vibeslayer-native-core all
 ./vibeslayer-native-core/bin/test_c_sdk
 node --test vibeslayer-native-core/tests/test_v2_polyglot.js
-(cd vibeslayer-native-core/sdk_go && go test -v ./...)
+(cd vibeslayer-native-core/sdk_go && go test -a -count=1 -v ./...)
 
 # Companion Node.js toolkits and AI agent skill self-test
 npm test --prefix vibeslayer-suite

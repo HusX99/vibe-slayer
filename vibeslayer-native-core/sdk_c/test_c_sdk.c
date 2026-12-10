@@ -11,105 +11,33 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vibeslayer.h"
-#include "../../vibeslayer-suite/native_src/vs_crypto_core.h"
 
-static void seal_vspk3_v2_single_chunk_for_test(
-    const uint8_t master_key[32],
-    const char *domain,
-    const char *asset_id,
-    const char *context,
-    const uint8_t *plain,
-    size_t plain_len,
-    uint8_t *out_blob,
-    size_t *out_blob_len
-) {
-    uint8_t salt[32];
-    for (size_t i = 0; i < 32U; i++) salt[i] = (uint8_t)(0xA5U ^ (uint8_t)(i * 7U));
+static void local_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0U) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0U;
+}
 
-    size_t dlen = strlen(domain), alen = strlen(asset_id), clen = strlen(context);
-    uint8_t info[256];
-    size_t p = 0U;
-    memcpy(info + p, "VSPK3_V2_STREAM", 15U); p += 15U;
-    vs_store32_le(info + p, (uint32_t)dlen); p += 4U;
-    memcpy(info + p, domain, dlen); p += dlen;
-    vs_store32_le(info + p, (uint32_t)alen); p += 4U;
-    memcpy(info + p, asset_id, alen); p += alen;
-    vs_store32_le(info + p, (uint32_t)clen); p += 4U;
-    memcpy(info + p, context, clen); p += clen;
-    size_t info_len = p;
+static int local_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
 
-    const char *alg = "|CHACHA20P1305";
-    size_t alg_len = 14U;
-    uint8_t sub_info[320];
-    memcpy(sub_info, info, info_len);
-    memcpy(sub_info + info_len, alg, alg_len);
-    memcpy(sub_info + info_len + alg_len, "|ENC", 4U);
-    uint8_t enc_key[32], cmt_key[32], hdr_cmt[32];
-    vs_hkdf_sha256_32(master_key, 32U, salt, 32U, sub_info, info_len + alg_len + 4U, enc_key);
-    memcpy(sub_info + info_len + alg_len, "|CMT", 4U);
-    vs_hkdf_sha256_32(master_key, 32U, salt, 32U, sub_info, info_len + alg_len + 4U, cmt_key);
-
-    uint8_t hdr_msg[384];
-    p = 0U;
-    memcpy(hdr_msg + p, "VSPK3_V2_HDR|", 13U); p += 13U;
-    memcpy(hdr_msg + p, salt, 32U); p += 32U;
-    memcpy(hdr_msg + p, alg, alg_len); p += alg_len;
-    memcpy(hdr_msg + p, info, info_len); p += info_len;
-    vs_hmac_sha256(cmt_key, 32U, hdr_msg, p, hdr_cmt);
-
-    uint8_t padded[1024];
-    memset(padded, 0, sizeof(padded));
-    vs_store32_le(padded, (uint32_t)plain_len);
-    memcpy(padded + 4U, plain, plain_len);
-
-    uint8_t nonce[12];
-    memset(nonce, 0, sizeof(nonce));
-    nonce[3] = 1U; /* is_final = 1, chunk_index = 0 */
-
-    uint8_t aad[384];
-    p = 0U;
-    memcpy(aad + p, salt, 32U); p += 32U;
-    memcpy(aad + p, hdr_cmt, 32U); p += 32U;
-    memset(aad + p, 0, 8U); p += 8U; /* chunk_index BE = 0 */
-    aad[p++] = 1U;
-    memcpy(aad + p, info, info_len); p += info_len;
-    size_t aad_len = p;
-
-    uint8_t ct[1024];
-    vs_chacha20_xor(enc_key, 1U, nonce, padded, ct, sizeof(padded));
-
-    uint8_t otk[64];
-    vs_chacha20_block(enc_key, 0U, nonce, otk);
-    vs_poly1305_state pst;
-    vs_poly1305_init(&pst, otk);
-    vs_poly1305_feed_padded(&pst, aad, aad_len);
-    vs_poly1305_feed_padded(&pst, ct, sizeof(ct));
-    uint8_t lens[16];
-    vs_core_store64_le(lens + 0, (uint64_t)aad_len);
-    vs_core_store64_le(lens + 8, (uint64_t)sizeof(ct));
-    vs_poly1305_blocks(&pst, lens, 16U, 1U);
-    uint8_t tag[16];
-    vs_poly1305_finish(&pst, tag);
-
-    uint8_t ctx_msg[512];
-    p = 0U;
-    memcpy(ctx_msg + p, "VSPK3_V2_CTX|", 13U); p += 13U;
-    memcpy(ctx_msg + p, salt, 32U); p += 32U;
-    memcpy(ctx_msg + p, nonce, 12U); p += 12U;
-    memset(ctx_msg + p, 0, 8U); p += 8U;
-    ctx_msg[p++] = 1U;
-    memcpy(ctx_msg + p, info, info_len); p += info_len;
-    memcpy(ctx_msg + p, tag, 16U); p += 16U;
-    uint8_t ctx_cmt[32];
-    vs_hmac_sha256(cmt_key, 32U, ctx_msg, p, ctx_cmt);
-
-    p = 0U;
-    memcpy(out_blob + p, salt, 32U); p += 32U;
-    memcpy(out_blob + p, hdr_cmt, 32U); p += 32U;
-    memcpy(out_blob + p, ct, sizeof(ct)); p += sizeof(ct);
-    memcpy(out_blob + p, tag, 16U); p += 16U;
-    memcpy(out_blob + p, ctx_cmt, 32U); p += 32U;
-    *out_blob_len = p;
+static int local_hex_decode(const char *hex, uint8_t *out, size_t max_out) {
+    if (!hex || !out) return -1;
+    size_t n = strlen(hex);
+    if ((n & 1U) != 0U) return -1;
+    size_t bytes = n / 2U;
+    if (bytes > max_out) return -1;
+    for (size_t i = 0U; i < bytes; i++) {
+        int hi = local_hex_nibble(hex[i * 2U]);
+        int lo = local_hex_nibble(hex[i * 2U + 1U]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return (int)bytes;
 }
 
 static int run_self_test(void) {
@@ -124,77 +52,112 @@ static int run_self_test(void) {
     if (vs_unseal_vspk3(mk, "d", "a", "c", mk, 32U, out, sizeof(out)) != VS_ERR_AUTH) return 1;
     if (vs_unseal_vspk3_v2_chacha20_file(NULL, "d", "a", "c", "in", "out") != VS_ERR_AUTH) return 1;
 
+    /* Verify ring-backed SHA-256 & HKDF primitives through C ABI */
+    uint8_t d1[32], d2[32], hk[32];
+    const uint8_t *parts[2] = { (const uint8_t *)"vibe-", (const uint8_t *)"slayer" };
+    const size_t lens[2] = { 5U, 6U };
+    if (vs_sha256((const uint8_t *)"vibe-slayer", 11U, d1) != 0) return 1;
+    if (vs_sha256_iovec(parts, lens, 2U, d2) != 0) return 1;
+    if (memcmp(d1, d2, 32U) != 0) return 1;
+    if (vs_hkdf_sha256_32(mk, 32U, d1, 32U, (const uint8_t *)"ctx", 3U, hk) != 0) return 1;
+    local_secure_zero(hk, sizeof(hk));
+
 #if !defined(_WIN32)
     const char *msg = "C99_SDK_SELF_TEST_VSPK3_V2_STREAM_OK";
-    uint8_t sealed[1200];
-    size_t sealed_len = 0U;
-    seal_vspk3_v2_single_chunk_for_test(
-        mk, "sdk-c", "self-check", "local",
-        (const uint8_t *)msg, strlen(msg),
-        sealed, &sealed_len
+    char dir_tpl[] = "/tmp/vs_c_sdk_XXXXXX";
+    if (!mkdtemp(dir_tpl)) return 1;
+
+    char plain_path[256], sealed_path[256], out_path[256];
+    if (snprintf(plain_path, sizeof(plain_path), "%s/plain.bin", dir_tpl) <= 0 ||
+        snprintf(sealed_path, sizeof(sealed_path), "%s/sealed.vsp3", dir_tpl) <= 0 ||
+        snprintf(out_path, sizeof(out_path), "%s/out.bin", dir_tpl) <= 0) {
+        rmdir(dir_tpl);
+        return 1;
+    }
+    FILE *pf = fopen(plain_path, "wb");
+    if (!pf) {
+        rmdir(dir_tpl);
+        return 1;
+    }
+    if (fwrite(msg, 1U, strlen(msg), pf) != strlen(msg)) {
+        fclose(pf);
+        unlink(plain_path);
+        rmdir(dir_tpl);
+        return 1;
+    }
+    fclose(pf);
+
+    int64_t sealed_len = vs_seal_vspk3_v2_file(
+        mk, VS_ALG_CHACHA20_POLY1305, "sdk-c", "self-check", "local", plain_path, sealed_path
     );
-
-    char in_tpl[] = "/tmp/vs_c_sdk_in_XXXXXX";
-    char out_tpl[] = "/tmp/vs_c_sdk_out_XXXXXX";
-    int in_fd = mkstemp(in_tpl);
-    int out_fd = mkstemp(out_tpl);
-    if (in_fd < 0 || out_fd < 0) {
-        if (in_fd >= 0) { close(in_fd); unlink(in_tpl); }
-        if (out_fd >= 0) { close(out_fd); unlink(out_tpl); }
+    unlink(plain_path);
+    if (sealed_len <= (int64_t)strlen(msg)) {
+        unlink(sealed_path);
+        rmdir(dir_tpl);
         return 1;
     }
-    close(out_fd);
-    unlink(out_tpl);
 
-    if (write(in_fd, sealed, sealed_len) != (ssize_t)sealed_len) {
-        close(in_fd);
-        unlink(in_tpl);
-        return 1;
-    }
-    close(in_fd);
-
-    int64_t n = vs_unseal_vspk3_v2_chacha20_file(mk, "sdk-c", "self-check", "local", in_tpl, out_tpl);
+    int64_t n = vs_unseal_vspk3_v2_chacha20_file(mk, "sdk-c", "self-check", "local", sealed_path, out_path);
     if (n != (int64_t)strlen(msg)) {
-        unlink(in_tpl);
-        unlink(out_tpl);
+        unlink(sealed_path);
+        unlink(out_path);
+        rmdir(dir_tpl);
         return 1;
     }
-    FILE *rf = fopen(out_tpl, "rb");
+    FILE *rf = fopen(out_path, "rb");
     if (!rf) {
-        unlink(in_tpl);
-        unlink(out_tpl);
+        unlink(sealed_path);
+        unlink(out_path);
+        rmdir(dir_tpl);
         return 1;
     }
     memset(out, 0, sizeof(out));
     size_t rd = fread(out, 1U, sizeof(out) - 1U, rf);
     fclose(rf);
-    unlink(out_tpl);
+    unlink(out_path);
     if (rd != strlen(msg) || memcmp(out, msg, rd) != 0) {
-        unlink(in_tpl);
+        unlink(sealed_path);
+        rmdir(dir_tpl);
         return 1;
     }
 
     /* 1-bit tamper must fail closed with VS_ERR_AUTH and leave no output file */
-    sealed[sealed_len - 1U] ^= 0x01U;
-    FILE *wf = fopen(in_tpl, "wb");
-    if (!wf) {
-        unlink(in_tpl);
+    FILE *sf = fopen(sealed_path, "r+b");
+    if (!sf) {
+        unlink(sealed_path);
+        rmdir(dir_tpl);
         return 1;
     }
-    (void)fwrite(sealed, 1U, sealed_len, wf);
-    fclose(wf);
+    if (fseek(sf, -1L, SEEK_END) != 0) {
+        fclose(sf);
+        unlink(sealed_path);
+        rmdir(dir_tpl);
+        return 1;
+    }
+    int last_b = fgetc(sf);
+    if (last_b == EOF || fseek(sf, -1L, SEEK_END) != 0) {
+        fclose(sf);
+        unlink(sealed_path);
+        rmdir(dir_tpl);
+        return 1;
+    }
+    fputc((last_b ^ 0x01) & 0xFF, sf);
+    fclose(sf);
 
-    if (vs_unseal_vspk3_v2_chacha20_file(mk, "sdk-c", "self-check", "local", in_tpl, out_tpl) != VS_ERR_AUTH) {
-        unlink(in_tpl);
-        unlink(out_tpl);
+    if (vs_unseal_vspk3_v2_chacha20_file(mk, "sdk-c", "self-check", "local", sealed_path, out_path) != VS_ERR_AUTH) {
+        unlink(sealed_path);
+        unlink(out_path);
+        rmdir(dir_tpl);
         return 1;
     }
-    if (access(out_tpl, F_OK) == 0) {
-        unlink(in_tpl);
-        unlink(out_tpl);
+    if (access(out_path, F_OK) == 0) {
+        unlink(sealed_path);
+        unlink(out_path);
+        rmdir(dir_tpl);
         return 1;
     }
-    unlink(in_tpl);
+    unlink(sealed_path);
+    rmdir(dir_tpl);
 #endif
 
     printf("[ok] test_c_sdk self-test passed\n");
@@ -225,8 +188,8 @@ int main(int argc, char **argv) {
     vs_harden_process();
 
     uint8_t mk[32];
-    if (vs_hex_decode(argv[1 + arg_off], mk, 32) != 32) {
-        vs_secure_zero(mk, sizeof(mk));
+    if (local_hex_decode(argv[1 + arg_off], mk, 32) != 32) {
+        local_secure_zero(mk, sizeof(mk));
         return 1;
     }
 
@@ -239,7 +202,7 @@ int main(int argc, char **argv) {
             argv[5 + arg_off],
             argv[6 + arg_off]
         );
-        vs_secure_zero(mk, sizeof(mk));
+        local_secure_zero(mk, sizeof(mk));
         if (plain_len < 0) {
             return 2;
         }
@@ -249,7 +212,7 @@ int main(int argc, char **argv) {
 
     FILE *f = fopen(argv[5 + arg_off], "rb");
     if (!f) {
-        vs_secure_zero(mk, sizeof(mk));
+        local_secure_zero(mk, sizeof(mk));
         return 1;
     }
     fseek(f, 0, SEEK_END);
@@ -257,53 +220,39 @@ int main(int argc, char **argv) {
     fseek(f, 0, SEEK_SET);
     if (sz <= 0) {
         fclose(f);
-        vs_secure_zero(mk, sizeof(mk));
+        local_secure_zero(mk, sizeof(mk));
         return 1;
     }
-
-    uint8_t *in_buf = (uint8_t *)malloc((size_t)sz);
-    uint8_t *out_buf = (uint8_t *)malloc((size_t)sz);
-    if (!in_buf || !out_buf) {
-        free(in_buf);
-        free(out_buf);
+    uint8_t *blob = (uint8_t *)malloc((size_t)sz);
+    uint8_t *plain = (uint8_t *)malloc((size_t)sz + 64U);
+    if (!blob || !plain) {
+        free(blob);
+        free(plain);
         fclose(f);
-        vs_secure_zero(mk, sizeof(mk));
+        local_secure_zero(mk, sizeof(mk));
         return 1;
     }
-    if (fread(in_buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(in_buf);
-        free(out_buf);
+    if (fread(blob, 1, (size_t)sz, f) != (size_t)sz) {
+        free(blob);
+        free(plain);
         fclose(f);
-        vs_secure_zero(mk, sizeof(mk));
+        local_secure_zero(mk, sizeof(mk));
         return 1;
     }
     fclose(f);
 
-    int plain_len;
-    if (mode == 1) {
-        plain_len = vs_unseal_vspk3(
-            mk, argv[2 + arg_off], argv[3 + arg_off], argv[4 + arg_off],
-            in_buf, (size_t)sz, out_buf, (size_t)sz
-        );
-    } else {
-        plain_len = vs_unseal_vspk2_for_asset(
-            mk, argv[2 + arg_off], argv[3 + arg_off], argv[4 + arg_off],
-            in_buf, (size_t)sz, out_buf, (size_t)sz
-        );
-    }
-    vs_secure_zero(mk, sizeof(mk));
-    if (plain_len < 0) {
-        vs_secure_zero(out_buf, (size_t)sz);
-        free(in_buf);
-        free(out_buf);
+    int n = (mode == 1)
+        ? vs_unseal_vspk3(mk, argv[2 + arg_off], argv[3 + arg_off], argv[4 + arg_off], blob, (size_t)sz, plain, (size_t)sz + 64U)
+        : vs_unseal_vspk2_for_asset(mk, argv[2 + arg_off], argv[3 + arg_off], argv[4 + arg_off], blob, (size_t)sz, plain, (size_t)sz + 64U);
+    local_secure_zero(mk, sizeof(mk));
+    free(blob);
+    if (n < 0) {
+        local_secure_zero(plain, (size_t)sz + 64U);
+        free(plain);
         return 2;
     }
-
-    if (plain_len > 0) {
-        fwrite(out_buf, 1, (size_t)plain_len, stdout);
-    }
-    vs_secure_zero(out_buf, (size_t)sz);
-    free(in_buf);
-    free(out_buf);
+    fwrite(plain, 1, (size_t)n, stdout);
+    local_secure_zero(plain, (size_t)sz + 64U);
+    free(plain);
     return 0;
 }

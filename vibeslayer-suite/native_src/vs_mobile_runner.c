@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "vs_crypto_core.h"
+#include "vs_util.h"
 
 typedef int (*vs_mobile_harden_fn)(void);
 typedef int (*vs_mobile_unseal_fn)(

@@ -644,7 +644,7 @@ test("v2 observe mode, onDecision audit hook, and reusable Node/Fetch middleware
   const decisions = [];
   const secret = crypto.randomBytes(32);
   const policy = definePolicy({
-    version: "2.0.0",
+    version: "2.1.0",
     enabled: true,
     antiStealth: "observe",
     signingSecret: secret,

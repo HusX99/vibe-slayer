@@ -1,7 +1,26 @@
 # Changelog
 
 All notable changes to **VibeSlayer** are documented in this file.
-This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **MIT License**.
+This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
+
+## [2.1.0] - 2026-12-10
+
+### Added
+- **Single-source-of-truth `vs-ffi` crate (`crates/vs-ffi`):** Exports audited `ring`-backed `vs-vault` and `vs-crypto` routines over a hardened C ABI (`libvibeslayer.so`, `libvibeslayer.a`, `libvibeslayer.dylib`, `vibeslayer.dll`), including 64-bit streaming `VSPK3 v2` file & callback seal/unseal (`AES-256-GCM` & `ChaCha20-Poly1305`), length-bearing metadata variants (`*_bytes`), and `ring` SHA-256/HKDF/ChaCha20-Poly1305 primitives.
+- **`audit-ux` CLI subcommand & VibeSlayer AI Skill (`skills/vibe-slayer`):** Checks silent human UX, cross-page session continuity, tablet/mobile hero WCAG contrast, and social in-app browser compatibility, paired with a deterministic advisor skill and self-test suite.
+
+### Changed
+- **Eliminated duplicated hand-rolled cryptography across C, Go, and WebAssembly:**
+  - Deleted custom C99 cryptography (`vibeslayer-native-core/sdk_c/vibeslayer.c` and `vibeslayer-suite/native_src/vs_crypto_core.h`); all C, desktop enclave, mobile JNI, and native ELF kits now link directly to Rust `vs-ffi` (`ring`).
+  - Migrated the Go SDK (`vibeslayer-native-core/sdk_go/`) to delegate all `VSPK2`, `VSPK3 v1`, `VSPK3 v2` STREAM, and AEAD operations to `vs-ffi` (`libvibeslayer.a`) via `cgo` with panic-safe callback bridges.
+  - Replaced custom lookup-table AES-256-GCM in `crates/vs-web-wasm` with audited constant-time RustCrypto `aes-gcm` + unified `zeroize` feature clearing (`aes`, `ctr`, `ghash`, `polyval`, `cipher`).
+- Switched repository, manifests, crates, npm packages, and packaging metadata to **Apache License 2.0** (removing non-permissive license allowances from `deny.toml` and bundling `LICENSE` in `vibeslayer-suite` and `vibeslayer-policy-kit`).
+- Simplified `README.md` and technical documentation across `docs/`.
+
+### Security
+- Hardened `vs-ffi` file I/O (`O_NOFOLLOW | O_NONBLOCK`, regular-file check, Windows `share_mode(0)`, bounded sibling temp files, RAII staging cleanup), variadic `libc::prctl`, aliasing-safe in-place primitive helpers, and pipe-delimiter rejection in `unseal_vspk2`.
+- Hardened native desktop enclave (`_IONBF` stdin, immediate `secret_page` wipe/unmap before IPC loop, strict `strtol` parsing), mobile JNI (`-Wl,--exclude-libs,ALL` reducing exported symbols to 2 JNI entrypoints), and removed forged Intel CET linker flags (`-z,ibt,-z,shstk`) on non-CET Rust archives.
+- Added deterministic fuzz and invariant tests across Rust crates, `vibeslayer-suite`, and `vibeslayer-policy-kit`.
 
 ## [2.0.0] - 2026-12-09
 

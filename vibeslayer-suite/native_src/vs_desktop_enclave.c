@@ -3,12 +3,37 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #endif
+#include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "vs_crypto_core.h"
+#include "vs_util.h"
+#include "vibeslayer.h"
+
+static int only_trailing_space(const char *s) {
+    while (*s != '\0') {
+        if (!isspace((unsigned char)*s)) {
+            return 0;
+        }
+        s++;
+    }
+    return 1;
+}
+
+static void release_secret_page(uint8_t *secret_page, size_t alloc_len) {
+    if (!secret_page) return;
+    vs_secure_zero(secret_page, alloc_len);
+#ifdef __linux__
+    (void)munlock(secret_page, alloc_len);
+    munmap(secret_page, alloc_len);
+#else
+    free(secret_page);
+#endif
+}
 
 /*
  * Desktop Out-of-Process Native Enclave Sidecar (`vs_desktop_enclave` / `.exe`):
@@ -17,15 +42,18 @@
  * - Accepts boot frame on line 1:
  *     <keyHex32> <nonceHex12> <tagHex16> <aadStr> <cipherHex>
  *   Unseals the enclave pricing config in protected memory, extracts `enterpriseUnitUsd`,
- *   and responds to IPC requests `<op> <seats>` without ever emitting `masterSalt`.
+ *   immediately wipes and unmaps the decrypted config (including `masterSalt`), and responds
+ *   to IPC requests `<op> <seats>`.
  */
 int main(void) {
+    /* Prevent libc stdio from holding raw hex boot keys in an un-mlock'd heap buffer. */
+    setvbuf(stdin, NULL, _IONBF, 0);
+
     int dumpable = -1;
 #ifdef __linux__
-    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
-#else
-    dumpable = 0;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) {
+        dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    }
 #endif
 
     char line[16384];
@@ -33,8 +61,17 @@ int main(void) {
         vs_secure_zero(line, sizeof(line));
         return 1;
     }
+    size_t boot_len = strlen(line);
+    if (boot_len == 0U || (boot_len == sizeof(line) - 1U && line[boot_len - 1U] != '\n')) {
+        vs_secure_zero(line, sizeof(line));
+        printf("{\"ok\":false,\"code\":\"BAD_BOOT_FRAME\"}\n");
+        fflush(stdout);
+        return 2;
+    }
     char key_hex[128], nonce_hex[64], tag_hex[64], aad[256], ct_hex[8192];
-    if (sscanf(line, "%127s %63s %63s %255s %8191s", key_hex, nonce_hex, tag_hex, aad, ct_hex) != 5) {
+    int consumed = 0;
+    if (sscanf(line, "%127s %63s %63s %255s %8191s%n", key_hex, nonce_hex, tag_hex, aad, ct_hex, &consumed) != 5 ||
+        !only_trailing_space(line + consumed)) {
         vs_secure_zero(line, sizeof(line));
         vs_secure_zero(key_hex, sizeof(key_hex));
         vs_secure_zero(nonce_hex, sizeof(nonce_hex));
@@ -130,38 +167,66 @@ int main(void) {
     free(ct);
 
     if (rc != 0) {
-        vs_secure_zero(secret_page, alloc_len);
-#ifdef __linux__
-        (void)munlock(secret_page, alloc_len);
-        munmap(secret_page, alloc_len);
-#else
-        free(secret_page);
-#endif
+        release_secret_page(secret_page, alloc_len);
         printf("{\"ok\":false,\"code\":\"ENCLAVE_AEAD_AUTH_FAILED\"}\n");
         fflush(stdout);
         return 3;
     }
     secret_page[ct_len] = '\0';
 
-    /* Parse enterpriseUnitUsd integer inside enclave memory; never emit masterSalt */
-    int unit_usd = 0;
+    /* Parse positive enterpriseUnitUsd inside protected memory, then wipe & unmap immediately */
+    int64_t unit_usd = 0;
     const char *p = strstr((const char *)secret_page, "\"enterpriseUnitUsd\":");
     if (p) {
-        unit_usd = atoi(p + strlen("\"enterpriseUnitUsd\":"));
+        const char *num = p + strlen("\"enterpriseUnitUsd\":");
+        while (*num == ' ' || *num == '\t') num++;
+        errno = 0;
+        char *endptr = NULL;
+        long parsed = strtol(num, &endptr, 10);
+        if (errno == 0 && endptr != num && parsed > 0L && parsed <= 1000000000L) {
+            unit_usd = (int64_t)parsed;
+        }
+    }
+    release_secret_page(secret_page, alloc_len);
+    secret_page = NULL;
+
+    if (unit_usd <= 0) {
+        printf("{\"ok\":false,\"code\":\"BAD_ENCLAVE_CONFIG\"}\n");
+        fflush(stdout);
+        return 3;
     }
 
     printf("{\"ok\":true,\"ready\":true,\"enclaveDumpable\":%d}\n", dumpable);
     fflush(stdout);
 
     while (fgets(line, sizeof(line), stdin)) {
+        size_t ipc_len = strlen(line);
+        if (ipc_len == sizeof(line) - 1U && line[ipc_len - 1U] != '\n') {
+            int ch;
+            while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+            }
+            printf("{\"ok\":false,\"code\":\"BAD_IPC_FRAME\"}\n");
+            fflush(stdout);
+            continue;
+        }
+
         char op[128];
-        int seats = 0;
-        if (strncmp(line, "SHUTDOWN", 8) == 0) {
+        char seats_str[32];
+        int ipc_consumed = 0;
+        if (sscanf(line, "%127s", op) == 1 && strcmp(op, "SHUTDOWN") == 0) {
             break;
         }
-        if (sscanf(line, "%127s %d", op, &seats) == 2) {
-            if (strcmp(op, "compute-license-quote") == 0 && seats >= 1 && seats <= 100000) {
-                int64_t total = (int64_t)seats * (int64_t)unit_usd;
+
+        if (sscanf(line, "%127s %31s%n", op, seats_str, &ipc_consumed) == 2 &&
+            only_trailing_space(line + ipc_consumed)) {
+            errno = 0;
+            char *endptr = NULL;
+            long seats_val = strtol(seats_str, &endptr, 10);
+            if (errno != 0 || endptr == seats_str || *endptr != '\0') {
+                printf("{\"ok\":false,\"code\":\"BAD_IPC_FRAME\"}\n");
+            } else if (strcmp(op, "compute-license-quote") == 0 &&
+                       seats_val >= 1L && seats_val <= 100000L) {
+                int64_t total = (int64_t)seats_val * unit_usd;
                 printf("{\"ok\":true,\"totalUsd\":%" PRId64 ",\"enclaveDumpable\":%d}\n", total, dumpable);
             } else {
                 printf("{\"ok\":false,\"code\":\"UNSUPPORTED_IPC_OP\"}\n");
@@ -174,12 +239,5 @@ int main(void) {
     }
 
     vs_secure_zero(line, sizeof(line));
-    vs_secure_zero(secret_page, alloc_len);
-#ifdef __linux__
-    (void)munlock(secret_page, alloc_len);
-    munmap(secret_page, alloc_len);
-#else
-    free(secret_page);
-#endif
     return 0;
 }

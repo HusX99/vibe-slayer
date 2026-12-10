@@ -89,6 +89,13 @@ jobs:
           command: check
           command-arguments: advisories bans licenses sources
 
+      - name: Run cargo-deny on standalone vs-web-wasm crate
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: crates/vs-web-wasm/Cargo.toml
+          command: check
+          command-arguments: advisories bans licenses sources
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -105,6 +112,7 @@ jobs:
           export PATH="$RUNNER_TEMP/cargo-audit:$PATH"
           cargo audit --version
           cargo audit
+          cargo audit -f crates/vs-web-wasm/Cargo.lock
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -138,6 +146,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+
+      - name: Build Rust vs-ffi for Go cgo vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vibeslayer-native-core/bin
+          cargo build --locked --release -p vs-ffi
+          cp target/release/libvibeslayer.a target/release/libvibeslayer.so vibeslayer-native-core/bin/
 
       - name: Run go vet on Go SDK
         working-directory: vibeslayer-native-core/sdk_go

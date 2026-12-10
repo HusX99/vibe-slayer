@@ -975,6 +975,26 @@ pub fn unseal_vspk2(
     expected_context: &str,
     blob: &[u8],
 ) -> Result<Vec<u8>, VaultError> {
+    unseal_vspk2_bounded(
+        master_key,
+        expected_domain,
+        expected_asset_id,
+        expected_context,
+        blob,
+        usize::MAX,
+    )
+}
+
+/// Bounded variant of [`unseal_vspk2`] that rejects payloads exceeding `max_plain_len`
+/// before staging ciphertext for AEAD decryption.
+pub fn unseal_vspk2_bounded(
+    master_key: &SecretKey32,
+    expected_domain: &str,
+    expected_asset_id: Option<&str>,
+    expected_context: &str,
+    blob: &[u8],
+    max_plain_len: usize,
+) -> Result<Vec<u8>, VaultError> {
     if blob.len() < 40 || &blob[0..5] != MAGIC_VSPK2 || blob[5] != 1 {
         return Err(VaultError::AuthenticationFailed);
     }
@@ -985,7 +1005,7 @@ pub fn unseal_vspk2(
         return Err(VaultError::AuthenticationFailed);
     }
     let hdr_end = 40 + dlen + alen + clen;
-    if blob.len() < hdr_end {
+    if blob.len() < hdr_end || blob.len() - hdr_end > max_plain_len {
         return Err(VaultError::AuthenticationFailed);
     }
     let dom = std::str::from_utf8(&blob[40..40 + dlen])
@@ -999,6 +1019,9 @@ pub fn unseal_vspk2(
         || dom.contains('\0')
         || aid.contains('\0')
         || ctx.contains('\0')
+        || dom.contains('|')
+        || aid.contains('|')
+        || ctx.contains('|')
         || expected_asset_id.is_some_and(|want| want != aid)
     {
         return Err(VaultError::AuthenticationFailed);
@@ -1111,11 +1134,55 @@ mod tests {
         let s2 = pack_vspk2(&mk, "backend", "cfg", "prod", msg).unwrap();
         assert_eq!(unseal_vspk2(&mk, "backend", Some("cfg"), "prod", &s2).unwrap(), msg);
         assert!(unseal_vspk2(&mk, "backend", Some("other"), "prod", &s2).is_err());
-        // VSPK2 rejects pipe delimiter to prevent AAD collision across (domain, asset_id, context)
+        // VSPK2 rejects pipe delimiter on both pack and unseal (even when decoded header matches expected values)
         assert!(matches!(
             pack_vspk2(&mk, "a|b", "b", "c", msg),
             Err(VaultError::InvalidMetadata)
         ));
+        let build_raw_vspk2 = |d: &str, a: &str, c: &str| -> Vec<u8> {
+            let info = format!("VSPK2_V1|{d}|{a}|{c}");
+            let key = hkdf_sha256_32(mk.as_bytes(), a.as_bytes(), info.as_bytes()).unwrap();
+            let nonce = [0x11u8; 12];
+            let ct_tag = vs_crypto::aead_seal(
+                AeadAlg::ChaCha20Poly1305,
+                key.as_bytes(),
+                &nonce,
+                info.as_bytes(),
+                msg,
+            )
+            .unwrap();
+            let (ct, tag) = ct_tag.split_at(ct_tag.len() - 16);
+            let mut out = Vec::new();
+            out.extend_from_slice(MAGIC_VSPK2);
+            out.push(1u8);
+            out.extend_from_slice(&(d.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(a.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(d.as_bytes());
+            out.extend_from_slice(a.as_bytes());
+            out.extend_from_slice(c.as_bytes());
+            out.extend_from_slice(ct);
+            out
+        };
+        let ctrl = build_raw_vspk2("dom", "aid", "ctx");
+        assert_eq!(unseal_vspk2(&mk, "dom", Some("aid"), "ctx", &ctrl).unwrap(), msg);
+        assert!(matches!(
+            unseal_vspk2_bounded(&mk, "dom", Some("aid"), "ctx", &ctrl, msg.len() - 1),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert_eq!(
+            unseal_vspk2_bounded(&mk, "dom", Some("aid"), "ctx", &ctrl, msg.len()).unwrap(),
+            msg
+        );
+        for (d, a, c) in [("d|1", "aid", "ctx"), ("dom", "a|1", "ctx"), ("dom", "aid", "c|1")] {
+            let piped = build_raw_vspk2(d, a, c);
+            assert!(matches!(
+                unseal_vspk2(&mk, d, Some(a), c, &piped),
+                Err(VaultError::AuthenticationFailed)
+            ));
+        }
     }
 
     #[test]

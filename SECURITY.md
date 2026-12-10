@@ -2,17 +2,16 @@
 
 [Back to README](README.md)
 
-This page explains how VibeSlayer (`v2.0.0`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
+This page explains how VibeSlayer (`v2.1.0`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
 
 ## How cryptography is built
 
-- **Rust workspace crates:** All 7 workspace crates forbid `unsafe` Rust and use [`ring`](https://github.com/briansmith/ring) (BoringSSL assembly) for encryption, key exchange, hashing, and random numbers. Keys are cleared from memory on drop, and file writes stage to a `0600` temporary file before replacing the destination.
-- **Node.js and Go:** Node.js packages use Node's built-in OpenSSL and WebCrypto APIs. The Go SDK's `VSPK3 v2` vault path uses Go's standard `crypto/aes`, `crypto/cipher`, `crypto/hmac`, and `crypto/sha256` packages.
-- **C library, WASM vault, and legacy paths:** The C99 shared library (`libvibeslayer.so`), the standalone browser WASM crate (`crates/vs-web-wasm`, which uses minimal `unsafe` for WASM memory allocation), the C reference templates under `vibeslayer-suite/native_src/`, and Go's legacy `VSPK2`/`VSPK3 v1` path use custom in-tree implementations.
+- **Rust core & C ABI (`vs-ffi`):** All 7 core workspace crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vs-nl`, and the CLI) forbid `unsafe` Rust and use [`ring`](https://github.com/briansmith/ring) (BoringSSL assembly) for encryption, key exchange, hashing, and random numbers. Keys are cleared from memory on drop, and file writes stage to a `0600` temporary file before replacing the destination. A thin C ABI shim crate (`crates/vs-ffi`, building `libvibeslayer`) exposes those same `ring`-backed routines to C/C++, Go (`cgo`), and the native desktop/mobile/ELF reference kits.
+- **Node.js and browser WASM:** Node.js packages use Node's built-in OpenSSL and WebCrypto APIs. The standalone browser WebAssembly key vault (`crates/vs-web-wasm`, using minimal `unsafe` for WASM memory allocation) uses constant-time RustCrypto `aes-gcm` with `zeroize` key clearing on drop.
 - **Server limits:** The built-in HTTP server (`vs-server`) enforces request body size limits (`16 KiB` JSON, `4 MiB` image uploads), 20-second timeouts, render concurrency limits, image decompression caps (`2048x2048` / `32 MiB`), scoped bearer tokens with replay checks, and trusted-proxy IP ranges (CIDR).
 
 > [!NOTE]
-> **Audit status:** While the underlying primitives in Rust (`ring`), Node.js, and Go stdlib are widely audited, VibeSlayer's higher-level file formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`), C99 library, WASM vault, and servers have not had a formal third-party security audit. Evaluate this before regulated or high-assurance deployments.
+> **Audit status:** While the underlying primitives in Rust (`ring`, RustCrypto `aes-gcm`) and Node.js OpenSSL/WebCrypto are widely audited, VibeSlayer's higher-level file formats (`VSPK3 v2`, `.vsweb v2`, `VSR2`), C ABI shim (`vs-ffi`), Go bindings, WASM vault, and servers have not had a formal third-party security audit. Evaluate this before regulated or high-assurance deployments.
 
 ## What is in scope
 

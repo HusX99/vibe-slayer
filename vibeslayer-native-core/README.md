@@ -1,4 +1,4 @@
-# `vibeslayer-native-core` (`v2.0.0`)
+# `vibeslayer-native-core` (`v2.1.0`)
 
 [Back to README](../README.md) | [Native Binaries & SDKs](../docs/native-binaries-and-sdks.md) | [Security Policy](../SECURITY.md)
 
@@ -7,15 +7,15 @@ The native core pairs the standalone **Rust CLI** (`vibe-slayer`) with compatibl
 ## Build outputs
 
 - `target/release/vibe-slayer` (and `bin/vibe-slayer` via `make`): standalone CLI supporting `demo`, `vault`, `website`, `serve`, `token`, `scan`, `audit-ux`, `serve-3d`, `trace-3d`, `explain`, and `ask`.
-- `bin/libvibeslayer.so` (or `.dll`/`.dylib`): C99 shared library for C, C++, and FFI callers.
+- `bin/libvibeslayer.so` / `bin/libvibeslayer.a` (or `bin/vibeslayer.dll` + `bin/win64/libvibeslayer.a` via `make windows`): single-source Rust `vs-ffi` library for C, C++, and Go `cgo` callers.
 
 ## SDK support
 
 | SDK | Path | Supported `VSPK3 v2` operations | Crypto backend |
 | :--- | :--- | :--- | :--- |
 | **Rust** | `crates/vs-vault`, `rust_core/` | Seal, unseal, inspect, random access (`AES-256-GCM` & `ChaCha20-Poly1305`) | `ring` (BoringSSL) |
-| **Go** | `sdk_go/vibeslayer.go` | Seal & unseal (`AES-256-GCM`) + legacy `VSPK2`/`VSPK3 v1` | Go stdlib `crypto/*` (v2); in-tree (legacy v1) |
-| **C99** | `sdk_c/vibeslayer.c` | Unseal (`ChaCha20-Poly1305`) + legacy `VSPK2`/`VSPK3 v1` | In-tree C99 (`vs_crypto_core.h`) |
+| **C ABI (`vs-ffi`)** | `crates/vs-ffi`, `sdk_c/vibeslayer.h` | Seal & unseal (`AES-256-GCM` & `ChaCha20-Poly1305`) + legacy `VSPK2`/`VSPK3 v1` | Single Rust `vs-vault` + `ring` core |
+| **Go (`cgo`)** | `sdk_go/vibeslayer.go` | Streaming seal & unseal (`AES-256-GCM`) + legacy `VSPK2`/`VSPK3 v1` | Single Rust `vs-ffi` + `ring` core |
 
 ## Build and test
 
@@ -33,7 +33,7 @@ cargo test --locked --workspace --release
 
 # Cross-language vault compatibility tests (Rust <-> Go <-> C99)
 node --test vibeslayer-native-core/tests/test_v2_polyglot.js
-(cd vibeslayer-native-core/sdk_go && go test -v ./...)
+(cd vibeslayer-native-core/sdk_go && go test -a -count=1 -v ./...)
 ```
 
 ## License

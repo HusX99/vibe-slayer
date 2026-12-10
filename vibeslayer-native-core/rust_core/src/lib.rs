@@ -1,4 +1,4 @@
-//! `vibeslayer-core` (`v2.0.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
+//! `vibeslayer-core` (`v2.1.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
 //!
 //! All core capabilities live in standalone, reusable workspace crates:
 //! - [`vs_crypto`]: Audited `ring` (BoringSSL) P-256 ECDH, AES-256-GCM, ChaCha20-Poly1305, HKDF,
