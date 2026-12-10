@@ -80,4 +80,4 @@ Archived baseline measurements in [`benchmarks/results.json`](../benchmarks/resu
 
 ## 5. Honest security boundary
 
-No client-side tool can make JavaScript or local pixels mathematically unreadable to an attacker who owns the device and inspects memory during an authorized session. VibeSlayer stops static ripping, CDN scraping, and unauthenticated extraction, keeps truly sensitive formulas and 3D geometry on your server, and embeds watermarks so authorized leaks can still be traced.
+No client-side tool can make JavaScript, native binaries, or local pixels mathematically unreadable to an attacker who owns the device and holds a valid lease key during an authorized session (for example, the native kit's live `PF_X` code hash stops binary patching and breakpoint injection, not offline decryption by someone who already has the unmodified binary and lease key). VibeSlayer stops static ripping, CDN scraping, and unauthenticated extraction, keeps truly sensitive formulas and 3D geometry on your server, and embeds watermarks so authorized leaks can still be traced.

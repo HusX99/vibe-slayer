@@ -25,6 +25,10 @@
 #include <unistd.h>
 #else
 #include <windows.h>
+#include <bcrypt.h>
+#if defined(_MSC_VER) || defined(__clang__)
+#pragma comment(lib, "bcrypt.lib")
+#endif
 #endif
 #include <limits.h>
 #include <stdio.h>
@@ -55,12 +59,31 @@ static void vs_store64_be(uint8_t out[8], uint64_t v) {
 }
 
 static uint8_t vs_ct_diff32(const uint8_t a[32], const uint8_t b[32]) {
-    uint8_t d = 0U;
+    volatile uint8_t d = 0U;
     for (size_t i = 0U; i < 32U; i++) {
-        d |= (uint8_t)(a[i] ^ b[i]);
+        d = (uint8_t)(d | (uint8_t)(a[i] ^ b[i]));
     }
-    return d;
+    uint8_t res = d;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(res));
+#endif
+    return res;
 }
+
+#if defined(_WIN32)
+static wchar_t *vs_utf8_to_wide_alloc(const char *utf8) {
+    if (!utf8) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, w, need) != need) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+#endif
 
 static size_t vs_fread_full(FILE *f, uint8_t *buf, size_t want) {
     size_t got = 0U;
@@ -132,7 +155,10 @@ static int vs_unseal_vspk2_internal(
     const uint8_t *ctx_ptr = aid_ptr + alen;
     if (memchr(dom_ptr, '\0', dlen) != NULL ||
         memchr(aid_ptr, '\0', alen) != NULL ||
-        memchr(ctx_ptr, '\0', clen) != NULL) {
+        memchr(ctx_ptr, '\0', clen) != NULL ||
+        memchr(dom_ptr, '|', dlen) != NULL ||
+        memchr(aid_ptr, '|', alen) != NULL ||
+        memchr(ctx_ptr, '|', clen) != NULL) {
         return VS_ERR_AUTH;
     }
 
@@ -373,7 +399,13 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
         return VS_ERR_AUTH;
     }
 
+#if !defined(_WIN32)
     FILE *fin = fopen(in_path, "rb");
+#else
+    wchar_t *in_w = vs_utf8_to_wide_alloc(in_path);
+    FILE *fin = in_w ? _wfopen(in_w, L"rb") : NULL;
+    free(in_w);
+#endif
     if (!fin) {
         return VS_ERR_AUTH;
     }
@@ -452,6 +484,7 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
     }
 
     /* Atomic 0600 sibling temp file (no process-global umask race) — never truncates out_path on auth failure. */
+#if !defined(_WIN32)
     size_t out_len = strlen(out_path);
     char *tmp_path = (char *)malloc(out_len + 48U);
     if (!tmp_path) {
@@ -465,7 +498,6 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
         fclose(fin);
         return VS_ERR_AUTH;
     }
-#if !defined(_WIN32)
     snprintf(tmp_path, out_len + 48U, "%s.vstmpXXXXXX", out_path);
     int out_fd = mkstemp(tmp_path);
     if (out_fd >= 0 && fchmod(out_fd, (mode_t)0600) != 0) {
@@ -486,12 +518,32 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
         return VS_ERR_AUTH;
     }
 #else
+    wchar_t *out_w = vs_utf8_to_wide_alloc(out_path);
+    size_t out_wlen = out_w ? wcslen(out_w) : 0U;
+    wchar_t *tmp_w = out_w ? (wchar_t *)malloc((out_wlen + 64U) * sizeof(wchar_t)) : NULL;
+    if (!out_w || !tmp_w) {
+        free(out_w);
+        free(tmp_w);
+        vs_secure_zero(enc_key, sizeof(enc_key));
+        vs_secure_zero(cmt_key, sizeof(cmt_key));
+        vs_secure_zero(expected_hdr, sizeof(expected_hdr));
+        vs_secure_zero(meta, meta_total);
+        free(meta);
+        free(window);
+        free(plain_buf);
+        fclose(fin);
+        return VS_ERR_AUTH;
+    }
     HANDLE out_h = INVALID_HANDLE_VALUE;
     for (unsigned attempt = 0U; attempt < 16U; attempt++) {
-        unsigned long long tick = (unsigned long long)GetTickCount64() ^ ((unsigned long long)attempt * 0x9E3779B97F4A7C15ULL);
-        snprintf(tmp_path, out_len + 48U, "%s.vstmp.%lu.%llx", out_path, (unsigned long)GetCurrentProcessId(), tick);
-        out_h = CreateFileA(
-            tmp_path,
+        uint64_t rnd = 0U;
+        if (BCryptGenRandom(NULL, (PUCHAR)&rnd, (ULONG)sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            break;
+        }
+        _snwprintf(tmp_w, out_wlen + 64U, L"%ls.vstmp.%lu.%016llx", out_w, (unsigned long)GetCurrentProcessId(), (unsigned long long)rnd);
+        tmp_w[out_wlen + 63U] = L'\0';
+        out_h = CreateFileW(
+            tmp_w,
             GENERIC_WRITE,
             0,
             NULL,
@@ -502,7 +554,8 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
         if (out_h != INVALID_HANDLE_VALUE) break;
     }
     if (out_h == INVALID_HANDLE_VALUE) {
-        free(tmp_path);
+        free(out_w);
+        free(tmp_w);
         vs_secure_zero(enc_key, sizeof(enc_key));
         vs_secure_zero(cmt_key, sizeof(cmt_key));
         vs_secure_zero(expected_hdr, sizeof(expected_hdr));
@@ -681,12 +734,13 @@ VS_API int64_t vs_unseal_vspk3_v2_chacha20_file(
     }
     if (!CloseHandle(out_h)) ok = 0;
     if (ok) {
-        if (!MoveFileExA(tmp_path, out_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = 0;
+        if (!MoveFileExW(tmp_w, out_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = 0;
     }
     if (!ok) {
-        DeleteFileA(tmp_path);
+        DeleteFileW(tmp_w);
     }
-    free(tmp_path);
+    free(tmp_w);
+    free(out_w);
 #endif
     vs_secure_zero(enc_key, sizeof(enc_key));
     vs_secure_zero(cmt_key, sizeof(cmt_key));

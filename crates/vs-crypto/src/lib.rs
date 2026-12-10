@@ -5,8 +5,8 @@
 //!
 //! Key security guarantees:
 //! - Delegates all cryptographic primitives to `ring` (no in-tree cipher or curve code).
-//! - Ephemeral per-session keys + strictly monotonic 64-bit counter nonces (`SessionAead`)
-//!   eliminating NIST SP 800-38D random-IV exhaustion under static keys.
+//! - Ephemeral per-session keys + strictly monotonic 32-bit counter nonces (`SessionAead`)
+//!   (latched at `2^31 - 1`), eliminating NIST SP 800-38D random-IV exhaustion under static keys.
 //! - Constant-time tag & token comparisons with unified opaque authentication errors.
 
 #![forbid(unsafe_code)]
@@ -515,7 +515,7 @@ pub fn verify_session_grant(
     let claims: SessionGrantClaims =
         serde_json::from_slice(&payload_raw).map_err(|_| CryptoError::AuthenticationFailed)?;
     let now = now_secs.unwrap_or_else(now_unix_secs);
-    if claims.exp <= now || claims.iat > now.saturating_add(60) {
+    if claims.exp <= now || claims.exp <= claims.iat || claims.iat > now.saturating_add(60) {
         return Err(CryptoError::TokenExpired);
     }
     if let Some(aud) = expected_aud {

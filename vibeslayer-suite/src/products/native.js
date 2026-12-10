@@ -10,8 +10,11 @@ const { getLinuxCompilerFlags } = require("../../scripts/build-native.js");
 const TEMPLATE_C = path.resolve(__dirname, "../../native_src/vs_native_template.c");
 
 function parseElf64Layout(elfBuf) {
-  if (elfBuf.subarray(0, 4).toString("hex") !== "7f454c46") {
+  if (!Buffer.isBuffer(elfBuf) || elfBuf.length < 64 || elfBuf.subarray(0, 4).toString("hex") !== "7f454c46") {
     throw vsError("NOT_ELF64", "Invalid ELF magic");
+  }
+  if (elfBuf[4] !== 2 || elfBuf[5] !== 1) {
+    throw vsError("NOT_ELF64", "Expected 64-bit little-endian ELF");
   }
   const ePhoff = Number(elfBuf.readBigUInt64LE(32));
   const eShoff = Number(elfBuf.readBigUInt64LE(40));
@@ -20,6 +23,19 @@ function parseElf64Layout(elfBuf) {
   const eShentsize = elfBuf.readUInt16LE(58);
   const eShnum = elfBuf.readUInt16LE(60);
   const eShstrndx = elfBuf.readUInt16LE(62);
+
+  if (
+    ePhentsize < 56 ||
+    eShentsize < 64 ||
+    eShnum === 0 ||
+    eShstrndx >= eShnum ||
+    !Number.isSafeInteger(ePhoff) ||
+    !Number.isSafeInteger(eShoff) ||
+    ePhoff + ePhnum * ePhentsize > elfBuf.length ||
+    eShoff + eShnum * eShentsize > elfBuf.length
+  ) {
+    throw vsError("MALFORMED_ELF64", "ELF64 header table offsets exceed file bounds");
+  }
 
   // Hash all PT_LOAD (p_type=1) executable (PF_X=1) segments exactly as compute_live_rx_sha256 does in RAM!
   const sha = crypto.createHash("sha256");
@@ -31,6 +47,9 @@ function parseElf64Layout(elfBuf) {
     const pOffset = Number(elfBuf.readBigUInt64LE(off + 8));
     const pFilesz = Number(elfBuf.readBigUInt64LE(off + 32));
     if (pType === 1 && (pFlags & 1) !== 0) {
+      if (!Number.isSafeInteger(pOffset) || !Number.isSafeInteger(pFilesz) || pOffset + pFilesz > elfBuf.length) {
+        throw vsError("MALFORMED_ELF64", "Executable PT_LOAD segment exceeds file bounds");
+      }
       sha.update(elfBuf.subarray(pOffset, pOffset + pFilesz));
       rxFound = true;
     }
@@ -39,9 +58,13 @@ function parseElf64Layout(elfBuf) {
 
   const shStrOff = Number(elfBuf.readBigUInt64LE(eShoff + eShstrndx * eShentsize + 24));
   const shStrSize = Number(elfBuf.readBigUInt64LE(eShoff + eShstrndx * eShentsize + 32));
+  if (!Number.isSafeInteger(shStrOff) || !Number.isSafeInteger(shStrSize) || shStrOff + shStrSize > elfBuf.length) {
+    throw vsError("MALFORMED_ELF64", "Section string table exceeds file bounds");
+  }
   const strTab = elfBuf.subarray(shStrOff, shStrOff + shStrSize);
 
   let vsblobOffset = -1;
+  let vsblobSize = 0;
   let textOffset = -1;
   let textAddr = 0;
   let textSize = 0;
@@ -54,6 +77,7 @@ function parseElf64Layout(elfBuf) {
   for (let i = 0; i < eShnum; i++) {
     const soff = eShoff + i * eShentsize;
     const nameIdx = elfBuf.readUInt32LE(soff);
+    if (nameIdx >= strTab.length) continue;
     let end = nameIdx;
     while (end < strTab.length && strTab[end] !== 0) end++;
     const name = strTab.subarray(nameIdx, end).toString("ascii");
@@ -63,27 +87,35 @@ function parseElf64Layout(elfBuf) {
     const size = Number(elfBuf.readBigUInt64LE(soff + 32));
     const shLink = elfBuf.readUInt32LE(soff + 40);
     const shEntSize = Number(elfBuf.readBigUInt64LE(soff + 56));
-    if (name === ".vsblob") vsblobOffset = fileOff;
+    if (name === ".vsblob") {
+      vsblobOffset = fileOff;
+      vsblobSize = size;
+    }
     if (name === ".text") {
       textOffset = fileOff;
       textAddr = shAddr;
       textSize = size;
     }
-    if (shType === 2 && name === ".symtab") {
+    if (shType === 2 && name === ".symtab" && shLink < eShnum) {
       symtabOffset = fileOff;
       symtabSize = size;
-      symtabEntSize = shEntSize || 24;
+      symtabEntSize = shEntSize >= 24 ? shEntSize : 24;
       const strSoff = eShoff + shLink * eShentsize;
       symStrOffset = Number(elfBuf.readBigUInt64LE(strSoff + 24));
       symStrSize = Number(elfBuf.readBigUInt64LE(strSoff + 32));
     }
   }
-  if (vsblobOffset < 0 || textOffset < 0) {
-    throw vsError("MISSING_ELF_SECTIONS", "Expected .vsblob and .text sections");
+  if (vsblobOffset < 0 || textOffset < 0 || vsblobOffset + vsblobSize > elfBuf.length || textOffset + textSize > elfBuf.length) {
+    throw vsError("MISSING_ELF_SECTIONS", "Expected in-bounds .vsblob and .text sections");
   }
 
   let patchableTextFileOffset = textOffset + Math.floor(textSize / 2);
-  if (symtabOffset >= 0 && symStrOffset >= 0 && symStrOffset + symStrSize <= elfBuf.length) {
+  if (
+    symtabOffset >= 0 &&
+    symtabOffset + symtabSize <= elfBuf.length &&
+    symStrOffset >= 0 &&
+    symStrOffset + symStrSize <= elfBuf.length
+  ) {
     const symStr = elfBuf.subarray(symStrOffset, symStrOffset + symStrSize);
     for (let pos = 0; pos + symtabEntSize <= symtabSize; pos += symtabEntSize) {
       const off = symtabOffset + pos;
@@ -111,6 +143,23 @@ function parseElf64Layout(elfBuf) {
 }
 
 function buildProtectedElf({ authority, outDir, binaryName = "vs_protected_elf", assetId, plainPayload }) {
+  if (
+    typeof binaryName !== "string" ||
+    !/^[a-zA-Z0-9._-]+$/.test(binaryName) ||
+    binaryName === "." ||
+    binaryName === ".."
+  ) {
+    throw vsError("INVALID_BINARY_NAME", "binaryName must be a safe basename without path separators");
+  }
+  if (
+    typeof assetId !== "string" ||
+    assetId.length === 0 ||
+    Buffer.byteLength(assetId, "utf8") > 63 ||
+    assetId.includes("|") ||
+    assetId.includes("\0")
+  ) {
+    throw vsError("INVALID_ASSET_ID", "Native assetId must be 1..63 UTF-8 bytes without '|' or NUL");
+  }
   const plain = Buffer.isBuffer(plainPayload) ? plainPayload : Buffer.from(plainPayload);
   if (plain.length === 0 || plain.length > 4096) {
     throw vsError("PAYLOAD_BOUNDS", "Native embedded payload must be 1..4096 bytes");
@@ -131,7 +180,7 @@ function buildProtectedElf({ authority, outDir, binaryName = "vs_protected_elf",
   const elfBuf = fs.readFileSync(elfPath);
   const layout = parseElf64Layout(elfBuf);
 
-  const leaseRootKey = authority.deriveAssetKey("native", assetId, "");
+  const leaseRootKey = authority.deriveAssetKey("native", assetId, layout.rxSha256Hex);
   const infoStr = `VS_NATIVE_ELF_V1|${assetId}|${layout.rxSha256Hex}`;
   const contentKey = Buffer.from(
     crypto.hkdfSync("sha256", leaseRootKey, Buffer.from(assetId, "utf8"), Buffer.from(infoStr, "utf8"), 32)
@@ -151,7 +200,8 @@ function buildProtectedElf({ authority, outDir, binaryName = "vs_protected_elf",
   blobBuf.writeUInt32LE(ct.length, 8);
   nonce.copy(blobBuf, 12);
   tag.copy(blobBuf, 24);
-  Buffer.from(assetId, "utf8").copy(blobBuf, 40, 0, Math.min(63, assetId.length));
+  const assetIdBuf = Buffer.from(assetId, "utf8");
+  assetIdBuf.copy(blobBuf, 40, 0, Math.min(63, assetIdBuf.length));
   ct.copy(blobBuf, 104);
   blobBuf.copy(elfBuf, layout.vsblobOffset);
 
@@ -183,7 +233,7 @@ function issueNativeLease({
   if (!/^[a-f0-9]{64}$/.test(textSectionSha256Hex)) {
     throw vsError("BAD_TEXT_HASH", "64-hex RX segment SHA-256 required");
   }
-  const leaseRootKey = authority.deriveAssetKey("native", assetId, "");
+  const leaseRootKey = authority.deriveAssetKey("native", assetId, textSectionSha256Hex);
   try {
     return leaseRootKey.toString("hex");
   } finally {

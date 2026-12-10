@@ -111,6 +111,26 @@ function osFamilyFromStr(val) {
   return null;
 }
 
+function minScoreForAttestFlags(f) {
+  let min = 0;
+  if (f & 1) min += 2;
+  if (f & 2) min += 2;
+  if (f & 4) min += 2;
+  if (f & 8) min += 2;
+  if (f & 16) min += 2;
+  if (f & 32) min += 1;
+  return min;
+}
+
+function ctEqualHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 async function sha256HexClient(text) {
   const bytes = UTF8_ENC.encode(text);
   const digest = await getSubtle().digest("SHA-256", bytes);
@@ -152,13 +172,14 @@ async function collectStealthAttestation({
     }
     if (m === "strict") {
       let cdpHit = false;
+      const orig = Error.prepareStackTrace;
       try {
-        const orig = Error.prepareStackTrace;
         Error.prepareStackTrace = () => { cdpHit = true; return ""; };
         console.debug(new Error());
+      } catch {} finally {
         if (orig === undefined) delete Error.prepareStackTrace;
         else Error.prepareStackTrace = orig;
-      } catch {}
+      }
       if (cdpHit) throw new Error("AUTOMATION_DENIED");
     }
 
@@ -251,6 +272,9 @@ async function collectStealthAttestation({
   if (s >= thresh) {
     throw new Error("STEALTH_BROWSER_DENIED");
   }
+  if (String(ticket).includes("|") || String(publicKey).includes("|") || plat.includes("|")) {
+    throw new Error("STEALTH_ATTEST_INVALID");
+  }
   const d = await sha256HexClient(`VS_ATTEST_V1|${ticket}|${publicKey}|${s}|${f}|${plat}`);
   return { s, f, p: plat, d };
 }
@@ -264,20 +288,20 @@ async function verifyStealthAttestation({
 } = {}) {
   const m = parseAntiStealthMode(mode);
   if (m === "off") return { ok: true };
-  const lower = {};
+  const lower = Object.create(null);
   for (const [k, v] of Object.entries(headers || {})) {
     lower[k.toLowerCase()] = String(v ?? "");
   }
   const ua = lower["user-agent"] || "";
   const chUa = lower["sec-ch-ua"] || "";
   const chPlat = lower["sec-ch-ua-platform"] || "";
+  const fUa = osFamilyFromStr(ua);
+  const fCh = osFamilyFromStr(chPlat);
 
   if (ua && chPlat) {
-    const fUa = osFamilyFromStr(ua);
-    const fCh = osFamilyFromStr(chPlat);
     if (fUa && fCh && fUa !== fCh) throw new Error("STEALTH_BROWSER_DENIED");
   }
-  if (m === "strict") {
+  if (m === "strict" || m === "balanced") {
     for (const hdr of [ua, chUa]) {
       const l = hdr.toLowerCase();
       for (const marker of ["headlesschrome", "playwright", "puppeteer", "phantomjs", "selenium", "webdriver"]) {
@@ -292,9 +316,11 @@ async function verifyStealthAttestation({
   if (
     typeof attest !== "object" ||
     !Number.isInteger(attest.s) || attest.s < 0 ||
-    !Number.isInteger(attest.f) || attest.f < 0 ||
-    typeof attest.p !== "string" ||
-    typeof attest.d !== "string" || attest.d.length !== 64
+    !Number.isInteger(attest.f) || attest.f < 0 || attest.f > 63 ||
+    attest.s < minScoreForAttestFlags(attest.f) ||
+    typeof attest.p !== "string" || attest.p.includes("|") ||
+    String(ticket).includes("|") || String(publicKey).includes("|") ||
+    typeof attest.d !== "string" || !/^[0-9a-f]{64}$/i.test(attest.d)
   ) {
     throw new Error("STEALTH_ATTEST_INVALID");
   }
@@ -302,15 +328,22 @@ async function verifyStealthAttestation({
     throw new Error("STEALTH_BROWSER_DENIED");
   }
   const expected = await sha256HexClient(`VS_ATTEST_V1|${ticket}|${publicKey}|${attest.s}|${attest.f}|${attest.p}`);
-  if (attest.d !== expected) {
+  if (!ctEqualHex(attest.d.toLowerCase(), expected)) {
     throw new Error("STEALTH_ATTEST_INVALID");
   }
   const fJs = osFamilyFromStr(attest.p);
+  if (m === "strict" && !fJs && (fUa === "win" || fUa === "mac" || fUa === "linux")) {
+    throw new Error("STEALTH_BROWSER_DENIED");
+  }
   if (fJs) {
-    const fUa = osFamilyFromStr(ua);
-    if (fUa && fUa !== "android" && fJs !== fUa) throw new Error("STEALTH_BROWSER_DENIED");
-    const fCh = osFamilyFromStr(chPlat);
-    if (fCh && fCh !== "android" && fJs !== fCh) throw new Error("STEALTH_BROWSER_DENIED");
+    if (fUa) {
+      const uaOk = fUa === "android" ? (fJs === "android" || fJs === "linux") : fJs === fUa;
+      if (!uaOk) throw new Error("STEALTH_BROWSER_DENIED");
+    }
+    if (fCh) {
+      const chOk = fCh === "android" ? (fJs === "android" || fJs === "linux") : fJs === fCh;
+      if (!chOk) throw new Error("STEALTH_BROWSER_DENIED");
+    }
   }
   return { ok: true, score: attest.s, flags: attest.f };
 }
@@ -337,7 +370,12 @@ function parseClientVspk(buf) {
   const iv = new Uint8Array(b.subarray(8, 20));
   const tag = new Uint8Array(b.subarray(20, 36));
   const hdrSlice = new Uint8Array(b.subarray(36, 36 + hdrLen));
-  const header = JSON.parse(UTF8_DEC.decode(hdrSlice));
+  let header;
+  try {
+    header = JSON.parse(UTF8_DEC.decode(hdrSlice));
+  } catch {
+    throw new Error("BAD_VSPK_HEADER");
+  }
   if (!header || typeof header !== "object" || Array.isArray(header)) {
     throw new Error("BAD_VSPK_HEADER");
   }
@@ -377,7 +415,12 @@ async function verifyGrantEd25519Client(grant, authorityPublicKeySpkiB64) {
   if (!valid) {
     throw new Error("BAD_GRANT_SIGNATURE");
   }
-  const claims = JSON.parse(UTF8_DEC.decode(base64UrlToBytes(bodyB64)));
+  let claims;
+  try {
+    claims = JSON.parse(UTF8_DEC.decode(base64UrlToBytes(bodyB64)));
+  } catch {
+    throw new Error("MALFORMED_GRANT_CLAIMS");
+  }
   if (
     !claims ||
     typeof claims !== "object" ||

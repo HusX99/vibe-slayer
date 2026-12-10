@@ -232,3 +232,75 @@ func TestParamStrMinMaxBoundsEnforcement(t *testing.T) {
 		t.Fatal("expected non-string value to fail with BAD_PARAM_TYPE")
 	}
 }
+
+// Standalone RFC 8439 §2.8.2 ChaCha20-Poly1305 KAT so `go test ./...` unconditionally exercises
+// the legacy in-tree ChaCha20-Poly1305 implementation even without Rust interop env vars.
+func TestLegacyChaCha20Poly1305Rfc8439Kat(t *testing.T) {
+	keyBytes, _ := hex.DecodeString("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+	nonceBytes, _ := hex.DecodeString("070000004041424344454647")
+	aad, _ := hex.DecodeString("50515253c0c1c2c3c4c5c6c7")
+	ct, _ := hex.DecodeString(
+		"d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
+			"3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
+			"92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
+			"3ff4def08e4b7a9de576d26586cec64b6116",
+	)
+	tag, _ := hex.DecodeString("1ae10b594f09e26a7e902ecbd0600691")
+	expectedPlain := "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+	var key [32]byte
+	var nonce [12]byte
+	copy(key[:], keyBytes)
+	copy(nonce[:], nonceBytes)
+
+	plain, err := chacha20Poly1305Open(key, nonce, aad, ct, tag)
+	if err != nil {
+		t.Fatalf("RFC 8439 §2.8.2 KAT open failed: %v", err)
+	}
+	if string(plain) != expectedPlain {
+		t.Fatalf("unexpected KAT plaintext: %q", string(plain))
+	}
+
+	// 1-bit flip in tag, ciphertext, and AAD must all fail
+	badTag := append([]byte(nil), tag...)
+	badTag[15] ^= 0x01
+	if _, err := chacha20Poly1305Open(key, nonce, aad, ct, badTag); err == nil {
+		t.Fatal("expected flipped tag to fail")
+	}
+	badCt := append([]byte(nil), ct...)
+	badCt[0] ^= 0x01
+	if _, err := chacha20Poly1305Open(key, nonce, aad, badCt, tag); err == nil {
+		t.Fatal("expected flipped ct to fail")
+	}
+	badAad := append([]byte(nil), aad...)
+	badAad[0] ^= 0x01
+	if _, err := chacha20Poly1305Open(key, nonce, badAad, ct, tag); err == nil {
+		t.Fatal("expected flipped aad to fail")
+	}
+}
+
+func TestVspk3V2ForbiddenGapAndTrailingBytesRejected(t *testing.T) {
+	var mk [32]byte
+	for i := range mk {
+		mk[i] = byte(i*11 + 5)
+	}
+	sealed, err := SealVspk3V2(mk, "weights", "gap-test", "prod", bytes.Repeat([]byte("X"), 70000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trailing byte must fail
+	withTrail := append(append([]byte(nil), sealed...), 0x00)
+	if _, err := UnsealVspk3V2(mk, "weights", "gap-test", "prod", withTrail); !errors.Is(err, ErrVaultAuthFailed) {
+		t.Fatalf("expected trailing byte to fail, got %v", err)
+	}
+	// Forbidden gap body sizes [66609..66655] after prefix must fail
+	for _, bodyLen := range []int{0, 63, 1071, 66609, 66630, 66655} {
+		truncLen := Vspk3V2PrefixLen + bodyLen
+		if truncLen > len(sealed) {
+			continue
+		}
+		if _, err := UnsealVspk3V2(mk, "weights", "gap-test", "prod", sealed[:truncLen]); !errors.Is(err, ErrVaultAuthFailed) {
+			t.Fatalf("expected truncated bodyLen=%d to fail, got %v", bodyLen, err)
+		}
+	}
+}

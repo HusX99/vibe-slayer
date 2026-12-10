@@ -586,11 +586,42 @@ impl WatermarkEngine {
             return Ok(fast);
         }
 
+        // Crop a centered ROI for multi-scale search:
+        // - Coarse sweep (step 0.015, max half-step 0.0075) uses <=512x512 so phase drift stays <2px
+        //   across the window and all 48 coarse scales complete in milliseconds even on 4K leaks.
+        // - Fine verification (step 0.004, max half-step 0.002) uses <=768x768 for <0.8px phase drift
+        //   and high multi-tile SNR without blowing memory on downscaled 4K frames.
+        let crop_center = |max_dim: usize| -> Option<(Vec<f32>, usize, usize)> {
+            if width <= max_dim && height <= max_dim {
+                return None;
+            }
+            let rw = width.min(max_dim);
+            let rh = height.min(max_dim);
+            let x0 = (width - rw) / 2;
+            let y0 = (height - rh) / 2;
+            let mut roi = Vec::with_capacity(rw * rh);
+            for y in 0..rh {
+                let row = (y0 + y) * width + x0;
+                roi.extend_from_slice(&luma[row..row + rw]);
+            }
+            Some((roi, rw, rh))
+        };
+        let coarse_crop = crop_center(512);
+        let (coarse_luma, cw, ch): (&[f32], usize, usize) = match &coarse_crop {
+            Some((buf, rw, rh)) => (buf.as_slice(), *rw, *rh),
+            None => (&luma, width, height),
+        };
+        let fine_crop = crop_center(768);
+        let (fine_luma, fw, fh): (&[f32], usize, usize) = match &fine_crop {
+            Some((buf, rw, rh)) => (buf.as_slice(), *rw, *rh),
+            None => (&luma, width, height),
+        };
+
         let mut best_candidates: Vec<(f32, f32)> = Vec::new();
         let mut inv_scale = 0.72f32;
         while inv_scale <= 1.44 {
             if (inv_scale - 1.0).abs() > 0.005 {
-                if let Some((rs, rw, rh)) = resample_luma(&luma, width, height, inv_scale) {
+                if let Some((rs, rw, rh)) = resample_luma(coarse_luma, cw, ch, inv_scale) {
                     if rw >= 64 && rh >= 64 {
                         let (folded, var) = whiten_and_fold_128(&rs, rw, rh);
                         if var >= 1e-2 {
@@ -610,7 +641,7 @@ impl WatermarkEngine {
                 if fine_inv < 0.68 || fine_inv > 1.48 {
                     continue;
                 }
-                if let Some((rs, rw, rh)) = resample_luma(&luma, width, height, fine_inv) {
+                if let Some((rs, rw, rh)) = resample_luma(fine_luma, fw, fh, fine_inv) {
                     if rw >= 64 && rh >= 64 {
                         let cand = self.try_decode_at_luma(
                             &rs,
@@ -833,6 +864,7 @@ pub mod tardos {
     use super::*;
 
     pub const MIN_TARDOS_SEGMENTS: usize = 128;
+    pub const MAX_TARDOS_SEGMENTS: usize = 1_000_000;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct TardosScore {
@@ -848,6 +880,7 @@ pub mod tardos {
 
     impl TardosCodebook {
         pub fn new(master_key: SecretKey32, length: usize, delta: f64) -> Self {
+            let safe_len = length.min(MAX_TARDOS_SEGMENTS);
             let safe_delta = if delta.is_finite() {
                 delta.clamp(0.01, 0.25)
             } else {
@@ -855,8 +888,8 @@ pub mod tardos {
             };
             let t_min = safe_delta.sqrt().asin();
             let t_max = (1.0 - safe_delta).sqrt().asin();
-            let mut biases = Vec::with_capacity(length);
-            for i in 0..length {
+            let mut biases = Vec::with_capacity(safe_len);
+            for i in 0..safe_len {
                 let idx = (i as u64).to_le_bytes();
                 let h = hmac_sha256_parts(master_key.as_bytes(), &[b"VS_TARDOS_BIAS|", &idx]);
                 let u = (u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]) as f64)
@@ -893,7 +926,11 @@ pub mod tardos {
         pub fn score_user(&self, user_id: u64, observed_bits: &[u8], z_threshold: f64) -> TardosScore {
             let cw = self.codeword(user_id);
             let n = cw.len().min(observed_bits.len());
-            if n < MIN_TARDOS_SEGMENTS {
+            if n < MIN_TARDOS_SEGMENTS
+                || !z_threshold.is_finite()
+                || z_threshold <= 0.0
+                || observed_bits[..n].iter().any(|&b| b > 1)
+            {
                 return TardosScore {
                     user_id,
                     z_score: 0.0,
@@ -913,7 +950,7 @@ pub mod tardos {
             TardosScore {
                 user_id,
                 z_score: z,
-                accused: z >= z_threshold,
+                accused: z.is_finite() && z >= z_threshold,
             }
         }
     }
@@ -1060,5 +1097,28 @@ mod tests {
         for innocent in 5000..5500 {
             assert!(!cb.score_user(innocent, &leaked, 6.0).accused);
         }
+
+        // Non-finite/non-positive thresholds and non-binary observations fail closed
+        assert!(!cb.score_user(1001, &c1, f64::NAN).accused);
+        assert!(!cb.score_user(1001, &c1, 0.0).accused);
+        assert!(!cb.score_user(1001, &c1, -5.0).accused);
+        let corrupted = vec![2u8; 256];
+        assert!(!cb.score_user(1001, &corrupted, 6.0).accused);
+    }
+
+    #[test]
+    fn large_rescaled_frame_recovers_quickly_via_central_roi() {
+        let key = SecretKey32::generate().unwrap();
+        let engine = WatermarkEngine::new(key);
+        let buyer_id: u64 = 0x1122_3344_5566_7788;
+        let (w, h) = (1280, 1280);
+        let mut frame = synthetic_textured_frame(w, h);
+        engine
+            .embed_frame_rgb(&mut frame, w, h, buyer_id, EmbedConfig::default())
+            .unwrap();
+        let (scaled, sw, sh) = scale_rgb(&frame, w, h, 0.85);
+        let dec = engine.decode_frame_rgb_blind(&scaled, sw, sh).unwrap();
+        assert_eq!(dec.buyer_id, buyer_id);
+        assert!(dec.verified_mac);
     }
 }

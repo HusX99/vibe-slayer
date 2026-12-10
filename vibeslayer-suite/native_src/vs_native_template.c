@@ -84,9 +84,25 @@ int main(int argc, char **argv) {
     }
 
     uint8_t lease_key[32];
-    size_t arg1_len = strlen(argv[1]);
-    int dec_rc = vs_hex_decode(argv[1], lease_key, 32);
-    vs_secure_zero(argv[1], arg1_len);
+    int dec_rc = -1;
+    if (strcmp(argv[1], "--stdin") == 0) {
+        char line[128];
+        if (!fgets(line, (int)sizeof(line), stdin)) {
+            vs_secure_zero(line, sizeof(line));
+            fprintf(stderr, "MISSING_NATIVE_LEASE\n");
+            return 2;
+        }
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+            line[--n] = '\0';
+        }
+        dec_rc = vs_hex_decode(line, lease_key, 32);
+        vs_secure_zero(line, sizeof(line));
+    } else {
+        size_t arg1_len = strlen(argv[1]);
+        dec_rc = vs_hex_decode(argv[1], lease_key, 32);
+        vs_secure_zero(argv[1], arg1_len);
+    }
     if (dec_rc != 32) {
         vs_secure_zero(lease_key, sizeof(lease_key));
         fprintf(stderr, "MALFORMED_NATIVE_LEASE\n");

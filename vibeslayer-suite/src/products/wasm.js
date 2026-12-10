@@ -11,7 +11,7 @@ function wasmSection(id, payloadBytes) {
  * Synthesizes a clean, valid 97-byte WebAssembly module exporting:
  *   - `dot4_i32(a, b, c, d) -> a*b + c*d`
  *   - `mix_tile_u32(state, val) -> ((state ^ val) * 0x01000193) ^ (((state ^ val) * 0x01000193) >>> 16)`
- * Zero dummy export bloat (`97 bytes` vs BLA's `6,880,174 bytes`).
+ * Zero dummy export bloat (97-byte compact WebAssembly module).
  */
 function compileCompactComputeWasm() {
   const magic = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);

@@ -263,6 +263,7 @@ function vspk3V2CtxCommitment(cmtKey32, salt32, nonce12, info, chunkIndex, isFin
 
 function sealVspk3V2Buffer(masterKeyHex, domain, assetId, context, plainBuf) {
   assertValidMasterKeyHex(masterKeyHex);
+  const plain = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(plainBuf);
   const info = encodeVspk3V2Info(domain, assetId, context);
   const masterKey = Buffer.from(masterKeyHex, "hex");
   const salt = crypto.randomBytes(32);
@@ -273,8 +274,8 @@ function sealVspk3V2Buffer(masterKeyHex, domain, assetId, context, plainBuf) {
     let offset = 0;
     let chunkIndex = 0;
 
-    while (plainBuf.length - offset > VSPK3_V2_CHUNK_PLAIN) {
-      const slice = plainBuf.subarray(offset, offset + VSPK3_V2_CHUNK_PLAIN);
+    while (plain.length - offset > VSPK3_V2_CHUNK_PLAIN) {
+      const slice = plain.subarray(offset, offset + VSPK3_V2_CHUNK_PLAIN);
       const nonce = vspk3V2Nonce(chunkIndex, false);
       const aad = vspk3V2Aad(salt, hdrCmt, chunkIndex, false, info);
       const cipher = crypto.createCipheriv("aes-256-gcm", encKey, nonce, { authTagLength: 16 });
@@ -287,7 +288,7 @@ function sealVspk3V2Buffer(masterKeyHex, domain, assetId, context, plainBuf) {
       chunkIndex += 1;
     }
 
-    const rem = plainBuf.subarray(offset);
+    const rem = plain.subarray(offset);
     const paddedLen =
       Math.ceil((4 + rem.length) / VSPK3_V2_PAD_QUANTUM) * VSPK3_V2_PAD_QUANTUM;
     const finalPlain = Buffer.alloc(paddedLen);
@@ -315,9 +316,15 @@ function sealVspk3V2Buffer(masterKeyHex, domain, assetId, context, plainBuf) {
 function unsealVspk3V2Buffer(masterKeyHex, domain, assetId, context, sealedBuf) {
   assertValidMasterKeyHex(masterKeyHex);
   const info = encodeVspk3V2Info(domain, assetId, context);
-  if (!Buffer.isBuffer(sealedBuf) || sealedBuf.length < VSPK3_V2_PREFIX_LEN + VSPK3_V2_MIN_FINAL_REC) {
+  const sealed = Buffer.isBuffer(sealedBuf)
+    ? sealedBuf
+    : sealedBuf instanceof Uint8Array
+      ? Buffer.from(sealedBuf)
+      : null;
+  if (!sealed || sealed.length < VSPK3_V2_PREFIX_LEN + VSPK3_V2_MIN_FINAL_REC) {
     throw new Error("VAULT_AUTH_FAILED");
   }
+  sealedBuf = sealed;
   const masterKey = Buffer.from(masterKeyHex, "hex");
   const salt = sealedBuf.subarray(0, 32);
   const hdrCmt = sealedBuf.subarray(32, 64);
@@ -566,6 +573,38 @@ function recordArtifact(vault, keysPath, registry, meta) {
   }
 }
 
+function resolveContainedPath(baseDir, relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\0")) {
+    throw new Error(`INVALID_MANIFEST_PATH: ${String(relPath)}`);
+  }
+  if (path.isAbsolute(relPath) || relPath.startsWith("\\")) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: ${relPath}`);
+  }
+  const baseAbs = path.resolve(baseDir);
+  const resolved = path.resolve(baseAbs, relPath);
+  const rel = path.relative(baseAbs, resolved);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: ${relPath}`);
+  }
+  // Reject symlinks (including dangling symlinks!) on any existing ancestor or target component inside baseDir.
+  const parts = rel.split(path.sep);
+  let cur = baseAbs;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`SYMLINK_ESCAPE_BLOCKED: ${relPath}`);
+    }
+  }
+  return resolved;
+}
+
 function collectAncestorVaultCandidates(startDir, absTarget) {
   const candidateVaults = [];
   let cur = startDir;
@@ -574,7 +613,12 @@ function collectAncestorVaultCandidates(startDir, absTarget) {
     const refPath = path.join(cur, ".vibeslayer", "vault-ref.json");
     const refObj = loadJsonIfExists(refPath);
     if (refObj && typeof refObj === "object") {
-      if (absTarget && refObj.byFile && typeof refObj.byFile[absTarget] === "string") {
+      if (
+        absTarget &&
+        refObj.byFile &&
+        Object.hasOwn(refObj.byFile, absTarget) &&
+        typeof refObj.byFile[absTarget] === "string"
+      ) {
         candidateVaults.push(path.resolve(refObj.byFile[absTarget]));
       }
       if (typeof refObj.keysFile === "string") {
@@ -634,6 +678,11 @@ function resolveKnownMetadata(targetPath, opts = {}) {
   let foundEntry = null;
 
   for (const vp of candidateVaults) {
+    try {
+      if (fs.lstatSync(vp).isSymbolicLink()) continue;
+    } catch (err) {
+      if (err && err.code !== "ENOENT") continue;
+    }
     const v = loadJsonIfExists(vp);
     if (!v || !v.masterKeyHex) continue;
     if (!foundVault) {
@@ -641,8 +690,12 @@ function resolveKnownMetadata(targetPath, opts = {}) {
       foundKeysPath = vp;
     }
     // Strict SHA-256 match for files: never fall back to path on digest mismatch
-    const sha = isFileTarget ? targetSha : v.byPath?.[absTarget];
-    if (sha && v.artifacts?.[sha]) {
+    const sha = isFileTarget
+      ? targetSha
+      : v.byPath && Object.hasOwn(v.byPath, absTarget)
+        ? v.byPath[absTarget]
+        : null;
+    if (sha && v.artifacts && Object.hasOwn(v.artifacts, sha)) {
       foundEntry = v.artifacts[sha];
       foundVault = v;
       foundKeysPath = vp;
@@ -651,8 +704,15 @@ function resolveKnownMetadata(targetPath, opts = {}) {
   }
 
   const registry = loadWorkspaceRegistry(opts);
-  const regSha = isFileTarget ? targetSha : registry.data.byPath?.[absTarget];
-  const regEntry = regSha ? registry.data.artifacts?.[regSha] : null;
+  const regSha = isFileTarget
+    ? targetSha
+    : registry.data.byPath && Object.hasOwn(registry.data.byPath, absTarget)
+      ? registry.data.byPath[absTarget]
+      : null;
+  const regEntry =
+    regSha && registry.data.artifacts && Object.hasOwn(registry.data.artifacts, regSha)
+      ? registry.data.artifacts[regSha]
+      : null;
   if (!foundEntry && regEntry) {
     foundEntry = regEntry;
     if (regEntry.keysFile && fs.existsSync(regEntry.keysFile)) {
@@ -660,7 +720,7 @@ function resolveKnownMetadata(targetPath, opts = {}) {
       if (rv && rv.masterKeyHex) {
         foundVault = rv;
         foundKeysPath = regEntry.keysFile;
-        if (targetSha && rv.artifacts?.[targetSha]) {
+        if (targetSha && rv.artifacts && Object.hasOwn(rv.artifacts, targetSha)) {
           foundEntry = rv.artifacts[targetSha];
         }
       }
@@ -1281,10 +1341,10 @@ function testNativeVaultElf({ buf, entry }) {
     const rNoKey = spawnSync(verifiedBin, [], { encoding: "utf8" });
     checks.missingKeyRejected = rNoKey.status === 2;
 
-    const rWrongKey = spawnSync(verifiedBin, ["0".repeat(64)], { encoding: "utf8" });
+    const rWrongKey = spawnSync(verifiedBin, ["--stdin"], { input: `${"0".repeat(64)}\n`, encoding: "utf8" });
     checks.wrongKeyRejected = rWrongKey.status === 3;
 
-    const rOk = spawnSync(verifiedBin, [leaseKeyHex], { encoding: "utf8" });
+    const rOk = spawnSync(verifiedBin, ["--stdin"], { input: `${leaseKeyHex}\n`, encoding: "utf8" });
     if (rOk.status === 0) {
       const parsed = JSON.parse((rOk.stdout || "").trim());
       checks.dumpableZero = parsed.dumpable === 0;
@@ -1298,7 +1358,7 @@ function testNativeVaultElf({ buf, entry }) {
       mod[entry.patchableTextFileOffset] ^= 0x01;
       const patched = path.join(runDir, "patched_vault");
       fs.writeFileSync(patched, mod, { mode: 0o700 });
-      const rPatch = spawnSync(patched, [leaseKeyHex], { encoding: "utf8" });
+      const rPatch = spawnSync(patched, ["--stdin"], { input: `${leaseKeyHex}\n`, encoding: "utf8" });
       checks.tamperTextRejected = rPatch.status === 3;
     }
   } finally {
@@ -1501,7 +1561,13 @@ async function testProtectedTarget(targetPath, opts = {}) {
 
   const fileReports = [];
   for (const mf of manifest.files) {
-    const fPath = path.join(absTarget, mf.outRelPath);
+    let fPath;
+    try {
+      fPath = resolveContainedPath(absTarget, mf.outRelPath);
+    } catch {
+      fileReports.push({ relPath: String(mf?.outRelPath || ""), ok: false, error: "PATH_TRAVERSAL_BLOCKED" });
+      continue;
+    }
     if (!fs.existsSync(fPath)) {
       fileReports.push({ relPath: mf.outRelPath, ok: false, error: "MISSING_FILE" });
       continue;
@@ -1537,10 +1603,19 @@ function sanitizeRuntimeEnv(rawEnv) {
   for (const [k, v] of Object.entries(rawEnv || {})) {
     if (
       k.startsWith("LD_") ||
+      k.startsWith("DYLD_") ||
       k === "VS_LEASE_FD" ||
       k === "GCONV_PATH" ||
       k === "LOCPATH" ||
-      k === "HOSTALIASES"
+      k === "HOSTALIASES" ||
+      k === "NODE_OPTIONS" ||
+      k === "BASH_ENV" ||
+      k === "ENV" ||
+      k === "IFS" ||
+      k === "CDPATH" ||
+      k === "PYTHONPATH" ||
+      k === "PERL5OPT" ||
+      k === "RUBYOPT"
     ) {
       continue;
     }
@@ -1577,7 +1652,7 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
 
   const cleanEnv = sanitizeRuntimeEnv(opts.env || process.env);
 
-  const spawnVerifiedBufferInPrivateDir = (execBytes, execName, spawnArgs) => {
+  const spawnVerifiedBufferInPrivateDir = (execBytes, execName, spawnArgs, stdinText = null) => {
     const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-exec-"));
     let handedOff = false;
     const cleanup = () => {
@@ -1593,8 +1668,16 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
 
       const child = spawn(binPath, spawnArgs, {
         env: cleanEnv,
-        stdio: opts.capture ? ["ignore", "pipe", "pipe"] : "inherit",
+        stdio: stdinText !== null
+          ? ["pipe", opts.capture ? "pipe" : "inherit", opts.capture ? "pipe" : "inherit"]
+          : opts.capture
+            ? ["ignore", "pipe", "pipe"]
+            : "inherit",
       });
+      if (stdinText !== null) {
+        child.stdin.on("error", () => {});
+        child.stdin.end(stdinText, "utf8");
+      }
       handedOff = true;
       return new Promise((resolve, reject) => {
         let stdout = "";
@@ -1629,7 +1712,8 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
     return spawnVerifiedBufferInPrivateDir(
       Buffer.from(fileBuf),
       ctx.entry.originalName || "vault.bin",
-      [ctx.entry.leaseKeyHex, ...passArgs]
+      ["--stdin", ...passArgs],
+      `${ctx.entry.leaseKeyHex}\n`
     );
   }
 
@@ -1730,11 +1814,11 @@ function unsealTarget(targetPath, opts = {}) {
   const restored = [];
   const skippedExecutables = [];
   for (const mf of manifest.files) {
-    const srcFile = path.join(absTarget, mf.outRelPath);
+    const srcFile = resolveContainedPath(absTarget, mf.outRelPath);
     if (mf.engine === "cook-glb-vs3d") {
       continue;
     }
-    const dstFile = path.join(destDir, mf.relPath);
+    const dstFile = resolveContainedPath(destDir, mf.relPath);
     fs.mkdirSync(path.dirname(dstFile), { recursive: true });
     if (mf.engine === "copy-public") {
       fs.copyFileSync(srcFile, dstFile);
@@ -1811,13 +1895,17 @@ function watermarkModel(vs3dPath, opts = {}) {
 
     const vspkBytes = fs.readFileSync(absModel);
     const assetKey = deriveAssetKey32(masterKey, "spatial-3d", ctx.entry.assetId, ctx.entry.context || "");
-    const plain = unpackVspk({
-      vspkBytes,
-      key32: assetKey,
-      expectedDomain: "spatial-3d",
-      expectedOrigin: ctx.entry.context || "",
-    });
-    assetKey.fill(0);
+    let plain;
+    try {
+      plain = unpackVspk({
+        vspkBytes,
+        key32: assetKey,
+        expectedDomain: "spatial-3d",
+        expectedOrigin: ctx.entry.context || "",
+      });
+    } finally {
+      assetKey.fill(0);
+    }
 
     const descLen = plain.readUInt32LE(4);
     const posByteLen = plain.readUInt32LE(8);
@@ -1888,6 +1976,9 @@ function traceLeakedPositions(capturedPath, opts = {}) {
     throw new Error(`Captured positions file not found: ${absCap}`);
   }
   const capBuf = fs.readFileSync(absCap);
+  if (capBuf.length < 2 || (capBuf.length & 1) !== 0) {
+    throw new Error(`Invalid int16 positions capture (byte length ${capBuf.length} must be a positive even number)`);
+  }
   const capSha = sha256Buf(capBuf);
   const capCoords = capBuf.length / 2;
 
@@ -1896,7 +1987,7 @@ function traceLeakedPositions(capturedPath, opts = {}) {
     const absKeys = path.resolve(opts.keysFile);
     const kv = loadJsonIfExists(absKeys);
     if (kv && kv.masterKeyHex) {
-      const wmHit = kv.watermarks?.[capSha];
+      const wmHit = kv.watermarks && Object.hasOwn(kv.watermarks, capSha) ? kv.watermarks[capSha] : null;
       if (wmHit && wmHit.ownerRefPath && fs.existsSync(wmHit.ownerRefPath)) {
         modelCtx = {
           vault: kv,
@@ -1925,7 +2016,7 @@ function traceLeakedPositions(capturedPath, opts = {}) {
   }
   if (!modelCtx || !modelCtx.vault || !modelCtx.entry?.ownerRefPath) {
     const reg = loadWorkspaceRegistry(opts);
-    const wmHit = reg.data.watermarks?.[capSha];
+    const wmHit = reg.data.watermarks && Object.hasOwn(reg.data.watermarks, capSha) ? reg.data.watermarks[capSha] : null;
     if (wmHit && wmHit.keysFile && wmHit.ownerRefPath) {
       modelCtx = {
         vault: loadJsonIfExists(wmHit.keysFile),
@@ -1974,9 +2065,13 @@ function traceLeakedPositions(capturedPath, opts = {}) {
       basePositionsInt16: basePos,
       capturedPositionsInt16: capturedPos,
     });
-    const buyer = modelCtx.vault.buyers?.[dec.decodedWatermarkIdHex] || null;
+    const buyer =
+      dec.detected && modelCtx.vault.buyers && Object.hasOwn(modelCtx.vault.buyers, dec.decodedWatermarkIdHex)
+        ? modelCtx.vault.buyers[dec.decodedWatermarkIdHex]
+        : null;
     return {
       ok: true,
+      detected: dec.detected,
       capturedPath: absCap,
       assetId: modelCtx.entry.assetId,
       decodedWatermarkIdHex: dec.decodedWatermarkIdHex,

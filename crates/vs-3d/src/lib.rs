@@ -17,11 +17,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use image::codecs::jpeg::JpegEncoder;
-use image::ExtendedColorType;
+use image::{ExtendedColorType, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vs_crypto::{hmac_sha256_parts, SecretKey32};
@@ -43,14 +43,42 @@ pub enum ThreeDError {
     Io(#[from] std::io::Error),
 }
 
-/// 256-entry IEC 61966-2-1 sRGB byte -> linear f32 lookup table.
+/// 256-entry IEC 61966-2-1 sRGB byte -> linear f32 lookup table (computed once).
+#[inline]
 fn srgb_to_linear_byte(b: u8) -> f32 {
-    let s = (b as f32) / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let s = (i as f32) / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    });
+    table[b as usize]
+}
+
+/// 4096-entry linear `[0, 1]` -> gamma `1/2.2` u8 lookup table (computed once).
+#[inline]
+fn linear_to_gamma_byte(v: f32) -> u8 {
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut t = [0u8; 4096];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = (i as f32) / 4095.0;
+            *slot = (x.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        t
+    });
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
     }
+    let idx = ((v.min(1.0)) * 4095.0 + 0.5) as usize;
+    table[idx.min(4095)]
 }
 
 #[derive(Debug, Clone)]
@@ -166,12 +194,134 @@ pub struct Scene3D {
 }
 
 pub const MAX_GLB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_SCENE_IMAGES: usize = 64;
+pub const MAX_IMAGE_DIM: u32 = 4096;
+pub const MAX_SINGLE_TEXTURE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TOTAL_TEXTURE_RGBA_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_SCENE_NODE_DEPTH: usize = 64;
 pub const MAX_VISITED_NODE_INSTANCES: usize = 16_384;
 pub const MAX_SCENE_TRIANGLES: usize = 2_000_000;
+pub const MAX_CATALOG_LOADED_BYTES: usize = 512 * 1024 * 1024;
+
+struct ExtractedPrimitive {
+    positions: Vec<Vec3>,
+    normals: Option<Vec<Vec3>>,
+    uvs: Vec<Vec2>,
+    indices: Vec<u32>,
+    mode: gltf::mesh::Mode,
+    mat_idx: usize,
+}
+
+fn image_format_from_mime(mime: &str) -> Option<ImageFormat> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
+}
+
+fn make_image_reader<'a>(encoded: &'a [u8], mime_type: &str) -> Result<ImageReader<Cursor<&'a [u8]>>, ThreeDError> {
+    let mut reader = if let Some(fmt) = image_format_from_mime(mime_type) {
+        ImageReader::with_format(Cursor::new(encoded), fmt)
+    } else {
+        ImageReader::new(Cursor::new(encoded))
+            .with_guessed_format()
+            .map_err(|e| ThreeDError::Gltf(format!("failed to sniff embedded image format: {e}")))?
+    };
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_SINGLE_TEXTURE_RGBA_BYTES as u64);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn decode_bounded_glb_image(
+    encoded: &[u8],
+    mime_type: &str,
+    cumulative_rgba_bytes: &mut usize,
+) -> Result<Texture2D, ThreeDError> {
+    // Inspect image header dimensions BEFORE allocating pixel memory so PNG/WebP bombs
+    // cannot exhaust RAM prior to enforcing per-image and cumulative RGBA caps.
+    let (w, h) = make_image_reader(encoded, mime_type)?
+        .into_dimensions()
+        .map_err(|e| ThreeDError::Gltf(format!("invalid or oversized embedded image header: {e}")))?;
+
+    if w == 0 || h == 0 {
+        *cumulative_rgba_bytes = cumulative_rgba_bytes
+            .checked_add(4)
+            .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
+        if *cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+            return Err(ThreeDError::Gltf(
+                "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+            ));
+        }
+        return Ok(Texture2D {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 200, 200, 255],
+        });
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(ThreeDError::Gltf(format!(
+            "texture dimensions {w}x{h} exceed {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} limit"
+        )));
+    }
+    let px_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| ThreeDError::Gltf("texture dimensions overflow".into()))?;
+    let rgba_bytes = px_count
+        .checked_mul(4)
+        .ok_or_else(|| ThreeDError::Gltf("texture byte size overflow".into()))?;
+    if rgba_bytes > MAX_SINGLE_TEXTURE_RGBA_BYTES {
+        return Err(ThreeDError::Gltf("texture exceeds 64 MiB limit".into()));
+    }
+    *cumulative_rgba_bytes = cumulative_rgba_bytes
+        .checked_add(rgba_bytes)
+        .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
+    if *cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+        return Err(ThreeDError::Gltf(
+            "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+        ));
+    }
+
+    let decoded = make_image_reader(encoded, mime_type)?
+        .decode()
+        .map_err(|e| ThreeDError::Gltf(format!("failed to decode embedded image: {e}")))?
+        .to_rgba8();
+    let (dw, dh) = decoded.dimensions();
+    let rgba = decoded.into_raw();
+    if dw != w || dh != h || rgba.len() != rgba_bytes {
+        return Err(ThreeDError::Gltf(
+            "decoded texture dimensions did not match image header".into(),
+        ));
+    }
+    Ok(Texture2D {
+        width: dw,
+        height: dh,
+        rgba,
+    })
+}
 
 impl Scene3D {
+    /// Approximate heap footprint of this loaded scene for catalog byte-budget enforcement.
+    pub fn estimated_bytes(&self) -> usize {
+        let tri_bytes = self.triangles.len().saturating_mul(std::mem::size_of::<Triangle>());
+        let mat_bytes = self
+            .materials
+            .len()
+            .saturating_mul(std::mem::size_of::<MaterialPbr>());
+        let tex_bytes: usize = self
+            .textures
+            .iter()
+            .fold(0usize, |acc, t| acc.saturating_add(t.rgba.len()));
+        tri_bytes
+            .saturating_add(mat_bytes)
+            .saturating_add(tex_bytes)
+            .max(1)
+    }
+
     /// Load any glTF 2.0 `.glb` binary from bytes with full recursive node transforms,
     /// negative-determinant winding correction, multi-material PBR textures, and `f64`
     /// NaN-safe unit-sphere normalization.
@@ -181,77 +331,65 @@ impl Scene3D {
                 "glTF/GLB asset exceeds 128 MiB limit".into(),
             ));
         }
-        let (doc, buffers, images) =
-            gltf::import_slice(glb_bytes).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
+        let gltf::Gltf {
+            document: doc,
+            blob,
+        } = gltf::Gltf::from_slice(glb_bytes).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
 
-        let mut textures = Vec::with_capacity(images.len());
-        let mut cumulative_rgba_bytes: usize = 0;
-        for img in &images {
-            if img.width == 0 || img.height == 0 {
-                cumulative_rgba_bytes = cumulative_rgba_bytes
-                    .checked_add(4)
-                    .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
-                if cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+        // Validate declared buffer sizes and forbid external file/URL buffer references before import.
+        let mut total_declared_buf_bytes: usize = 0;
+        for buf in doc.buffers() {
+            if let gltf::buffer::Source::Uri(uri) = buf.source() {
+                if !uri.starts_with("data:") {
                     return Err(ThreeDError::Gltf(
-                        "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+                        "external buffer URIs are forbidden in self-contained GLB".into(),
                     ));
                 }
-                textures.push(Texture2D {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![200, 200, 200, 255],
-                });
-                continue;
             }
-            let px_count = (img.width as usize)
-                .checked_mul(img.height as usize)
-                .ok_or_else(|| ThreeDError::Gltf("texture dimensions overflow".into()))?;
-            let rgba_bytes = px_count
-                .checked_mul(4)
-                .ok_or_else(|| ThreeDError::Gltf("texture byte size overflow".into()))?;
-            if rgba_bytes > 64 * 1024 * 1024 {
-                return Err(ThreeDError::Gltf("texture exceeds 64 MiB limit".into()));
-            }
-            cumulative_rgba_bytes = cumulative_rgba_bytes
-                .checked_add(rgba_bytes)
-                .ok_or_else(|| ThreeDError::Gltf("cumulative texture size overflow".into()))?;
-            if cumulative_rgba_bytes > MAX_TOTAL_TEXTURE_RGBA_BYTES {
+            total_declared_buf_bytes = total_declared_buf_bytes
+                .checked_add(buf.length())
+                .ok_or_else(|| ThreeDError::Gltf("glTF buffer byteLength overflow".into()))?;
+            if (total_declared_buf_bytes as u64) > MAX_GLB_FILE_BYTES {
                 return Err(ThreeDError::Gltf(
-                    "cumulative RGBA texture bytes exceed 256 MiB limit".into(),
+                    "cumulative glTF buffer length exceeds 128 MiB limit".into(),
                 ));
             }
-            let rgba = match img.format {
-                gltf::image::Format::R8G8B8A8 if img.pixels.len() >= rgba_bytes => {
-                    img.pixels[..rgba_bytes].to_vec()
+        }
+        let buffers =
+            gltf::import_buffers(&doc, None, blob).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
+
+        if doc.images().len() > MAX_SCENE_IMAGES {
+            return Err(ThreeDError::Gltf(format!(
+                "glTF asset exceeds max image count ({MAX_SCENE_IMAGES})"
+            )));
+        }
+        let mut textures = Vec::with_capacity(doc.images().len());
+        let mut cumulative_rgba_bytes: usize = 0;
+        for img in doc.images() {
+            match img.source() {
+                gltf::image::Source::View { view, mime_type } => {
+                    let buf = buffers.get(view.buffer().index()).ok_or_else(|| {
+                        ThreeDError::Gltf("image bufferView references missing buffer".into())
+                    })?;
+                    let start = view.offset();
+                    let end = start
+                        .checked_add(view.length())
+                        .ok_or_else(|| ThreeDError::Gltf("image bufferView range overflow".into()))?;
+                    let encoded = buf.0.get(start..end).ok_or_else(|| {
+                        ThreeDError::Gltf("image bufferView range out of bounds".into())
+                    })?;
+                    textures.push(decode_bounded_glb_image(
+                        encoded,
+                        mime_type,
+                        &mut cumulative_rgba_bytes,
+                    )?);
                 }
-                gltf::image::Format::R8G8B8 if img.pixels.len() >= px_count * 3 => {
-                    let mut out = Vec::with_capacity(rgba_bytes);
-                    for c in img.pixels[..px_count * 3].as_chunks::<3>().0 {
-                        out.extend_from_slice(&[c[0], c[1], c[2], 255]);
-                    }
-                    out
+                gltf::image::Source::Uri { .. } => {
+                    return Err(ThreeDError::Gltf(
+                        "external or URI image sources are forbidden in self-contained GLB".into(),
+                    ));
                 }
-                gltf::image::Format::R8 if img.pixels.len() >= px_count => {
-                    let mut out = Vec::with_capacity(rgba_bytes);
-                    for &v in &img.pixels[..px_count] {
-                        out.extend_from_slice(&[v, v, v, 255]);
-                    }
-                    out
-                }
-                gltf::image::Format::R8G8 if img.pixels.len() >= px_count * 2 => {
-                    let mut out = Vec::with_capacity(rgba_bytes);
-                    for c in img.pixels[..px_count * 2].as_chunks::<2>().0 {
-                        out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
-                    }
-                    out
-                }
-                _ => vec![200u8; rgba_bytes],
-            };
-            textures.push(Texture2D {
-                width: img.width,
-                height: img.height,
-                rgba,
-            });
+            }
         }
 
         let mut materials: Vec<MaterialPbr> = doc
@@ -279,6 +417,129 @@ impl Scene3D {
         let default_mat_idx = materials.len();
         materials.push(MaterialPbr::default());
 
+        // Pre-extract each unique mesh once with strict attribute count & cumulative caps.
+        const MAX_EXTRACTED_PRIMITIVES: usize = 4_096;
+        let max_verts_per_prim = MAX_SCENE_TRIANGLES * 3 + 2;
+        let mut total_extracted_verts: usize = 0;
+        let mut total_extracted_indices: usize = 0;
+        let mut total_extracted_normals: usize = 0;
+        let mut total_extracted_uvs: usize = 0;
+        let mut total_extracted_prims: usize = 0;
+        let mut extracted_meshes: Vec<Vec<ExtractedPrimitive>> =
+            Vec::with_capacity(doc.meshes().len());
+        for mesh in doc.meshes() {
+            let mut prims = Vec::new();
+            for prim in mesh.primitives() {
+                let mode = prim.mode();
+                if !matches!(
+                    mode,
+                    gltf::mesh::Mode::Triangles
+                        | gltf::mesh::Mode::TriangleStrip
+                        | gltf::mesh::Mode::TriangleFan
+                ) {
+                    continue;
+                }
+                total_extracted_prims += 1;
+                if total_extracted_prims > MAX_EXTRACTED_PRIMITIVES {
+                    return Err(ThreeDError::Gltf(format!(
+                        "scene primitive count exceeds max limit {MAX_EXTRACTED_PRIMITIVES}"
+                    )));
+                }
+                let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+                    continue;
+                };
+                if pos_acc.count() > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "primitive vertex count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+                let idx_count = prim
+                    .indices()
+                    .map(|a| a.count())
+                    .unwrap_or(pos_acc.count());
+                if idx_count > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "primitive index count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+                total_extracted_indices = total_extracted_indices
+                    .checked_add(idx_count)
+                    .ok_or_else(|| ThreeDError::Gltf("mesh index count overflow".into()))?;
+                if total_extracted_indices > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "cumulative unique mesh indices exceed max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+                if let Some(norm_acc) = prim.get(&gltf::Semantic::Normals) {
+                    if norm_acc.count() > max_verts_per_prim {
+                        return Err(ThreeDError::Gltf(format!(
+                            "primitive normal count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                        )));
+                    }
+                    total_extracted_normals = total_extracted_normals
+                        .checked_add(norm_acc.count())
+                        .ok_or_else(|| ThreeDError::Gltf("mesh normal count overflow".into()))?;
+                    if total_extracted_normals > max_verts_per_prim {
+                        return Err(ThreeDError::Gltf(format!(
+                            "cumulative unique mesh normals exceed max triangle limit {MAX_SCENE_TRIANGLES}"
+                        )));
+                    }
+                }
+                let uv_count = prim
+                    .get(&gltf::Semantic::TexCoords(0))
+                    .map(|a| a.count())
+                    .unwrap_or(pos_acc.count());
+                if uv_count > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "primitive UV count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+                total_extracted_uvs = total_extracted_uvs
+                    .checked_add(uv_count)
+                    .ok_or_else(|| ThreeDError::Gltf("mesh UV count overflow".into()))?;
+                if total_extracted_uvs > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "cumulative unique mesh UVs exceed max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+                total_extracted_verts = total_extracted_verts
+                    .checked_add(pos_acc.count())
+                    .ok_or_else(|| ThreeDError::Gltf("mesh vertex count overflow".into()))?;
+                if total_extracted_verts > max_verts_per_prim {
+                    return Err(ThreeDError::Gltf(format!(
+                        "cumulative unique mesh vertices exceed max triangle limit {MAX_SCENE_TRIANGLES}"
+                    )));
+                }
+
+                let reader = prim.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                let Some(pos_iter) = reader.read_positions() else {
+                    continue;
+                };
+                let positions: Vec<Vec3> = pos_iter.map(Vec3::from_array).collect();
+                let normals: Option<Vec<Vec3>> = reader
+                    .read_normals()
+                    .map(|it| it.map(Vec3::from_array).collect());
+                let uvs: Vec<Vec2> = reader
+                    .read_tex_coords(0)
+                    .map(|tc| tc.into_f32().map(Vec2::from_array).collect())
+                    .unwrap_or_else(|| vec![Vec2::ZERO; positions.len()]);
+                let indices: Vec<u32> = match reader.read_indices() {
+                    Some(ind) => ind.into_u32().collect(),
+                    None => (0..positions.len() as u32).collect(),
+                };
+                let mat_idx = prim.material().index().unwrap_or(default_mat_idx);
+                prims.push(ExtractedPrimitive {
+                    positions,
+                    normals,
+                    uvs,
+                    indices,
+                    mode,
+                    mat_idx,
+                });
+            }
+            extracted_meshes.push(prims);
+        }
+
         let mut triangles = Vec::new();
 
         fn node_local_mat(node: &gltf::Node) -> Mat4 {
@@ -305,13 +566,14 @@ impl Scene3D {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn visit_node(
             node: &gltf::Node,
             parent_world: Mat4,
             depth: usize,
             visited_nodes: &mut usize,
-            buffers: &[gltf::buffer::Data],
-            default_mat_idx: usize,
+            attempted_tris: &mut usize,
+            extracted_meshes: &[Vec<ExtractedPrimitive>],
             out: &mut Vec<Triangle>,
         ) -> Result<(), ThreeDError> {
             if depth > MAX_SCENE_NODE_DEPTH {
@@ -333,111 +595,99 @@ impl Scene3D {
                 let flip_winding = det < 0.0;
 
                 if let Some(mesh) = node.mesh() {
-                    for prim in mesh.primitives() {
-                        let mode = prim.mode();
-                        if !matches!(
-                            mode,
-                            gltf::mesh::Mode::Triangles
-                                | gltf::mesh::Mode::TriangleStrip
-                                | gltf::mesh::Mode::TriangleFan
-                        ) {
-                            continue;
-                        }
-                        if let Some(idx_acc) = prim.indices() {
-                            if idx_acc.count() > MAX_SCENE_TRIANGLES * 3 + 2 {
-                                return Err(ThreeDError::Gltf(format!(
-                                    "primitive index count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
-                                )));
-                            }
-                        }
-                        let reader = prim.reader(|b| Some(&buffers[b.index()]));
-                        let Some(pos_iter) = reader.read_positions() else {
-                            continue;
-                        };
-                        if pos_iter.len() > MAX_SCENE_TRIANGLES * 3 + 2 {
-                            return Err(ThreeDError::Gltf(format!(
-                                "primitive vertex count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
-                            )));
-                        }
-                        let positions: Vec<Vec3> = pos_iter.map(Vec3::from_array).collect();
-                        let normals: Option<Vec<Vec3>> = reader
-                            .read_normals()
-                            .map(|it| it.map(Vec3::from_array).collect());
-                        let uvs: Vec<Vec2> = reader
-                            .read_tex_coords(0)
-                            .map(|tc| tc.into_f32().map(Vec2::from_array).collect())
-                            .unwrap_or_else(|| vec![Vec2::ZERO; positions.len()]);
-                        let raw_indices: Vec<u32> = match reader.read_indices() {
-                            Some(ind) => ind.into_u32().collect(),
-                            None => (0..positions.len() as u32).collect(),
-                        };
-                        let mat_idx = prim.material().index().unwrap_or(default_mat_idx);
+                    if let Some(prims) = extracted_meshes.get(mesh.index()) {
+                        for prim in prims {
+                            let positions = &prim.positions;
+                            let normals = &prim.normals;
+                            let uvs = &prim.uvs;
+                            let raw_indices = &prim.indices;
+                            let mat_idx = prim.mat_idx;
 
-                        let mut push_tri = |a: u32, b: u32, c: u32| -> Result<(), ThreeDError> {
-                            let (i0, mut i1, mut i2) = (a as usize, b as usize, c as usize);
-                            if flip_winding {
-                                std::mem::swap(&mut i1, &mut i2);
-                            }
-                            if i0 >= positions.len()
-                                || i1 >= positions.len()
-                                || i2 >= positions.len()
-                            {
-                                return Ok(());
-                            }
-                            let p0 = world.transform_point3(positions[i0]);
-                            let p1 = world.transform_point3(positions[i1]);
-                            let p2 = world.transform_point3(positions[i2]);
-                            if !(p0.is_finite() && p1.is_finite() && p2.is_finite()) {
-                                return Ok(());
-                            }
-                            if out.len() >= MAX_SCENE_TRIANGLES {
-                                return Err(ThreeDError::Gltf(format!(
-                                    "scene exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
-                                )));
-                            }
-                            let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-                            let n_at = |idx: usize| -> Vec3 {
-                                normals
-                                    .as_ref()
-                                    .and_then(|ns| ns.get(idx))
-                                    .map(|&n| (normal_mat * n).normalize_or_zero())
-                                    .filter(|v| v.is_finite() && v.length_squared() > 1e-6)
-                                    .unwrap_or(face_n)
-                            };
-                            let uv_at = |idx: usize| -> Vec2 {
-                                let v = uvs.get(idx).copied().unwrap_or(Vec2::ZERO);
-                                if v.is_finite() { v } else { Vec2::ZERO }
-                            };
-                            out.push(Triangle {
-                                pos: [p0, p1, p2],
-                                norm: [n_at(i0), n_at(i1), n_at(i2)],
-                                uv: [uv_at(i0), uv_at(i1), uv_at(i2)],
-                                material_idx: mat_idx,
-                            });
-                            Ok(())
-                        };
+                            let mut push_tri =
+                                |a: u32, b: u32, c: u32| -> Result<(), ThreeDError> {
+                                    *attempted_tris = attempted_tris.saturating_add(1);
+                                    if *attempted_tris > MAX_SCENE_TRIANGLES * 2 {
+                                        return Err(ThreeDError::Gltf(format!(
+                                            "scene exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                                        )));
+                                    }
+                                    let (i0, mut i1, mut i2) = (a as usize, b as usize, c as usize);
+                                    if flip_winding {
+                                        std::mem::swap(&mut i1, &mut i2);
+                                    }
+                                    if i0 >= positions.len()
+                                        || i1 >= positions.len()
+                                        || i2 >= positions.len()
+                                    {
+                                        return Ok(());
+                                    }
+                                    let p0 = world.transform_point3(positions[i0]);
+                                    let p1 = world.transform_point3(positions[i1]);
+                                    let p2 = world.transform_point3(positions[i2]);
+                                    if !(p0.is_finite() && p1.is_finite() && p2.is_finite()) {
+                                        return Ok(());
+                                    }
+                                    if out.len() >= MAX_SCENE_TRIANGLES {
+                                        return Err(ThreeDError::Gltf(format!(
+                                            "scene exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
+                                        )));
+                                    }
+                                    let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                                    let n_at = |idx: usize| -> Vec3 {
+                                        normals
+                                            .as_ref()
+                                            .and_then(|ns| ns.get(idx))
+                                            .map(|&n| (normal_mat * n).normalize_or_zero())
+                                            .filter(|v| v.is_finite() && v.length_squared() > 1e-6)
+                                            .unwrap_or(face_n)
+                                    };
+                                    let uv_at = |idx: usize| -> Vec2 {
+                                        let v = uvs.get(idx).copied().unwrap_or(Vec2::ZERO);
+                                        if v.is_finite() { v } else { Vec2::ZERO }
+                                    };
+                                    out.push(Triangle {
+                                        pos: [p0, p1, p2],
+                                        norm: [n_at(i0), n_at(i1), n_at(i2)],
+                                        uv: [uv_at(i0), uv_at(i1), uv_at(i2)],
+                                        material_idx: mat_idx,
+                                    });
+                                    Ok(())
+                                };
 
-                        match mode {
-                            gltf::mesh::Mode::Triangles => {
-                                for tri in raw_indices.as_chunks::<3>().0 {
-                                    push_tri(tri[0], tri[1], tri[2])?;
-                                }
-                            }
-                            gltf::mesh::Mode::TriangleStrip => {
-                                for i in 0..raw_indices.len().saturating_sub(2) {
-                                    if i % 2 == 0 {
-                                        push_tri(raw_indices[i], raw_indices[i + 1], raw_indices[i + 2])?;
-                                    } else {
-                                        push_tri(raw_indices[i + 1], raw_indices[i], raw_indices[i + 2])?;
+                            match prim.mode {
+                                gltf::mesh::Mode::Triangles => {
+                                    for tri in raw_indices.as_chunks::<3>().0 {
+                                        push_tri(tri[0], tri[1], tri[2])?;
                                     }
                                 }
-                            }
-                            gltf::mesh::Mode::TriangleFan => {
-                                for i in 1..raw_indices.len().saturating_sub(1) {
-                                    push_tri(raw_indices[0], raw_indices[i], raw_indices[i + 1])?;
+                                gltf::mesh::Mode::TriangleStrip => {
+                                    for i in 0..raw_indices.len().saturating_sub(2) {
+                                        if i % 2 == 0 {
+                                            push_tri(
+                                                raw_indices[i],
+                                                raw_indices[i + 1],
+                                                raw_indices[i + 2],
+                                            )?;
+                                        } else {
+                                            push_tri(
+                                                raw_indices[i + 1],
+                                                raw_indices[i],
+                                                raw_indices[i + 2],
+                                            )?;
+                                        }
+                                    }
                                 }
+                                gltf::mesh::Mode::TriangleFan => {
+                                    for i in 1..raw_indices.len().saturating_sub(1) {
+                                        push_tri(
+                                            raw_indices[0],
+                                            raw_indices[i],
+                                            raw_indices[i + 1],
+                                        )?;
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -448,8 +698,8 @@ impl Scene3D {
                     world,
                     depth + 1,
                     visited_nodes,
-                    buffers,
-                    default_mat_idx,
+                    attempted_tris,
+                    extracted_meshes,
                     out,
                 )?;
             }
@@ -457,6 +707,7 @@ impl Scene3D {
         }
 
         let mut visited_nodes: usize = 0;
+        let mut attempted_tris: usize = 0;
         if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
             for root in scene.nodes() {
                 visit_node(
@@ -464,8 +715,8 @@ impl Scene3D {
                     Mat4::IDENTITY,
                     1,
                     &mut visited_nodes,
-                    &buffers,
-                    default_mat_idx,
+                    &mut attempted_tris,
+                    &extracted_meshes,
                     &mut triangles,
                 )?;
             }
@@ -484,8 +735,8 @@ impl Scene3D {
                         Mat4::IDENTITY,
                         1,
                         &mut visited_nodes,
-                        &buffers,
-                        default_mat_idx,
+                        &mut attempted_tris,
+                        &extracted_meshes,
                         &mut triangles,
                     )?;
                 }
@@ -984,9 +1235,9 @@ pub fn render_scene_rgb(
 
                 let mapped = aces_tonemap(color);
                 let o = pidx * 3;
-                rgb[o] = (mapped.x.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
-                rgb[o + 1] = (mapped.y.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
-                rgb[o + 2] = (mapped.z.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgb[o] = linear_to_gamma_byte(mapped.x);
+                rgb[o + 1] = linear_to_gamma_byte(mapped.y);
+                rgb[o + 2] = linear_to_gamma_byte(mapped.z);
             }
         }
     }
@@ -1067,20 +1318,58 @@ pub fn render_watermarked_jpeg(
     encode_jpeg_rgb(&rgb, width, height, jpeg_quality)
 }
 
-/// Bounded multi-SKU 3D asset catalog supporting lazy loading, LRU eviction, and cached SSR posters.
+/// Bounded multi-SKU 3D asset catalog supporting lazy loading, single-flight cold loads,
+/// true LRU eviction with byte-budget enforcement, and cached SSR posters.
 #[derive(Clone)]
 pub struct AssetCatalog {
     inner: Arc<RwLock<CatalogInner>>,
+    load_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 struct CatalogInner {
     paths: HashMap<String, PathBuf>,
-    loaded: HashMap<String, Arc<Scene3D>>,
+    loaded: HashMap<String, (Arc<Scene3D>, usize)>,
     loaded_order: VecDeque<String>,
+    loaded_bytes: usize,
     posters: HashMap<String, Arc<Vec<u8>>>,
     poster_order: VecDeque<String>,
     max_loaded: usize,
+    max_loaded_bytes: usize,
     max_posters: usize,
+}
+
+fn promote_lru(order: &mut VecDeque<String>, key: &str) {
+    if order.back().map(|s| s.as_str()) == Some(key) {
+        return;
+    }
+    if let Some(pos) = order.iter().position(|s| s == key) {
+        order.remove(pos);
+    }
+    order.push_back(key.to_string());
+}
+
+fn insert_loaded_lru(guard: &mut CatalogInner, id: String, scene: Arc<Scene3D>) {
+    let bytes = scene.estimated_bytes();
+    if let Some((_, old_bytes)) = guard.loaded.remove(&id) {
+        guard.loaded_bytes = guard.loaded_bytes.saturating_sub(old_bytes);
+        if let Some(pos) = guard.loaded_order.iter().position(|s| s == &id) {
+            guard.loaded_order.remove(pos);
+        }
+    }
+    while (guard.loaded.len() >= guard.max_loaded
+        || (guard.loaded_bytes.saturating_add(bytes) > guard.max_loaded_bytes
+            && !guard.loaded.is_empty()))
+        && !guard.loaded_order.is_empty()
+    {
+        if let Some(evict) = guard.loaded_order.pop_front() {
+            if let Some((_, evicted_bytes)) = guard.loaded.remove(&evict) {
+                guard.loaded_bytes = guard.loaded_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+    }
+    guard.loaded_bytes = guard.loaded_bytes.saturating_add(bytes);
+    guard.loaded_order.push_back(id.clone());
+    guard.loaded.insert(id, (scene, bytes));
 }
 
 impl AssetCatalog {
@@ -1089,16 +1378,27 @@ impl AssetCatalog {
     }
 
     pub fn with_limits(max_loaded: usize, max_posters: usize) -> Self {
+        Self::with_byte_limits(max_loaded, MAX_CATALOG_LOADED_BYTES, max_posters)
+    }
+
+    pub fn with_byte_limits(
+        max_loaded: usize,
+        max_loaded_bytes: usize,
+        max_posters: usize,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(CatalogInner {
                 paths: HashMap::new(),
                 loaded: HashMap::new(),
                 loaded_order: VecDeque::new(),
+                loaded_bytes: 0,
                 posters: HashMap::new(),
                 poster_order: VecDeque::new(),
                 max_loaded: max_loaded.max(1),
+                max_loaded_bytes: max_loaded_bytes.max(1),
                 max_posters: max_posters.max(1),
             })),
+            load_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1111,23 +1411,19 @@ impl AssetCatalog {
     pub fn insert_loaded(&self, scene: Scene3D) {
         if let Ok(mut guard) = self.inner.write() {
             let id = scene.id.clone();
-            let existed = guard.loaded.contains_key(&id);
-            if !existed {
-                if guard.loaded.len() >= guard.max_loaded {
-                    if let Some(evict) = guard.loaded_order.pop_front() {
-                        guard.loaded.remove(&evict);
-                    }
-                }
-                guard.loaded_order.push_back(id.clone());
-            }
-            guard.loaded.insert(id, Arc::new(scene));
+            insert_loaded_lru(&mut guard, id, Arc::new(scene));
         }
     }
 
     pub fn register_dir(&self, dir: &Path) -> Result<usize, ThreeDError> {
+        let canon_dir = std::fs::canonicalize(dir)?;
         let mut count = 0;
-        for entry in std::fs::read_dir(dir)? {
+        for entry in std::fs::read_dir(&canon_dir)? {
             let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let path = entry.path();
             if path
                 .extension()
@@ -1135,8 +1431,12 @@ impl AssetCatalog {
                 .map(|s| s.eq_ignore_ascii_case("glb"))
                 .unwrap_or(false)
             {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    self.register_file(stem.to_string(), path);
+                let canon_path = match std::fs::canonicalize(&path) {
+                    Ok(p) if p.starts_with(&canon_dir) && p.is_file() => p,
+                    _ => continue,
+                };
+                if let Some(stem) = canon_path.file_stem().and_then(|s| s.to_str()) {
+                    self.register_file(stem.to_string(), canon_path);
                     count += 1;
                 }
             }
@@ -1166,9 +1466,11 @@ impl AssetCatalog {
     }
 
     pub fn get_scene(&self, asset_id: &str) -> Result<Arc<Scene3D>, ThreeDError> {
-        if let Ok(guard) = self.inner.read() {
-            if let Some(s) = guard.loaded.get(asset_id) {
-                return Ok(Arc::clone(s));
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some((s, _)) = guard.loaded.get(asset_id) {
+                let scene = Arc::clone(s);
+                promote_lru(&mut guard.loaded_order, asset_id);
+                return Ok(scene);
             }
         }
         let path = {
@@ -1182,45 +1484,77 @@ impl AssetCatalog {
                 .cloned()
                 .ok_or_else(|| ThreeDError::AssetNotFound(asset_id.into()))?
         };
+        // Per-asset single-flight mutex prevents concurrent cold-cache thundering herds.
+        let asset_lock = {
+            let mut map = self
+                .load_locks
+                .lock()
+                .map_err(|_| ThreeDError::AssetNotFound(asset_id.into()))?;
+            Arc::clone(
+                map.entry(asset_id.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _inflight = asset_lock
+            .lock()
+            .map_err(|_| ThreeDError::AssetNotFound(asset_id.into()))?;
+
+        // Re-check cache after acquiring single-flight lock.
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some((s, _)) = guard.loaded.get(asset_id) {
+                let scene = Arc::clone(s);
+                promote_lru(&mut guard.loaded_order, asset_id);
+                return Ok(scene);
+            }
+        }
+
         let scene = Arc::new(Scene3D::from_glb_file(asset_id, &path)?);
         if let Ok(mut guard) = self.inner.write() {
-            let existed = guard.loaded.contains_key(asset_id);
-            if !existed {
-                if guard.loaded.len() >= guard.max_loaded {
-                    if let Some(evict) = guard.loaded_order.pop_front() {
-                        guard.loaded.remove(&evict);
-                    }
-                }
-                guard.loaded_order.push_back(asset_id.to_string());
+            if scene.estimated_bytes() <= guard.max_loaded_bytes {
+                insert_loaded_lru(&mut guard, asset_id.to_string(), Arc::clone(&scene));
             }
-            guard.loaded.insert(asset_id.to_string(), Arc::clone(&scene));
         }
         Ok(scene)
     }
 
     /// Get or lazily render a CDN-cacheable SSR poster JPEG (`640×400`) for `0 CLS` embeds.
     pub fn get_poster_jpeg(&self, asset_id: &str) -> Result<Arc<Vec<u8>>, ThreeDError> {
-        if let Ok(guard) = self.inner.read() {
+        if let Ok(mut guard) = self.inner.write() {
             if let Some(p) = guard.posters.get(asset_id) {
-                return Ok(Arc::clone(p));
+                let jpg = Arc::clone(p);
+                promote_lru(&mut guard.poster_order, asset_id);
+                return Ok(jpg);
             }
         }
         let scene = self.get_scene(asset_id)?;
         let rgb = render_scene_rgb(&scene, OrbitCamera::default(), 640, 400, &[0u8; 32], false);
         let jpg = Arc::new(encode_jpeg_rgb(&rgb, 640, 400, 86)?);
         if let Ok(mut guard) = self.inner.write() {
-            let existed = guard.posters.contains_key(asset_id);
-            if !existed {
-                if guard.posters.len() >= guard.max_posters {
-                    if let Some(evict) = guard.poster_order.pop_front() {
-                        guard.posters.remove(&evict);
-                    }
+            if !guard.posters.contains_key(asset_id) && guard.posters.len() >= guard.max_posters {
+                if let Some(evict) = guard.poster_order.pop_front() {
+                    guard.posters.remove(&evict);
                 }
-                guard.poster_order.push_back(asset_id.to_string());
             }
+            promote_lru(&mut guard.poster_order, asset_id);
             guard.posters.insert(asset_id.to_string(), Arc::clone(&jpg));
         }
         Ok(jpg)
+    }
+
+    /// Atomically returns a cached poster JPEG and promotes its LRU entry (zero TOCTOU).
+    pub fn get_cached_poster_jpeg(&self, asset_id: &str) -> Option<Arc<Vec<u8>>> {
+        let mut guard = self.inner.write().ok()?;
+        let jpg = guard.posters.get(asset_id).map(Arc::clone)?;
+        promote_lru(&mut guard.poster_order, asset_id);
+        Some(jpg)
+    }
+
+    /// Current cached poster presence check.
+    pub fn has_cached_poster(&self, asset_id: &str) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.posters.contains_key(asset_id))
+            .unwrap_or(false)
     }
 }
 
@@ -1234,7 +1568,6 @@ impl Default for AssetCatalog {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use image::ImageReader;
     use vs_watermark::decode_frame_rgb_blind;
 
     #[test]
@@ -1437,5 +1770,87 @@ mod tests {
         let tri_glb = build_synthetic_glb(&format!("[{}]", tri_dag.join(",")), 300);
         let err_tri = Scene3D::from_glb_bytes("tri_cap", &tri_glb).unwrap_err();
         assert!(err_tri.to_string().contains("max triangle limit"));
+    }
+
+    #[test]
+    fn glb_image_bomb_oversized_normals_and_lru_catalog_are_bounded() {
+        fn png_crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let crc = png_crc32(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        // 1. Minimal valid PNG (real CRC32 + IEND) claiming 10000x10000 dimensions (decompression bomb)
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // width > MAX_IMAGE_DIM
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // height > MAX_IMAGE_DIM
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type RGBA, etc.
+        push_png_chunk(&mut fake_png, b"IHDR", &ihdr);
+        push_png_chunk(&mut fake_png, b"IEND", &[]);
+
+        let mut bin = fake_png.clone();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{blen}}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{plen}}}],"#,
+                r#""images":[{{"bufferView":0,"mimeType":"image/png"}}]}}"#
+            ),
+            blen = bin.len(),
+            plen = fake_png.len()
+        );
+        let mut jb = json.into_bytes();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        let err = Scene3D::from_glb_bytes("png_bomb", &glb).unwrap_err();
+        assert!(
+            err.to_string().contains("Image size exceeds limit"),
+            "unexpected error: {err}"
+        );
+
+        // 2. True LRU eviction promotes recently accessed scenes
+        let tiny_glb = build_synthetic_glb(r#"[{"mesh":0}]"#, 1);
+        let s_a = Scene3D::from_glb_bytes("a", &tiny_glb).unwrap();
+        let s_b = Scene3D::from_glb_bytes("b", &tiny_glb).unwrap();
+        let s_c = Scene3D::from_glb_bytes("c", &tiny_glb).unwrap();
+        let cat = AssetCatalog::with_limits(2, 4);
+        cat.insert_loaded(s_a);
+        cat.insert_loaded(s_b);
+        // Touch "a" so "b" becomes least-recently-used
+        assert!(cat.get_scene("a").is_ok());
+        cat.insert_loaded(s_c);
+        assert!(cat.contains("a"), "LRU hit 'a' should remain cached");
+        assert!(!cat.contains("b"), "LRU victim 'b' should be evicted");
+        assert!(cat.contains("c"));
     }
 }

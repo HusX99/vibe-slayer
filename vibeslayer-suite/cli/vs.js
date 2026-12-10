@@ -116,7 +116,7 @@ function printHelp() {
   console.log(`vibeslayer-suite CLI (v${CONFIG.VERSION})
 
 Protect a file or an entire repo in one command:
-  vs <file-or-folder> [-o <output>] [--standalone] [--seal-all] [--vault]
+  vs <file-or-folder> [-o <output>] [--seal-all] [--vault]
 
 Everyday commands:
   vs demo                       Build, protect, test, run, watermark, and unseal a sample repo
@@ -124,13 +124,12 @@ Everyday commands:
   vs <dir>                      Protect repo into <dir>-protected + auto-verify every output
   vs <file>                     Auto-protect file (.protected, .vspk3, .vs3d, or .vault.elf)
   vs test <protected>           Verify encryption, tamper rejection, ptrace rejection & CET
-  vs run <protected-bin> [-- args...]   Run a protected executable safely (FD 3 lease key)
+  vs run <protected-bin> [-- args...]   Run a protected executable safely (authenticated runtime)
   vs unseal <protected> [-o <dest>]     Restore original files and check every SHA-256
   vs watermark <file.vs3d> --buyer "alice@co" [-o pos.bin]
   vs trace <pos.bin> [--model <file.vs3d>]
 
 Common options:
-  --standalone       Allow wrapped executables to run without .vibeslayer/keys.json
   --seal-all         In repo mode, encrypt public files (README, CSS, etc.) too
   --vault            Force small secrets (<=4096B) into memfd_secret ELF vault
   --keys <file>      Use a custom keys.json instead of auto .vibeslayer/keys.json
@@ -242,7 +241,7 @@ async function main() {
   if (cmd === "run") {
     const { targetPath, passArgs, opts } = parseRunArgs(rest);
     if (!targetPath) {
-      throw new Error("Usage: ./protect run <protected-executable> [-- args...]");
+      throw new Error("Usage: vs run <protected-executable> [-- args...]");
     }
     const res = await auto.spawnProtectedAsync(targetPath, passArgs, opts);
     process.exitCode = res.status;
@@ -254,7 +253,7 @@ async function main() {
 
   if (cmd === "protect" || cmd === "auto") {
     if (!target) {
-      throw new Error("Usage: ./protect <file-or-dir> [-o <output>] [--standalone] [--seal-all]");
+      throw new Error("Usage: vs <file-or-dir> [-o <output>] [--seal-all] [--vault]");
     }
     const res = await auto.protectTarget(target, opts);
     if (opts.json) {
@@ -270,14 +269,14 @@ async function main() {
       console.log(`[+] Self-test verified: PASS (entropy ${res.selfCheck.checks.entropyBitsPerByte} bits/B)`);
       printWarnings(res.secretWarnings);
       console.log("\nNext commands you can run:");
-      console.log(`  ./protect test ${JSON.stringify(res.outputPath)}`);
-      if (res.engine === "wrap-elf" || res.engine === "freestanding-vault") {
-        console.log(`  ./protect run ${JSON.stringify(res.outputPath)}`);
+      console.log(`  vs test ${JSON.stringify(res.outputPath)}`);
+      if (res.engine === "native-vault" || res.engine === "vspk3-exec") {
+        console.log(`  vs run ${JSON.stringify(res.outputPath)}`);
       } else {
-        console.log(`  ./protect unseal ${JSON.stringify(res.outputPath)}`);
+        console.log(`  vs unseal ${JSON.stringify(res.outputPath)}`);
       }
       if (res.companionVs3dPath) {
-        console.log(`  ./protect watermark ${JSON.stringify(res.companionVs3dPath)} --buyer "alice"`);
+        console.log(`  vs watermark ${JSON.stringify(res.companionVs3dPath)} --buyer "alice"`);
       }
     } else {
       console.log(`[+] Protected repo (${res.counts.total} files): ${res.outputDir}`);
@@ -289,14 +288,14 @@ async function main() {
       console.log(`[+] Auto-verification across ${res.selfCheck.testedCount} outputs: PASS`);
       printWarnings(res.secretWarnings);
       console.log("\nNext commands you can run:");
-      console.log(`  ./protect test ${JSON.stringify(res.outputDir)}`);
-      console.log(`  ./protect unseal ${JSON.stringify(res.outputDir)}`);
+      console.log(`  vs test ${JSON.stringify(res.outputDir)}`);
+      console.log(`  vs unseal ${JSON.stringify(res.outputDir)}`);
     }
     return;
   }
 
   if (cmd === "scan") {
-    if (!target) throw new Error("Usage: ./protect scan <file-or-dir>");
+    if (!target) throw new Error("Usage: vs scan <file-or-dir>");
     const res = auto.scanTarget(target, opts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -312,7 +311,7 @@ async function main() {
   }
 
   if (cmd === "test" || cmd === "verify-auto") {
-    if (!target) throw new Error("Usage: ./protect test <protected-file-or-dir>");
+    if (!target) throw new Error("Usage: vs test <protected-file-or-dir>");
     const res = await auto.testProtectedTarget(target, opts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -332,7 +331,7 @@ async function main() {
   }
 
   if (cmd === "unseal") {
-    if (!target) throw new Error("Usage: ./protect unseal <protected-file-or-dir> [-o <dest>]");
+    if (!target) throw new Error("Usage: vs unseal <protected-file-or-dir> [-o <dest>]");
     const res = auto.unsealTarget(target, opts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -343,14 +342,14 @@ async function main() {
     } else {
       console.log(`[+] Unsealed ${res.restoredCount} files into: ${res.outputDir}`);
       if (res.skippedExecutables.length > 0) {
-        console.log(`    Note: ${res.skippedExecutables.length} hardened executable(s) kept protected (use './protect run <file>')`);
+        console.log(`    Note: ${res.skippedExecutables.length} hardened executable(s) kept protected (use 'vs run <file>')`);
       }
     }
     return;
   }
 
   if (cmd === "watermark") {
-    if (!target) throw new Error("Usage: ./protect watermark <model.vs3d> [--buyer <name> | --id <16hex>]");
+    if (!target) throw new Error("Usage: vs watermark <model.vs3d> [--buyer <name> | --id <16hex>]");
     const res = auto.watermarkModel(target, opts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -358,12 +357,12 @@ async function main() {
     }
     console.log(`[+] Embedded 64-bit WM64 watermark (${res.wmIdHex}${res.buyer ? ` / buyer=${res.buyer}` : ""})`);
     console.log(`[+] Output positions: ${res.outPositions}`);
-    console.log(`    Test trace: ./protect trace ${JSON.stringify(res.outPositions)}`);
+    console.log(`    Test trace: vs trace ${JSON.stringify(res.outPositions)}`);
     return;
   }
 
   if (cmd === "trace") {
-    if (!target) throw new Error("Usage: ./protect trace <positions.bin> [--model <file.vs3d>]");
+    if (!target) throw new Error("Usage: vs trace <positions.bin> [--model <file.vs3d>]");
     const res = auto.traceLeakedPositions(target, opts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -388,8 +387,8 @@ async function main() {
       `[+] Verified end-to-end: test=PASS, exec=${JSON.stringify(res.execCheckOutput)}, watermark=${res.watermarkBuyer} (${res.watermarkIdHex}), unsealed=${res.unsealedFilesCount} files`
     );
     console.log("\nTry inspecting the protected files yourself:");
-    console.log(`  ./protect test ${JSON.stringify(res.protectedDir)}`);
-    console.log(`  ./protect run ${JSON.stringify(path.join(res.protectedDir, "bin/license_tool"))} 99`);
+    console.log(`  vs test ${JSON.stringify(res.protectedDir)}`);
+    console.log(`  vs run ${JSON.stringify(path.join(res.protectedDir, "bin/license_tool.protected"))} 99`);
     return;
   }
 

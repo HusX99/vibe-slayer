@@ -73,6 +73,7 @@ export interface PolicyConfig {
   signingSecret: Buffer | string;
   defaultLeaseTtlMs?: number;
   maxBodyBytes?: number;
+  bodyTimeoutMs?: number;
   onDecision?: (event: PolicyDecisionEvent) => void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   actions: Record<string, ActionDefinition<any, any>>;
@@ -84,7 +85,7 @@ export interface PolicyGateway {
   handleNodeRequest(req: IncomingMessage, res: ServerResponse, opts?: { prefix?: string }): Promise<void>;
   issueLease(opts: {
     subject: string;
-    scopes?: string[];
+    scopes?: readonly string[];
     origin?: string;
     action?: string;
     ttlMs?: number;
@@ -117,7 +118,11 @@ export declare function sealAssetAes256Gcm(
   aadText?: string
 ): { iv: Buffer; tag: Buffer; ciphertext: Buffer; aad: string };
 export declare function unsealAssetAes256Gcm(
-  envelope: { iv: Buffer | string; tag: Buffer | string; ciphertext: Buffer | string },
+  envelope: {
+    iv: Buffer | Uint8Array | string;
+    tag: Buffer | Uint8Array | string;
+    ciphertext: Buffer | Uint8Array | string;
+  },
   keyBytes: Buffer | Uint8Array,
   expectedAadText?: string
 ): Buffer;

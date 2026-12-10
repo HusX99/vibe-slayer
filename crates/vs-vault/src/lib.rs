@@ -799,8 +799,12 @@ pub fn seal_vspk3_v1(
         .map_err(|_| VaultError::AuthenticationFailed)?;
     let cmt4 = hmac_sha256_parts(cmt_key.as_bytes(), &[&nonce, &info]);
 
-    let unpadded = 4 + plaintext.len();
-    let padded_len = unpadded.div_ceil(VSPK3_V1_PAD_QUANTUM) * VSPK3_V1_PAD_QUANTUM;
+    let unpadded = 4usize
+        .checked_add(plaintext.len())
+        .ok_or(VaultError::InvalidMetadata)?;
+    let padded_len = unpadded
+        .checked_next_multiple_of(VSPK3_V1_PAD_QUANTUM)
+        .ok_or(VaultError::InvalidMetadata)?;
     let mut padded = Zeroizing::new(vec![0u8; padded_len]);
     padded[0..4].copy_from_slice(&(plaintext.len() as u32).to_le_bytes());
     padded[4..4 + plaintext.len()].copy_from_slice(plaintext);
@@ -890,7 +894,7 @@ pub fn unseal_vspk3_v1(
         return Err(VaultError::AuthenticationFailed);
     }
     let plain_len = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]) as usize;
-    if 4 + plain_len > inner.len() {
+    if plain_len > inner.len() - 4 {
         inner.zeroize();
         return Err(VaultError::AuthenticationFailed);
     }
@@ -924,6 +928,9 @@ pub fn pack_vspk2(
         || db.contains(&0)
         || ab.contains(&0)
         || cb.contains(&0)
+        || db.contains(&b'|')
+        || ab.contains(&b'|')
+        || cb.contains(&b'|')
     {
         return Err(VaultError::InvalidMetadata);
     }
@@ -989,6 +996,9 @@ pub fn unseal_vspk2(
         .map_err(|_| VaultError::AuthenticationFailed)?;
     if dom != expected_domain
         || ctx != expected_context
+        || dom.contains('\0')
+        || aid.contains('\0')
+        || ctx.contains('\0')
         || expected_asset_id.is_some_and(|want| want != aid)
     {
         return Err(VaultError::AuthenticationFailed);
@@ -1101,5 +1111,115 @@ mod tests {
         let s2 = pack_vspk2(&mk, "backend", "cfg", "prod", msg).unwrap();
         assert_eq!(unseal_vspk2(&mk, "backend", Some("cfg"), "prod", &s2).unwrap(), msg);
         assert!(unseal_vspk2(&mk, "backend", Some("other"), "prod", &s2).is_err());
+        // VSPK2 rejects pipe delimiter to prevent AAD collision across (domain, asset_id, context)
+        assert!(matches!(
+            pack_vspk2(&mk, "a|b", "b", "c", msg),
+            Err(VaultError::InvalidMetadata)
+        ));
+    }
+
+    #[test]
+    fn deterministic_fuzz_vspk3_v2_mutations_and_cross_cipher_separation() {
+        let mut seed: u64 = 0x51A7_E123_9E37_79B9;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mk = SecretKey32::from_bytes([0x42u8; 32]);
+        let edge_sizes = [0usize, 1, 1020, 1021, 65535, 65536, 65537, 131072, 131073];
+        for &sz in &edge_sizes {
+            let mut plain = vec![0u8; sz];
+            for b in &mut plain {
+                *b = (next_u64() & 0xff) as u8;
+            }
+            for &alg in &[AeadAlg::Aes256Gcm, AeadAlg::ChaCha20Poly1305] {
+                let sealed = seal_vspk3_v2(&mk, alg, "dom|with|pipe", "asset-1", "prod", &plain).unwrap();
+                assert_eq!(
+                    unseal_vspk3_v2(&mk, alg, "dom|with|pipe", "asset-1", "prod", &sealed).unwrap(),
+                    plain
+                );
+                // Cross-cipher domain separation must reject cleanly
+                let other_alg = match alg {
+                    AeadAlg::Aes256Gcm => AeadAlg::ChaCha20Poly1305,
+                    AeadAlg::ChaCha20Poly1305 => AeadAlg::Aes256Gcm,
+                };
+                assert!(matches!(
+                    unseal_vspk3_v2(&mk, other_alg, "dom|with|pipe", "asset-1", "prod", &sealed),
+                    Err(VaultError::AuthenticationFailed)
+                ));
+                // Random-access reader parity
+                let mut ra = Vspk3V2RandomAccess::open(
+                    &mk,
+                    alg,
+                    "dom|with|pipe",
+                    "asset-1",
+                    "prod",
+                    Cursor::new(&sealed),
+                )
+                .unwrap();
+                let mut reconstructed = Vec::new();
+                for c in 0..ra.chunk_count() {
+                    reconstructed.extend_from_slice(&ra.read_chunk(c).unwrap());
+                }
+                assert_eq!(reconstructed, plain);
+            }
+        }
+
+        // 500 seeded single-bit flips, truncations, appends, and random garbage blobs
+        let base_plain: Vec<u8> = (0..70_000usize).map(|i| (i.wrapping_mul(37) & 0xff) as u8).collect();
+        let base_sealed = seal_vspk3_v2(&mk, AeadAlg::Aes256Gcm, "fuzz", "v2", "prod", &base_plain).unwrap();
+        for iter in 0..500usize {
+            let mode = iter % 4;
+            let mutated = match mode {
+                0 => {
+                    let mut m = base_sealed.clone();
+                    let pos = (next_u64() as usize) % m.len();
+                    let bit = 1u8 << ((next_u64() as usize) % 8);
+                    m[pos] ^= bit;
+                    m
+                }
+                1 => {
+                    let trunc = (next_u64() as usize) % base_sealed.len();
+                    base_sealed[..trunc].to_vec()
+                }
+                2 => {
+                    let mut m = base_sealed.clone();
+                    let extra = 1 + ((next_u64() as usize) % 64);
+                    for _ in 0..extra {
+                        m.push((next_u64() & 0xff) as u8);
+                    }
+                    m
+                }
+                _ => {
+                    let len = (next_u64() as usize) % 4096;
+                    (0..len).map(|_| (next_u64() & 0xff) as u8).collect()
+                }
+            };
+            assert!(
+                unseal_vspk3_v2(&mk, AeadAlg::Aes256Gcm, "fuzz", "v2", "prod", &mutated).is_err(),
+                "mutation iter={iter} mode={mode} unexpectedly passed unseal"
+            );
+            if let Ok(mut ra) = Vspk3V2RandomAccess::open(
+                &mk,
+                AeadAlg::Aes256Gcm,
+                "fuzz",
+                "v2",
+                "prod",
+                Cursor::new(&mutated),
+            ) {
+                let mut all_ok = true;
+                for c in 0..ra.chunk_count() {
+                    if ra.read_chunk(c).is_err() {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                assert!(!all_ok, "mutation iter={iter} mode={mode} passed all random-access chunks");
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 #ifndef VS_CRYPTO_CORE_H
 #define VS_CRYPTO_CORE_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -304,6 +305,8 @@ static void vs_sha256_blocks_shani(uint32_t state[8], const uint8_t *data, size_
     state[5] = out_abef[0];
     state[6] = out_cdgh[1];
     state[7] = out_cdgh[0];
+    vs_secure_zero(out_abef, sizeof(out_abef));
+    vs_secure_zero(out_cdgh, sizeof(out_cdgh));
 }
 #endif
 
@@ -786,7 +789,7 @@ static inline void vs_poly1305_limbs44_to_26(
     x[0] = v0 & 0x3ffffffULL;
     x[1] = (v0 >> 26) | ((v1 & 0xffULL) << 18);
     x[2] = (v1 >> 8) & 0x3ffffffULL;
-    x[3] = (v1 >> 34) | ((v2 & 0xffffULL) << 10);
+    x[3] = (v1 >> 34) + ((v2 & 0xffffULL) << 10);
     x[4] = v2 >> 16;
 }
 
@@ -963,6 +966,14 @@ static void vs_poly1305_blocks_avx2(vs_poly1305_state *st, const uint8_t *m, siz
     st->h[0] = u0 | ((u1 & 0x3ffffULL) << 26);
     st->h[1] = (u1 >> 18) | (u2 << 8) | ((u3 & 0x3ffULL) << 34);
     st->h[2] = (u3 >> 10) | (u4 << 16);
+    vs_secure_zero(r2k, sizeof(r2k));
+    vs_secure_zero(r3k, sizeof(r3k));
+    vs_secure_zero(r4k, sizeof(r4k));
+    vs_secure_zero(h26, sizeof(h26));
+    vs_secure_zero(r1_26, sizeof(r1_26));
+    vs_secure_zero(r2_26, sizeof(r2_26));
+    vs_secure_zero(r3_26, sizeof(r3_26));
+    vs_secure_zero(r4_26, sizeof(r4_26));
 }
 #endif
 
@@ -1044,6 +1055,9 @@ static void vs_poly1305_blocks(vs_poly1305_state *st, const uint8_t *m, size_t b
             m += 64;
             bytes -= 64;
         }
+        vs_secure_zero(r2k, sizeof(r2k));
+        vs_secure_zero(r3k, sizeof(r3k));
+        vs_secure_zero(r4k, sizeof(r4k));
     }
 
     while (bytes >= 16U) {
@@ -1247,12 +1261,16 @@ static inline int vs_chacha20_poly1305_verify(
     vs_poly1305_finish(&st, computed);
     vs_secure_zero(otk, sizeof(otk));
 
-    uint8_t diff = 0;
+    volatile uint8_t diff = 0;
     for (int i = 0; i < 16; i++) {
-        diff |= (uint8_t)(computed[i] ^ tag[i]);
+        diff = (uint8_t)(diff | (uint8_t)(computed[i] ^ tag[i]));
     }
+    uint8_t res_diff = diff;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(res_diff));
+#endif
     vs_secure_zero(computed, sizeof(computed));
-    return (diff == 0U) ? 0 : -1;
+    return (res_diff == 0U) ? 0 : -1;
 }
 
 static inline int vs_chacha20_poly1305_open(
@@ -1272,8 +1290,9 @@ static inline int vs_chacha20_poly1305_open(
 }
 
 static inline int vs_hex_decode(const char *hex, uint8_t *out, size_t max_bytes) {
+    if (!hex || (!out && max_bytes > 0U) || max_bytes > (size_t)INT_MAX) return -1;
     size_t len = strlen(hex);
-    if ((len & 1U) != 0 || (len / 2U) > max_bytes) return -1;
+    if ((len & 1U) != 0 || (len / 2U) > max_bytes || (len / 2U) > (size_t)INT_MAX) return -1;
     for (size_t i = 0; i < len / 2U; i++) {
         uint8_t v = 0;
         for (int j = 0; j < 2; j++) {

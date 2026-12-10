@@ -19,59 +19,115 @@ function vsError(code, message) {
   return err;
 }
 
-function validateParamRule(name, rule) {
-  if (!rule || typeof rule !== "object" || !CONFIG.PARAM_TYPES.has(rule.type)) {
+function normalizeParamRule(name, rule) {
+  if (!rule || typeof rule !== "object" || Array.isArray(rule) || !CONFIG.PARAM_TYPES.has(rule.type)) {
     throw vsError("INVALID_POLICY", `Unsupported param rule for ${name}`);
   }
-  if (
-    (rule.type === "int" || rule.type === "number") &&
-    rule.min !== undefined &&
-    rule.max !== undefined &&
-    rule.min > rule.max
-  ) {
-    throw vsError("INVALID_POLICY", `min > max for ${name}`);
+  const normalized = { type: rule.type };
+  if (rule.optional !== undefined) {
+    normalized.optional = Boolean(rule.optional);
   }
-  if (rule.type === "enum" && (!Array.isArray(rule.values) || rule.values.length === 0)) {
-    throw vsError("INVALID_POLICY", `Empty enum for ${name}`);
+  if (rule.type === "int" || rule.type === "number") {
+    if (rule.min !== undefined) {
+      if (typeof rule.min !== "number" || !Number.isFinite(rule.min)) {
+        throw vsError("INVALID_POLICY", `Invalid min for ${name}`);
+      }
+      normalized.min = rule.min;
+    }
+    if (rule.max !== undefined) {
+      if (typeof rule.max !== "number" || !Number.isFinite(rule.max)) {
+        throw vsError("INVALID_POLICY", `Invalid max for ${name}`);
+      }
+      normalized.max = rule.max;
+    }
+    if (normalized.min !== undefined && normalized.max !== undefined && normalized.min > normalized.max) {
+      throw vsError("INVALID_POLICY", `min > max for ${name}`);
+    }
+  }
+  if (rule.type === "string") {
+    if (rule.minLength !== undefined) {
+      if (!Number.isInteger(rule.minLength) || rule.minLength < 0) {
+        throw vsError("INVALID_POLICY", `Invalid minLength for ${name}`);
+      }
+      normalized.minLength = rule.minLength;
+    }
+    if (rule.maxLength !== undefined) {
+      if (!Number.isInteger(rule.maxLength) || rule.maxLength < 0) {
+        throw vsError("INVALID_POLICY", `Invalid maxLength for ${name}`);
+      }
+      normalized.maxLength = rule.maxLength;
+    }
+    if (normalized.minLength !== undefined && normalized.maxLength !== undefined && normalized.minLength > normalized.maxLength) {
+      throw vsError("INVALID_POLICY", `minLength > maxLength for ${name}`);
+    }
+  }
+  if (rule.type === "enum") {
+    if (!Array.isArray(rule.values) || rule.values.length === 0) {
+      throw vsError("INVALID_POLICY", `Empty enum for ${name}`);
+    }
+    normalized.values = Object.freeze([...rule.values]);
+  }
+  return Object.freeze(normalized);
+}
+
+function assertNoPipeDelimiter(label, value) {
+  if (typeof value !== "string" || value.includes("|")) {
+    throw vsError("INVALID_IDENTIFIER", `${label} must be a string without '|' delimiter`);
   }
 }
 
 function defineSuitePolicy(raw) {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw vsError("INVALID_POLICY", "Policy configuration object required");
   }
-  const masterKey = Buffer.isBuffer(raw.masterKey)
-    ? Buffer.from(raw.masterKey)
-    : typeof raw.masterKey === "string"
-      ? Buffer.from(raw.masterKey, "hex")
-      : null;
+  let masterKey = null;
+  if (Buffer.isBuffer(raw.masterKey) || raw.masterKey instanceof Uint8Array) {
+    masterKey = Buffer.from(raw.masterKey);
+  } else if (typeof raw.masterKey === "string") {
+    if (!/^[0-9a-fA-F]{64}$/.test(raw.masterKey)) {
+      throw vsError("INVALID_POLICY", "masterKey hex string must be 64 hex chars (32 bytes)");
+    }
+    masterKey = Buffer.from(raw.masterKey, "hex");
+  }
   if (!masterKey || masterKey.length !== 32) {
     throw vsError("INVALID_POLICY", "masterKey must be 32 bytes");
   }
   if (!raw.signingPrivateKeyPem || !raw.signingPublicKeyPem) {
     throw vsError("INVALID_POLICY", "Ed25519 signing keypair PEMs required");
   }
-  if (!raw.actions || typeof raw.actions !== "object" || Object.keys(raw.actions).length === 0) {
+  if (!raw.actions || typeof raw.actions !== "object" || Array.isArray(raw.actions) || Object.keys(raw.actions).length === 0) {
     throw vsError("INVALID_POLICY", "At least one action required");
   }
 
-  const actions = {};
+  const actions = Object.create(null);
   for (const [name, spec] of Object.entries(raw.actions)) {
-    if (!spec || !CONFIG.PRODUCTS.has(spec.product)) {
+    if (!spec || typeof spec !== "object" || !CONFIG.PRODUCTS.has(spec.product)) {
       throw vsError("INVALID_POLICY", `Unsupported product on action ${name}`);
     }
-    const params = spec.params || {};
-    for (const [pName, pRule] of Object.entries(params)) {
-      validateParamRule(pName, pRule);
+    const rawParams = spec.params || {};
+    if (typeof rawParams !== "object" || Array.isArray(rawParams)) {
+      throw vsError("INVALID_POLICY", `Action ${name} params must be an object`);
+    }
+    const paramsMap = Object.create(null);
+    for (const [pName, pRule] of Object.entries(rawParams)) {
+      paramsMap[pName] = normalizeParamRule(pName, pRule);
+    }
+    const ttlMs = spec.ttlMs ?? CONFIG.DEFAULT_TTL_MS;
+    if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw vsError("INVALID_POLICY", `Invalid ttlMs for ${name}`);
+    }
+    const maxUses = spec.maxUses ?? 1;
+    if (maxUses !== Infinity && (!Number.isInteger(maxUses) || maxUses < 1)) {
+      throw vsError("INVALID_POLICY", `Invalid maxUses for ${name}`);
     }
     actions[name] = Object.freeze({
       name,
       product: spec.product,
-      params: Object.freeze({ ...params }),
+      params: Object.freeze(paramsMap),
       allowedOrigins: Object.freeze([...(spec.allowedOrigins || [])]),
       requiredScopes: Object.freeze([...(spec.requiredScopes || [])]),
-      ttlMs: spec.ttlMs ?? CONFIG.DEFAULT_TTL_MS,
-      maxUses: spec.maxUses ?? 1,
+      ttlMs,
+      maxUses,
       watermark: Boolean(spec.watermark),
     });
   }
@@ -91,13 +147,13 @@ function validateActionParams(rules, candidate) {
     throw vsError("BAD_PARAMS", "Params must be an object");
   }
   for (const k of Object.keys(candidate)) {
-    if (!Object.prototype.hasOwnProperty.call(rules, k)) {
+    if (!Object.hasOwn(rules, k)) {
       throw vsError("UNKNOWN_PARAM", `Unexpected parameter ${k}`);
     }
   }
-  const clean = {};
+  const clean = Object.create(null);
   for (const [name, rule] of Object.entries(rules)) {
-    const v = candidate[name];
+    const v = Object.hasOwn(candidate, name) ? candidate[name] : undefined;
     if (v === undefined) {
       if (rule.optional) continue;
       throw vsError("MISSING_PARAM", `Missing parameter ${name}`);
@@ -129,17 +185,26 @@ function validateActionParams(rules, candidate) {
     }
     clean[name] = v;
   }
-  return clean;
+  return { ...clean };
 }
 
 function deriveAssetKey32(masterKey, domain, assetId, origin = "") {
+  assertNoPipeDelimiter("domain", domain);
+  assertNoPipeDelimiter("assetId", assetId);
+  assertNoPipeDelimiter("origin", origin);
   const info = `VSPK_KEY_V1|${domain}|${assetId}|${origin}`;
   return Buffer.from(crypto.hkdfSync("sha256", masterKey, Buffer.from(assetId, "utf8"), Buffer.from(info, "utf8"), 32));
 }
 
 function packVspk({ key32, domain, assetId, origin = "", cipher = "aes-256-gcm", plainBytes }) {
+  assertNoPipeDelimiter("domain", domain);
+  assertNoPipeDelimiter("assetId", assetId);
+  assertNoPipeDelimiter("origin", origin);
   const plain = Buffer.isBuffer(plainBytes) ? plainBytes : Buffer.from(plainBytes);
   const hdrJson = Buffer.from(JSON.stringify({ domain, assetId, origin }), "utf8");
+  if (hdrJson.length > 0xffff) {
+    throw vsError("BAD_VSPK", "VSPK JSON header exceeds 65535 bytes");
+  }
   const aad = Buffer.from(`VSPK1|${domain}|${assetId}|${origin}`, "utf8");
   const iv = crypto.randomBytes(12);
   const cipherId = cipher === "chacha20-poly1305" ? 2 : 1;
@@ -177,9 +242,21 @@ function parseVspkHeader(vspkBytes) {
   }
   const iv = buf.subarray(8, 20);
   const tag = buf.subarray(20, 36);
-  const header = JSON.parse(buf.subarray(36, 36 + hdrLen).toString("utf8"));
+  let header;
+  try {
+    header = JSON.parse(buf.subarray(36, 36 + hdrLen).toString("utf8"));
+  } catch {
+    throw vsError("BAD_VSPK", "Malformed VSPK JSON header");
+  }
   if (!header || typeof header !== "object" || Array.isArray(header)) {
     throw vsError("BAD_VSPK", "Malformed VSPK JSON header");
+  }
+  if (
+    typeof header.domain !== "string" || header.domain.includes("|") ||
+    typeof header.assetId !== "string" || header.assetId.includes("|") ||
+    typeof header.origin !== "string" || header.origin.includes("|")
+  ) {
+    throw vsError("BAD_VSPK", "Malformed VSPK header identifiers");
   }
   const ciphertext = buf.subarray(36 + hdrLen);
   return { version, cipherId, iv, tag, header, ciphertext };
@@ -217,11 +294,23 @@ function createLeaseAuthority(policy) {
           .toString("base64url")
       : null;
 
+  function recordWatermark(watermarkIdHex, record) {
+    if (watermarkLedger.has(watermarkIdHex)) {
+      watermarkLedger.delete(watermarkIdHex);
+    } else if (watermarkLedger.size >= CONFIG.MAX_WATERMARK_LEDGER_ENTRIES) {
+      const oldestKey = watermarkLedger.keys().next().value;
+      if (oldestKey !== undefined) {
+        watermarkLedger.delete(oldestKey);
+      }
+    }
+    watermarkLedger.set(watermarkIdHex, record);
+  }
+
   function checkPolicyAction(actionName, params, scopes = [], origin = "") {
     if (!policy.enabled) {
       throw vsError("POLICY_DISABLED", "Suite policy is disabled");
     }
-    const act = policy.actions[actionName];
+    const act = Object.hasOwn(policy.actions, actionName) ? policy.actions[actionName] : null;
     if (!act) {
       throw vsError("UNKNOWN_ACTION", `Action not defined: ${actionName}`);
     }
@@ -268,7 +357,12 @@ function createLeaseAuthority(policy) {
     if (!ok) {
       throw vsError("BAD_SIGNATURE", "Ed25519 signature verification failed");
     }
-    const claims = JSON.parse(Buffer.from(bodyB64, "base64url").toString("utf8"));
+    let claims;
+    try {
+      claims = JSON.parse(Buffer.from(bodyB64, "base64url").toString("utf8"));
+    } catch {
+      throw vsError("BAD_GRANT", "Malformed grant JSON claims");
+    }
     if (
       !claims ||
       typeof claims !== "object" ||
@@ -315,6 +409,7 @@ function createLeaseAuthority(policy) {
     resolveLeaker(watermarkIdHex) {
       return watermarkLedger.get(watermarkIdHex) || null;
     },
+    recordWatermark,
     authorizeAndWrapKey({
       action,
       params = {},
@@ -324,6 +419,9 @@ function createLeaseAuthority(policy) {
       assetId,
       clientEphemeralPublicKeySpkiB64,
     }) {
+      assertNoPipeDelimiter("subject", String(subject ?? ""));
+      assertNoPipeDelimiter("assetId", String(assetId ?? ""));
+      assertNoPipeDelimiter("origin", String(origin ?? ""));
       const act = checkPolicyAction(action, params, scopes, origin);
       const now = Date.now();
       const jti = crypto.randomBytes(12).toString("hex");
@@ -388,15 +486,7 @@ function createLeaseAuthority(policy) {
 
       const token = signGrantToken(signGrantPayload, claims);
 
-      if (watermarkLedger.has(watermarkIdHex)) {
-        watermarkLedger.delete(watermarkIdHex);
-      } else if (watermarkLedger.size >= CONFIG.MAX_WATERMARK_LEDGER_ENTRIES) {
-        const oldestKey = watermarkLedger.keys().next().value;
-        if (oldestKey !== undefined) {
-          watermarkLedger.delete(oldestKey);
-        }
-      }
-      watermarkLedger.set(watermarkIdHex, {
+      recordWatermark(watermarkIdHex, {
         subject,
         action,
         assetId,

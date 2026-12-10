@@ -15,7 +15,21 @@ function ensureBuilt() {
   }
 }
 
+const LINE_FORBIDDEN_RE = /[\r\n\0]/;
+const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+
+function assertSingleLine(label, val) {
+  if (typeof val !== "string" || val.length === 0 || LINE_FORBIDDEN_RE.test(val) || val.includes("|")) {
+    throw vsError("BAD_MOBILE_PARAM", `${label} must be a single-line non-empty string without '|'`);
+  }
+}
+
 function packMobileAsset({ authority, packageName, apkCertSha256Hex, assetId, plainBytes }) {
+  assertSingleLine("packageName", packageName);
+  assertSingleLine("assetId", assetId);
+  if (typeof apkCertSha256Hex !== "string" || !HEX_64_RE.test(apkCertSha256Hex)) {
+    throw vsError("BAD_MOBILE_PARAM", "apkCertSha256Hex must be 64 hex characters");
+  }
   const plain = Buffer.isBuffer(plainBytes) ? plainBytes : Buffer.from(plainBytes);
   const leaseRootKey = authority.deriveAssetKey("mobile", assetId, packageName);
   const infoStr = `VS_MOBILE_V1|${packageName}|${apkCertSha256Hex}|${assetId}`;
@@ -53,6 +67,11 @@ function issueMobileLease({
   apkCertSha256Hex,
   assetId,
 }) {
+  assertSingleLine("packageName", packageName);
+  assertSingleLine("assetId", assetId);
+  if (typeof apkCertSha256Hex !== "string" || !HEX_64_RE.test(apkCertSha256Hex)) {
+    throw vsError("BAD_MOBILE_PARAM", "apkCertSha256Hex must be 64 hex characters");
+  }
   authority.checkPolicyAction(action, params, scopes, "");
   const leaseRootKey = authority.deriveAssetKey("mobile", assetId, packageName);
   try {
@@ -69,6 +88,13 @@ function issueMobileLease({
 
 function unsealViaNativeSo({ vspkBytes, lease, packageName, runtimeApkCertSha256Hex }) {
   ensureBuilt();
+  assertSingleLine("packageName", packageName);
+  if (typeof runtimeApkCertSha256Hex !== "string" || !HEX_64_RE.test(runtimeApkCertSha256Hex)) {
+    throw vsError("BAD_MOBILE_PARAM", "runtimeApkCertSha256Hex must be 64 hex characters");
+  }
+  if (!lease || typeof lease.leaseKeyHex !== "string" || !HEX_64_RE.test(lease.leaseKeyHex)) {
+    throw vsError("BAD_MOBILE_LEASE", "Invalid mobile lease key");
+  }
   const buf = Buffer.isBuffer(vspkBytes) ? vspkBytes : Buffer.from(vspkBytes);
   if (buf.length < 34 || buf.subarray(0, 4).toString("ascii") !== "VSMB") {
     throw vsError("BAD_VSMB", "Invalid mobile VSMB pack");
@@ -79,7 +105,23 @@ function unsealViaNativeSo({ vspkBytes, lease, packageName, runtimeApkCertSha256
   }
   const nonceHex = buf.subarray(6, 18).toString("hex");
   const tagHex = buf.subarray(18, 34).toString("hex");
-  const meta = JSON.parse(buf.subarray(34, 34 + metaLen).toString("utf8"));
+  let meta;
+  try {
+    meta = JSON.parse(buf.subarray(34, 34 + metaLen).toString("utf8"));
+  } catch {
+    throw vsError("BAD_VSMB", "Malformed mobile VSMB JSON metadata");
+  }
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    throw vsError("BAD_VSMB", "Malformed mobile VSMB metadata object");
+  }
+  assertSingleLine("meta.assetId", meta.assetId);
+  assertSingleLine("meta.packageName", meta.packageName);
+  if (lease.assetId && meta.assetId !== lease.assetId) {
+    throw vsError("ASSET_MISMATCH", "Mobile VSMB assetId does not match lease");
+  }
+  if (meta.packageName !== packageName) {
+    throw vsError("PACKAGE_MISMATCH", "Mobile VSMB packageName does not match runtime package");
+  }
   const cipherHex = buf.subarray(34 + metaLen).toString("hex");
 
   try {

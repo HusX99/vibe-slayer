@@ -6,21 +6,41 @@ const { unsealToGpuBuffersClient } = require("../client/spatial3d-client.js");
 
 const CHIPS_TOTAL = 1024;
 const WM_AMPLITUDE = 4;
+const MAX_COOKED_VERTICES = 2_000_000;
+const MIN_WM_DETECTION_CONFIDENCE = 0.45;
 
 function parseGlbChunks(glbBytes) {
   const buf = Buffer.isBuffer(glbBytes) ? glbBytes : Buffer.from(glbBytes);
   if (buf.length < 28 || buf.subarray(0, 4).toString("ascii") !== "glTF") {
     throw vsError("INVALID_GLB", "Expected glTF 2.0 binary container");
   }
+  const version = buf.readUInt32LE(4);
+  const totalLen = buf.readUInt32LE(8);
   const jsonLen = buf.readUInt32LE(12);
+  const jsonType = buf.readUInt32LE(16);
   const binHeaderOff = 20 + jsonLen;
-  if (binHeaderOff + 8 > buf.length) {
-    throw vsError("TRUNCATED_GLB", "Truncated glTF JSON/BIN header");
+  if (
+    version !== 2 ||
+    totalLen < 28 ||
+    totalLen > buf.length ||
+    jsonType !== 0x4e4f534a ||
+    binHeaderOff + 8 > totalLen
+  ) {
+    throw vsError("TRUNCATED_GLB", "Malformed glTF 2.0 header or JSON chunk");
   }
-  const jsonObj = JSON.parse(buf.subarray(20, binHeaderOff).toString("utf8"));
+  let jsonObj;
+  try {
+    jsonObj = JSON.parse(buf.subarray(20, binHeaderOff).toString("utf8"));
+  } catch {
+    throw vsError("INVALID_GLB", "Malformed glTF JSON chunk");
+  }
+  if (!jsonObj || typeof jsonObj !== "object" || Array.isArray(jsonObj)) {
+    throw vsError("INVALID_GLB", "Invalid glTF JSON root");
+  }
   const binLen = buf.readUInt32LE(binHeaderOff);
-  if (binHeaderOff + 8 + binLen > buf.length) {
-    throw vsError("TRUNCATED_GLB", "Truncated glTF BIN chunk");
+  const binType = buf.readUInt32LE(binHeaderOff + 4);
+  if (binType !== 0x004e4942 || binHeaderOff + 8 + binLen > totalLen) {
+    throw vsError("TRUNCATED_GLB", "Malformed or truncated glTF BIN chunk");
   }
   const binChunk = buf.subarray(binHeaderOff + 8, binHeaderOff + 8 + binLen);
   return { jsonObj, binChunk };
@@ -50,11 +70,16 @@ function cookGlbToProtectedStream({ authority, modelId, origin, glbBytes }) {
   let boundsMin = [-32767, -32767, -32767];
   let boundsMax = [32767, 32767, 32767];
 
-  for (const acc of jsonObj.accessors || []) {
-    if (acc.type === "SCALAR" && acc.count > 0) {
+  const accessors = Array.isArray(jsonObj.accessors) ? jsonObj.accessors : [];
+  const bufferViews = Array.isArray(jsonObj.bufferViews) ? jsonObj.bufferViews : [];
+  for (const acc of accessors) {
+    if (acc && acc.type === "SCALAR" && Number.isInteger(acc.count) && acc.count > 0) {
       indexCount = acc.count;
     }
-    if (acc.type === "VEC3" && acc.count > 0 && Array.isArray(acc.max)) {
+    if (acc && acc.type === "VEC3" && Number.isInteger(acc.count) && acc.count > 0 && Array.isArray(acc.max)) {
+      if (acc.count > MAX_COOKED_VERTICES) {
+        throw vsError("GLB_TOO_LARGE", `Vertex count ${acc.count} exceeds ${MAX_COOKED_VERTICES} cap`);
+      }
       vertexCount = acc.count;
       boundsMin = acc.min;
       boundsMax = acc.max;
@@ -67,18 +92,19 @@ function cookGlbToProtectedStream({ authority, modelId, origin, glbBytes }) {
     indexCount,
     boundsMin,
     boundsMax,
-    bufferViewCount: (jsonObj.bufferViews || []).length,
-    accessorCount: (jsonObj.accessors || []).length,
+    bufferViewCount: bufferViews.length,
+    accessorCount: accessors.length,
   };
 
   // Keyed base geometry + keyed stream mask so `gpuStreamBytes` cannot be inverted to recover `ownerRef`!
+  const cookSaltHex = crypto.randomBytes(16).toString("hex");
   const geomSecret = crypto
     .createHmac("sha256", authority.policy.masterKey)
     .update(`VS3D_KEYED_GEOM_V2|${modelId}`)
     .digest();
   const streamMask = crypto
     .createHmac("sha256", authority.policy.masterKey)
-    .update(`VS3D_AUX_STREAM_V2|${modelId}`)
+    .update(`VS3D_AUX_STREAM_V3|${modelId}|${cookSaltHex}`)
     .digest();
 
   const coordLen = Math.max(vertexCount * 3, CHIPS_TOTAL * 4);
@@ -91,12 +117,17 @@ function cookGlbToProtectedStream({ authority, modelId, origin, glbBytes }) {
   }
   geomSecret.fill(0);
 
-  const cookedAuxStream = Buffer.alloc(binChunk.length);
-  for (let i = 0; i < binChunk.length; i++) {
-    cookedAuxStream[i] = binChunk[i] ^ streamMask[i & 31];
-  }
+  const streamIv = crypto
+    .createHmac("sha256", authority.policy.masterKey)
+    .update(`VS3D_AUX_IV_V3|${modelId}|${cookSaltHex}`)
+    .digest()
+    .subarray(0, 16);
+  const auxCipher = crypto.createCipheriv("aes-256-ctr", streamMask, streamIv);
+  const cookedAuxStream = Buffer.concat([auxCipher.update(binChunk), auxCipher.final()]);
   streamMask.fill(0);
+  streamIv.fill(0);
 
+  strippedDescriptor.cookSaltHex = cookSaltHex;
   const descBuf = Buffer.from(JSON.stringify(strippedDescriptor), "utf8");
   const posBytes = Buffer.from(ownerRef.buffer, ownerRef.byteOffset, ownerRef.byteLength);
 
@@ -302,26 +333,31 @@ function decodeLeaseWatermark64O1({
   try {
     for (let bitIdx = 0; bitIdx < 64; bitIdx++) {
       let softSum = 0;
+      let sumAbsObs = 0;
       for (let sub = 0; sub < 16; sub++) {
         const c = (bitIdx << 4) + sub;
         const { idx, carrierPol } = bpskChipSlot(carrierSeed, c, basePos.length);
         const obs = Math.max(-maxClamp, Math.min(maxClamp, capturedPositionsInt16[idx] - basePos[idx]));
         softSum += obs * carrierPol;
+        sumAbsObs += Math.abs(obs);
       }
       if (softSum >= 0) {
         decoded |= 1n << BigInt(bitIdx);
       }
-      totalAbsConf += Math.min(1, Math.abs(softSum) / maxPerBit);
+      totalAbsConf += Math.min(1, Math.abs(softSum) / Math.max(maxPerBit, sumAbsObs));
     }
   } finally {
     carrierSeed.fill(0);
   }
   const decodedHex = decoded.toString(16).padStart(16, "0");
+  const meanChipConfidence = totalAbsConf / 64;
+  const detected = meanChipConfidence >= MIN_WM_DETECTION_CONFIDENCE;
   return {
+    detected,
     decodedWatermarkIdHex: decodedHex,
     wmIdU64: decoded,
-    meanChipConfidence: totalAbsConf / 64,
-    leakerRecord: authority ? authority.resolveLeaker(decodedHex) : null,
+    meanChipConfidence,
+    leakerRecord: detected && authority ? authority.resolveLeaker(decodedHex) : null,
   };
 }
 
@@ -331,6 +367,7 @@ function extractLeaseWatermark({
   basePositionsInt16,
   capturedPositionsInt16,
   candidateWatermarkIds,
+  threshold = MIN_WM_DETECTION_CONFIDENCE,
 }) {
   if (
     !basePositionsInt16 ||
@@ -363,10 +400,13 @@ function extractLeaseWatermark({
     }
   }
 
+  const validThresh = typeof threshold === "number" && Number.isFinite(threshold) && threshold > 0;
+  const detected = validThresh && bestId !== null && bestScore >= threshold;
   return {
-    matchedWatermarkIdHex: bestId,
-    bitMatchRatio: bestScore,
-    leakerRecord: bestId ? authority.resolveLeaker(bestId) : null,
+    detected,
+    matchedWatermarkIdHex: detected ? bestId : null,
+    bitMatchRatio: Number.isFinite(bestScore) ? bestScore : 0,
+    leakerRecord: detected ? authority.resolveLeaker(bestId) : null,
   };
 }
 

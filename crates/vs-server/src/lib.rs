@@ -13,6 +13,61 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Extension};
+use axum::http::HeaderMap;
+use ipnet::IpNet;
+
+/// Resolve true client IP by walking `X-Forwarded-For` right-to-left skipping trusted proxy CIDRs.
+/// Fails closed to `peer` if any forwarded hop is malformed/unparseable.
+pub fn resolve_client_ip(
+    peer: IpAddr,
+    xff_header: Option<&str>,
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let is_trusted = |ip: IpAddr| trusted_proxies.iter().any(|net| net.contains(&ip));
+    if !is_trusted(peer) {
+        return peer;
+    }
+    if let Some(xff) = xff_header {
+        for part in xff.rsplit(',') {
+            match part.trim().parse::<IpAddr>() {
+                Ok(ip) => {
+                    if !is_trusted(ip) {
+                        return ip;
+                    }
+                }
+                Err(_) => return peer,
+            }
+        }
+    }
+    peer
+}
+
+pub(crate) fn extract_xff_client_ip(
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpNet],
+) -> String {
+    match connect {
+        Some(Extension(ConnectInfo(addr))) => {
+            let joined: Vec<String> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect();
+            let xff_owned = if joined.is_empty() {
+                None
+            } else {
+                Some(joined.join(", "))
+            };
+            resolve_client_ip(addr.ip(), xff_owned.as_deref(), trusted_proxies).to_string()
+        }
+        None => "local".to_string(),
+    }
+}
+
 #[cfg(feature = "web")]
 pub mod ux_audit;
 #[cfg(feature = "web")]
@@ -22,7 +77,7 @@ pub mod web;
 mod server_3d {
     use std::collections::{HashMap, VecDeque};
     use std::io::Cursor;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -30,6 +85,7 @@ mod server_3d {
     use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, State};
     use axum::http::header::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, VARY,
+        X_CONTENT_TYPE_OPTIONS,
     };
     use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
     use axum::response::{IntoResponse, Response};
@@ -161,6 +217,7 @@ mod server_3d {
 
     const MAX_USED_JTIS: usize = 50_000;
     const MAX_RATE_BUCKETS: usize = 20_000;
+    const MAX_SUBJECT_BUDGETS: usize = 16_384;
 
     struct RateBucket {
         tokens: f64,
@@ -257,30 +314,12 @@ mod server_3d {
         }
     }
 
-    /// Resolve true client IP by walking `X-Forwarded-For` right-to-left skipping trusted proxy CIDRs.
-    pub fn resolve_client_ip(
-        peer: IpAddr,
-        xff_header: Option<&str>,
-        trusted_proxies: &[IpNet],
-    ) -> IpAddr {
-        let is_trusted = |ip: IpAddr| trusted_proxies.iter().any(|net| net.contains(&ip));
-        if !is_trusted(peer) {
-            return peer;
-        }
-        if let Some(xff) = xff_header {
-            for part in xff.rsplit(',') {
-                match part.trim().parse::<IpAddr>() {
-                    Ok(ip) => {
-                        if !is_trusted(ip) {
-                            return ip;
-                        }
-                    }
-                    // Fail closed to peer on malformed/unparseable XFF hop (Loop 4 HIGH-3)
-                    Err(_) => return peer,
-                }
-            }
-        }
-        peer
+    fn extract_client_key(
+        cfg: &Server3dConfig,
+        connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+        headers: &HeaderMap,
+    ) -> String {
+        crate::extract_xff_client_ip(connect, headers, &cfg.trusted_proxies)
     }
 
     fn sanitize_frame_ancestors(raw: &str) -> String {
@@ -314,30 +353,6 @@ mod server_3d {
                 "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; frame-ancestors 'self'",
             )
         })
-    }
-
-    fn extract_client_key(
-        cfg: &Server3dConfig,
-        connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-        headers: &HeaderMap,
-    ) -> String {
-        match connect {
-            Some(Extension(ConnectInfo(addr))) => {
-                // Join ALL X-Forwarded-For header instances lossily so obs-text (>=0x80) never drops a hop (Loop 4 HIGH-3)
-                let joined: Vec<String> = headers
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                    .collect();
-                let xff_owned = if joined.is_empty() {
-                    None
-                } else {
-                    Some(joined.join(", "))
-                };
-                resolve_client_ip(addr.ip(), xff_owned.as_deref(), &cfg.trusted_proxies).to_string()
-            }
-            None => "local".to_string(),
-        }
     }
 
     fn check_origin_allowlist<'a>(
@@ -480,36 +495,61 @@ mod server_3d {
 
     async fn handle_poster(
         State(st): State<App3dState>,
+        connect: Option<Extension<ConnectInfo<SocketAddr>>>,
         Path(asset_id): Path<String>,
+        headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let permit = tokio::time::timeout(
-            Duration::from_secs(5),
-            st.render_sem.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let jpg = if let Some(cached) = st.catalog.get_cached_poster_jpeg(&asset_id) {
+            cached
+        } else {
+            if !st.catalog.contains(&asset_id) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let client_ip = extract_client_key(&st.cfg, connect, &headers);
+            {
+                let now = Instant::now();
+                let mut inner = st
+                    .inner
+                    .lock()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                inner.maybe_prune(now, now_unix_secs());
+                if !inner.allow_rate(&format!("pst:{client_ip}"), 10.0, 2.0, now) {
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+            }
+            let permit = tokio::time::timeout(
+                Duration::from_secs(5),
+                st.render_sem.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-        let catalog = st.catalog.clone();
-        let jpg = tokio::task::spawn_blocking(move || {
-            let _p = permit;
-            catalog.get_poster_jpeg(&asset_id)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+            let catalog = st.catalog.clone();
+            tokio::task::spawn_blocking(move || {
+                let _p = permit;
+                catalog.get_poster_jpeg(&asset_id)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::NOT_FOUND)?
+        };
 
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-        headers.insert(
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        resp_headers.insert(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp_headers.insert(
             CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=86400, stale-while-revalidate=604800"),
         );
-        headers.insert(
+        resp_headers.insert(
             CONTENT_SECURITY_POLICY,
             csp_header_value(&st.cfg.frame_ancestors),
         );
-        Ok((StatusCode::OK, headers, Bytes::copy_from_slice(&jpg)).into_response())
+        Ok((StatusCode::OK, resp_headers, Bytes::copy_from_slice(&jpg)).into_response())
     }
 
     async fn handle_turntable(
@@ -547,18 +587,27 @@ mod server_3d {
             }
             if let Some(ref c) = claims {
                 let subj_key = (format!("sub:{}", c.sub), asset_id.clone());
+                if !inner.subject_budgets.contains_key(&subj_key)
+                    && inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS
+                {
+                    inner.subject_budgets.retain(|_, b| b.expires_at > now);
+                    if inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                }
+                let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
                 let entry = inner
                     .subject_budgets
                     .entry(subj_key)
                     .or_insert_with(|| SubjectBudgetEntry {
                         budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
                         turntable_mask: 0,
-                        expires_at: now + st.cfg.session_ttl * 2,
+                        expires_at: now + budget_ttl,
                     });
                 if entry.expires_at <= now {
                     entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
                     entry.turntable_mask = 0;
-                    entry.expires_at = now + st.cfg.session_ttl * 2;
+                    entry.expires_at = now + budget_ttl;
                 }
                 if entry.budget.record(cam).is_err() {
                     return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -833,8 +882,21 @@ mod server_3d {
             );
         }
 
+        let buyer_id_hex = format!("{buyer_id:016x}");
+        tracing::info!(
+            target: "vs_server::audit",
+            buyer_id_hex = %buyer_id_hex,
+            sub = %attribution_identity,
+            asset_id = %asset_id,
+            "3d_session_created"
+        );
+
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        resp_headers.insert(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
         Ok((
             StatusCode::OK,
             resp_headers,
@@ -844,7 +906,7 @@ mod server_3d {
                 server_pub_b64: B64.encode(server_pub),
                 hkdf_salt_b64: B64.encode(salt),
                 hkdf_info,
-                buyer_id_hex: format!("{buyer_id:016x}"),
+                buyer_id_hex,
                 max_width: st.cfg.max_width.max(128),
                 max_height: st.cfg.max_height.max(128),
                 ttl_secs: st.cfg.session_ttl.as_secs(),
@@ -878,6 +940,7 @@ mod server_3d {
                 .inner
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            inner.maybe_prune(now, now_unix_secs());
             if !inner.allow_rate(&format!("frm:{client_ip}"), 60.0, 20.0, now) {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
@@ -909,19 +972,38 @@ mod server_3d {
             };
             // Secondary subject+asset spherical budget defeats multi-session 3DGS sweeps (HIGH-04)
             let subj_key = (subject_key, asset_id.clone());
-            let subj_degraded = {
+            let subj_degraded = if !inner.subject_budgets.contains_key(&subj_key)
+                && inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS
+            {
+                inner.subject_budgets.retain(|_, b| b.expires_at > now);
+                if inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS {
+                    true
+                } else {
+                    let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
+                    let entry = inner
+                        .subject_budgets
+                        .entry(subj_key)
+                        .or_insert_with(|| SubjectBudgetEntry {
+                            budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
+                            turntable_mask: 0,
+                            expires_at: now + budget_ttl,
+                        });
+                    entry.budget.record(cam).is_err()
+                }
+            } else {
+                let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
                 let entry = inner
                     .subject_budgets
                     .entry(subj_key)
                     .or_insert_with(|| SubjectBudgetEntry {
                         budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
                         turntable_mask: 0,
-                        expires_at: now + st.cfg.session_ttl * 2,
+                        expires_at: now + budget_ttl,
                     });
                 if entry.expires_at <= now {
                     entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
                     entry.turntable_mask = 0;
-                    entry.expires_at = now + st.cfg.session_ttl * 2;
+                    entry.expires_at = now + budget_ttl;
                 }
                 entry.budget.record(cam).is_err()
             };
@@ -984,6 +1066,10 @@ mod server_3d {
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         resp_headers.insert(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp_headers.insert(
             CONTENT_SECURITY_POLICY,
             csp_header_value(&st.cfg.frame_ancestors),
         );
@@ -1016,15 +1102,20 @@ mod server_3d {
         )?;
         let client_ip = extract_client_key(&st.cfg, connect, &headers);
         {
+            let now = Instant::now();
             let mut inner = st
                 .inner
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if !inner.allow_rate(&format!("trc:{client_ip}"), 6.0, 0.5, Instant::now()) {
+            inner.maybe_prune(now, now_unix_secs());
+            if !inner.allow_rate(&format!("trc:{client_ip}"), 6.0, 0.5, now) {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
         }
-        if body.is_empty() || body.len() > 4 * 1024 * 1024 {
+        if body.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if body.len() > 4 * 1024 * 1024 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
 
@@ -1102,11 +1193,19 @@ mod server_3d {
   };
 
   class Vs3dViewer extends HTMLElement {
+    static get observedAttributes() { return ['token']; }
     constructor() {
       super();
       this.attachShadow({ mode: 'open' });
       this._yaw = 0.45; this._pitch = 0.28; this._zoom = 2.8;
       this._session = null; this._aesKey = null; this._inFlight = false; this._dirty = false;
+      this._awaitingToken = false;
+    }
+    attributeChangedCallback(name, oldVal, newVal) {
+      if (name === 'token' && newVal && newVal !== oldVal && this._awaitingToken) {
+        this._awaitingToken = false;
+        if (this._dirty) this._requestRender();
+      }
     }
     connectedCallback() {
       const asset = String(this.getAttribute('asset-id') || 'model');
@@ -1194,6 +1293,15 @@ mod server_3d {
             if (res.status === 401 && attempt === 0) {
               this._session = null;
               this._aesKey = null;
+              if (this.getAttribute('token')) {
+                this._dirty = true;
+                this._awaitingToken = true;
+                this.dispatchEvent(new CustomEvent('vs-token-expired', {
+                  bubbles: true,
+                  detail: { assetId: this.getAttribute('asset-id') || '' }
+                }));
+                return;
+              }
               continue;
             }
             break;
@@ -1251,6 +1359,10 @@ mod server_3d {
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        headers.insert(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
         );
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
         headers.insert(
@@ -1315,7 +1427,8 @@ mod server_3d {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     mod tests {
         use super::*;
-        use std::net::Ipv4Addr;
+        use crate::resolve_client_ip;
+        use std::net::{IpAddr, Ipv4Addr};
         use std::path::Path as StdPath;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1588,6 +1701,7 @@ mod server_3d {
             let auth_key = SecretKey32::generate().unwrap();
             let mut auth_cfg = Server3dConfig::new(wm_key);
             auth_cfg.auth_signing_key = Some(auth_key.clone());
+            auth_cfg.allowed_origins = vec!["https://shop.example".into()];
             auth_cfg.max_sphere_coverage = 0.05; // clamps to 12 spherical bins
             let app_auth = build_3d_router(App3dState::new(catalog, auth_cfg));
             let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1627,11 +1741,24 @@ mod server_3d {
                 },
             )
             .unwrap();
+            let tok_trace_bad_aud = mint_session_grant(
+                &auth_key,
+                &SessionGrantClaims {
+                    sub: "admin".into(),
+                    aud: "https://unlisted.example".into(),
+                    asset_id: String::new(),
+                    jti: "tt-trace-bad".into(),
+                    iat: now,
+                    exp: now + 300,
+                    scopes: vec!["forensics:trace".into()],
+                },
+            )
+            .unwrap();
             let tok_trace = mint_session_grant(
                 &auth_key,
                 &SessionGrantClaims {
                     sub: "admin".into(),
-                    aud: "https://admin.example".into(),
+                    aud: "https://shop.example".into(),
                     asset_id: String::new(),
                     jti: "tt-trace".into(),
                     iat: now,
@@ -1648,6 +1775,10 @@ mod server_3d {
             assert_eq!(st_a, 200);
             assert_eq!(st_b, 200);
             assert_ne!(jpg_a, jpg_b, "authenticated turntables must not share cached bytes across buyers");
+
+            let (st_bad_aud, _) =
+                http_post_raw(addr2, "/v1/forensics/trace", &jpg_a, Some(&tok_trace_bad_aud)).await;
+            assert_eq!(st_bad_aud, 403, "forensics:trace grant with non-allowlisted aud must be rejected");
 
             let (st_ta, tr_a_raw) =
                 http_post_raw(addr2, "/v1/forensics/trace", &jpg_a, Some(&tok_trace)).await;
@@ -1801,4 +1932,4 @@ mod server_3d {
 }
 
 #[cfg(feature = "3d")]
-pub use server_3d::{build_3d_router, resolve_client_ip, App3dState, Server3dConfig};
+pub use server_3d::{build_3d_router, App3dState, Server3dConfig};

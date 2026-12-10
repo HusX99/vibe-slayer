@@ -10,6 +10,7 @@ const CONFIG = Object.freeze({
   DEFAULT_REPLAY_WINDOW_MS: 30_000,
   DEFAULT_RATE_WINDOW_MS: 60_000,
   DEFAULT_MAX_BODY_BYTES: 1_048_576,
+  DEFAULT_BODY_TIMEOUT_MS: 15_000,
   AES_ALGO: "aes-256-gcm",
   GCM_IV_BYTES: 12,
   GCM_TAG_BYTES: 16,
@@ -38,6 +39,27 @@ function osFamilyFromStr(val) {
   return null;
 }
 
+function minScoreForAttestFlags(f) {
+  let min = 0;
+  if (f & 64) min += 4;
+  if (f & 1) min += 2;
+  if (f & 2) min += 2;
+  if (f & 4) min += 2;
+  if (f & 8) min += 2;
+  if (f & 16) min += 2;
+  if (f & 32) min += 1;
+  return min;
+}
+
+function normalizeHeaderBag(headers) {
+  const out = Object.create(null);
+  if (!headers || typeof headers !== "object") return out;
+  for (const [k, v] of Object.entries(headers)) {
+    out[String(k).toLowerCase()] = v;
+  }
+  return out;
+}
+
 function buildStealthAttestation({
   mode = "off",
   actionName = "",
@@ -59,6 +81,9 @@ function buildStealthAttestation({
   if (telemetry.osFontLie) { s += 2; f |= 16; }
   if (telemetry.d3d11ExtMismatch) { s += 1; f |= 32; }
   const p = String(telemetry.platform || "");
+  if (String(actionName).includes("|") || String(origin).includes("|") || p.includes("|")) {
+    throw policyError("STEALTH_ATTEST_INVALID", 400, "Attestation fields cannot contain delimiter '|'");
+  }
   if (s >= CONFIG.ANTI_STEALTH_THRESHOLDS[m]) {
     throw policyError("STEALTH_BROWSER_DENIED", 403, "Anti-detect / stealth browser anomaly detected");
   }
@@ -72,14 +97,15 @@ function buildStealthAttestation({
 function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actionName = "", origin = "" }) {
   const m = normalizeAntiStealth(mode);
   if (m === "off") return { mode: m, riskScore: 0, signals: [], blocked: false };
+  const hdrs = normalizeHeaderBag(headers);
   const signals = [];
   let riskScore = 0;
-  const ua = String(headers["user-agent"] || "");
-  const chUa = String(headers["sec-ch-ua"] || "");
-  const chPlat = String(headers["sec-ch-ua-platform"] || "");
+  const ua = String(hdrs["user-agent"] || "");
+  const chUa = String(hdrs["sec-ch-ua"] || "");
+  const chPlat = String(hdrs["sec-ch-ua-platform"] || "");
+  const fUa = osFamilyFromStr(ua);
+  const fCh = osFamilyFromStr(chPlat);
   if (ua && chPlat) {
-    const fUa = osFamilyFromStr(ua);
-    const fCh = osFamilyFromStr(chPlat);
     if (fUa && fCh && fUa !== fCh) {
       signals.push("UA_CH_PLATFORM_MISMATCH");
       riskScore += 4;
@@ -88,14 +114,14 @@ function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actio
       }
     }
   }
-  if (m === "strict" || m === "observe") {
+  if (m === "strict" || m === "balanced" || m === "observe") {
     for (const hdr of [ua, chUa]) {
       const low = hdr.toLowerCase();
       for (const marker of ["headlesschrome", "playwright", "puppeteer", "phantomjs", "selenium", "webdriver"]) {
         if (low.includes(marker)) {
           signals.push("AUTOMATION_HEADER_MARKER");
           riskScore += 4;
-          if (m === "strict") {
+          if (m === "strict" || m === "balanced") {
             throw policyError("AUTOMATION_DENIED", 403, "Headless or automation browser header blocked");
           }
           break;
@@ -112,9 +138,11 @@ function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actio
   if (
     typeof attest !== "object" ||
     !Number.isInteger(attest.s) || attest.s < 0 ||
-    !Number.isInteger(attest.f) || attest.f < 0 ||
-    typeof attest.p !== "string" ||
-    typeof attest.d !== "string" || attest.d.length !== 64
+    !Number.isInteger(attest.f) || attest.f < 0 || attest.f > 127 ||
+    attest.s < minScoreForAttestFlags(attest.f) ||
+    typeof attest.p !== "string" || attest.p.includes("|") ||
+    String(actionName).includes("|") || String(origin).includes("|") ||
+    typeof attest.d !== "string" || !/^[0-9a-f]{64}$/i.test(attest.d)
   ) {
     if (m === "observe") {
       signals.push("STEALTH_ATTEST_INVALID");
@@ -130,16 +158,7 @@ function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actio
     .createHash("sha256")
     .update(`VS_ATTEST_V1|${actionName}|${origin}|${attest.s}|${attest.f}|${attest.p}`, "utf8")
     .digest();
-  let provided;
-  try {
-    provided = Buffer.from(attest.d, "hex");
-  } catch {
-    if (m === "observe") {
-      signals.push("STEALTH_ATTEST_INVALID");
-      return { mode: m, riskScore: riskScore + 4, signals, blocked: false };
-    }
-    throw policyError("STEALTH_ATTEST_INVALID", 403, "Invalid attestation hex digest");
-  }
+  const provided = Buffer.from(attest.d, "hex");
   if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
     if (m === "observe") {
       signals.push("STEALTH_ATTEST_DIGEST_MISMATCH");
@@ -148,21 +167,28 @@ function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actio
     throw policyError("STEALTH_ATTEST_INVALID", 403, "Attestation digest verification failed");
   }
   const fJs = osFamilyFromStr(attest.p);
+  if (m === "strict" && !fJs && (fUa === "win" || fUa === "mac" || fUa === "linux")) {
+    throw policyError("STEALTH_BROWSER_DENIED", 403, "Desktop strict attestation requires recognized platform");
+  }
   if (fJs) {
-    const fUa = osFamilyFromStr(ua);
-    if (fUa && fUa !== "android" && fJs !== fUa) {
-      signals.push("PLATFORM_UA_MISMATCH");
-      riskScore += 4;
-      if (m !== "observe") {
-        throw policyError("STEALTH_BROWSER_DENIED", 403, "Platform attestation contradicts User-Agent");
+    if (fUa) {
+      const uaOk = fUa === "android" ? (fJs === "android" || fJs === "linux") : fJs === fUa;
+      if (!uaOk) {
+        signals.push("PLATFORM_UA_MISMATCH");
+        riskScore += 4;
+        if (m !== "observe") {
+          throw policyError("STEALTH_BROWSER_DENIED", 403, "Platform attestation contradicts User-Agent");
+        }
       }
     }
-    const fCh = osFamilyFromStr(chPlat);
-    if (fCh && fCh !== "android" && fJs !== fCh) {
-      signals.push("PLATFORM_CH_MISMATCH");
-      riskScore += 4;
-      if (m !== "observe") {
-        throw policyError("STEALTH_BROWSER_DENIED", 403, "Platform attestation contradicts Sec-CH-UA-Platform");
+    if (fCh) {
+      const chOk = fCh === "android" ? (fJs === "android" || fJs === "linux") : fJs === fCh;
+      if (!chOk) {
+        signals.push("PLATFORM_CH_MISMATCH");
+        riskScore += 4;
+        if (m !== "observe") {
+          throw policyError("STEALTH_BROWSER_DENIED", 403, "Platform attestation contradicts Sec-CH-UA-Platform");
+        }
       }
     }
   }
@@ -176,33 +202,68 @@ function policyError(code, status, message) {
   return err;
 }
 
-function validateParamRule(name, rule) {
-  if (!rule || typeof rule !== "object" || !CONFIG.PARAM_TYPES.has(rule.type)) {
+function normalizeParamRule(name, rule) {
+  if (!rule || typeof rule !== "object" || Array.isArray(rule) || !CONFIG.PARAM_TYPES.has(rule.type)) {
     throw policyError("INVALID_POLICY", 500, `Unsupported param type for ${name}`);
   }
-  if (
-    (rule.type === "int" || rule.type === "number") &&
-    rule.min !== undefined &&
-    rule.max !== undefined &&
-    rule.min > rule.max
-  ) {
-    throw policyError("INVALID_POLICY", 500, `Invalid min/max for ${name}`);
+  const normalized = { type: rule.type };
+  if (rule.optional !== undefined) {
+    normalized.optional = Boolean(rule.optional);
   }
-  if (
-    rule.type === "string" &&
-    rule.minLength !== undefined &&
-    rule.maxLength !== undefined &&
-    rule.minLength > rule.maxLength
-  ) {
-    throw policyError("INVALID_POLICY", 500, `Invalid minLength/maxLength for ${name}`);
+  if (rule.type === "int" || rule.type === "number") {
+    if (rule.min !== undefined) {
+      if (typeof rule.min !== "number" || !Number.isFinite(rule.min)) {
+        throw policyError("INVALID_POLICY", 500, `Invalid min for ${name}`);
+      }
+      normalized.min = rule.min;
+    }
+    if (rule.max !== undefined) {
+      if (typeof rule.max !== "number" || !Number.isFinite(rule.max)) {
+        throw policyError("INVALID_POLICY", 500, `Invalid max for ${name}`);
+      }
+      normalized.max = rule.max;
+    }
+    if (normalized.min !== undefined && normalized.max !== undefined && normalized.min > normalized.max) {
+      throw policyError("INVALID_POLICY", 500, `Invalid min/max for ${name}`);
+    }
   }
-  if (rule.type === "enum" && (!Array.isArray(rule.values) || rule.values.length === 0)) {
-    throw policyError("INVALID_POLICY", 500, `Enum ${name} requires non-empty values`);
+  if (rule.type === "string") {
+    if (rule.minLength !== undefined) {
+      if (!Number.isInteger(rule.minLength) || rule.minLength < 0) {
+        throw policyError("INVALID_POLICY", 500, `Invalid minLength for ${name}`);
+      }
+      normalized.minLength = rule.minLength;
+    }
+    if (rule.maxLength !== undefined) {
+      if (!Number.isInteger(rule.maxLength) || rule.maxLength < 0) {
+        throw policyError("INVALID_POLICY", 500, `Invalid maxLength for ${name}`);
+      }
+      normalized.maxLength = rule.maxLength;
+    }
+    if (normalized.minLength !== undefined && normalized.maxLength !== undefined && normalized.minLength > normalized.maxLength) {
+      throw policyError("INVALID_POLICY", 500, `Invalid minLength/maxLength for ${name}`);
+    }
+    if (rule.pattern !== undefined) {
+      if (!(rule.pattern instanceof RegExp)) {
+        throw policyError("INVALID_POLICY", 500, `Pattern for ${name} must be a RegExp`);
+      }
+      if (rule.pattern.global || rule.pattern.sticky) {
+        throw policyError("INVALID_POLICY", 500, `Pattern for ${name} must not use stateful /g or /y flags`);
+      }
+      normalized.pattern = rule.pattern;
+    }
   }
+  if (rule.type === "enum") {
+    if (!Array.isArray(rule.values) || rule.values.length === 0) {
+      throw policyError("INVALID_POLICY", 500, `Enum ${name} requires non-empty values`);
+    }
+    normalized.values = Object.freeze([...rule.values]);
+  }
+  return Object.freeze(normalized);
 }
 
 function definePolicy(raw) {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw policyError("INVALID_POLICY", 500, "Policy configuration object required");
   }
   const secret = Buffer.isBuffer(raw.signingSecret)
@@ -213,38 +274,71 @@ function definePolicy(raw) {
   if (!secret || secret.length < 32) {
     throw policyError("INVALID_POLICY", 500, "signingSecret must be at least 32 bytes");
   }
-  if (!raw.actions || typeof raw.actions !== "object" || Object.keys(raw.actions).length === 0) {
+  if (!raw.actions || typeof raw.actions !== "object" || Array.isArray(raw.actions) || Object.keys(raw.actions).length === 0) {
     throw policyError("INVALID_POLICY", 500, "At least one action definition required");
+  }
+  const defaultLeaseTtlMs = raw.defaultLeaseTtlMs ?? CONFIG.DEFAULT_LEASE_TTL_MS;
+  if (typeof defaultLeaseTtlMs !== "number" || !Number.isFinite(defaultLeaseTtlMs) || defaultLeaseTtlMs <= 0) {
+    throw policyError("INVALID_POLICY", 500, "defaultLeaseTtlMs must be a positive finite number");
+  }
+  const maxBodyBytes = raw.maxBodyBytes ?? CONFIG.DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw policyError("INVALID_POLICY", 500, "maxBodyBytes must be a positive integer");
+  }
+  const bodyTimeoutMs = raw.bodyTimeoutMs ?? CONFIG.DEFAULT_BODY_TIMEOUT_MS;
+  if (
+    typeof bodyTimeoutMs !== "number" ||
+    !Number.isFinite(bodyTimeoutMs) ||
+    bodyTimeoutMs <= 0 ||
+    bodyTimeoutMs > 2_147_483_647
+  ) {
+    throw policyError("INVALID_POLICY", 500, "bodyTimeoutMs must be a positive finite number <= 2147483647");
   }
 
   const defaultAntiStealth = normalizeAntiStealth(raw.antiStealth ?? "off");
   const actions = Object.create(null);
   for (const [actionName, spec] of Object.entries(raw.actions)) {
-    if (!spec || !CONFIG.MODES.has(spec.mode)) {
+    if (!spec || typeof spec !== "object" || !CONFIG.MODES.has(spec.mode)) {
       throw policyError("INVALID_POLICY", 500, `Unsupported action mode for ${actionName}`);
     }
     if (typeof spec.handler !== "function") {
       throw policyError("INVALID_POLICY", 500, `Action ${actionName} requires handler`);
     }
-    const params = spec.params || {};
-    for (const [paramName, rule] of Object.entries(params)) {
-      validateParamRule(paramName, rule);
+    const rawParams = spec.params || {};
+    if (typeof rawParams !== "object" || Array.isArray(rawParams)) {
+      throw policyError("INVALID_POLICY", 500, `Action ${actionName} params must be an object`);
+    }
+    const paramsMap = Object.create(null);
+    for (const [paramName, rule] of Object.entries(rawParams)) {
+      paramsMap[paramName] = normalizeParamRule(paramName, rule);
+    }
+    const replayWindowMs = spec.replayWindowMs ?? CONFIG.DEFAULT_REPLAY_WINDOW_MS;
+    if (typeof replayWindowMs !== "number" || !Number.isFinite(replayWindowMs) || replayWindowMs < 0) {
+      throw policyError("INVALID_POLICY", 500, `Invalid replayWindowMs for ${actionName}`);
+    }
+    const maxUses = spec.maxUses ?? (spec.mode === "public-preview" ? Infinity : 1);
+    if (maxUses !== Infinity && (!Number.isInteger(maxUses) || maxUses < 1)) {
+      throw policyError("INVALID_POLICY", 500, `Invalid maxUses for ${actionName}`);
+    }
+    let rateLimit = null;
+    if (spec.rateLimit) {
+      const rlMax = spec.rateLimit.max;
+      const rlWin = spec.rateLimit.windowMs ?? CONFIG.DEFAULT_RATE_WINDOW_MS;
+      if (!Number.isInteger(rlMax) || rlMax < 1 || typeof rlWin !== "number" || !Number.isFinite(rlWin) || rlWin <= 0) {
+        throw policyError("INVALID_POLICY", 500, `Invalid rateLimit for ${actionName}`);
+      }
+      rateLimit = Object.freeze({ max: rlMax, windowMs: rlWin });
     }
     actions[actionName] = Object.freeze({
       name: actionName,
       mode: spec.mode,
       antiStealth: normalizeAntiStealth(spec.antiStealth ?? defaultAntiStealth),
-      params: Object.freeze({ ...params }),
+      params: Object.freeze(paramsMap),
       requiredScopes: Object.freeze([...(spec.requiredScopes || [])]),
       allowedOrigins: Object.freeze([...(spec.allowedOrigins || [])]),
-      replayWindowMs: spec.replayWindowMs ?? CONFIG.DEFAULT_REPLAY_WINDOW_MS,
-      maxUses: spec.maxUses ?? (spec.mode === "public-preview" ? Infinity : 1),
-      rateLimit: spec.rateLimit
-        ? Object.freeze({
-            max: spec.rateLimit.max,
-            windowMs: spec.rateLimit.windowMs ?? CONFIG.DEFAULT_RATE_WINDOW_MS,
-          })
-        : null,
+      replayWindowMs,
+      maxUses,
+      rateLimit,
       redactFields: Object.freeze([...(spec.redactFields || [])]),
       handler: spec.handler,
     });
@@ -255,8 +349,9 @@ function definePolicy(raw) {
     enabled: Boolean(raw.enabled ?? CONFIG.DEFAULT_ENABLED),
     antiStealth: normalizeAntiStealth(raw.antiStealth ?? "off"),
     signingSecret: secret,
-    defaultLeaseTtlMs: raw.defaultLeaseTtlMs ?? CONFIG.DEFAULT_LEASE_TTL_MS,
-    maxBodyBytes: raw.maxBodyBytes ?? CONFIG.DEFAULT_MAX_BODY_BYTES,
+    defaultLeaseTtlMs,
+    maxBodyBytes,
+    bodyTimeoutMs,
     onDecision: typeof raw.onDecision === "function" ? raw.onDecision : null,
     actions: Object.freeze(actions),
   });
@@ -267,12 +362,12 @@ function validateActionParams(paramRules, candidate) {
     throw policyError("BAD_PARAMS", 400, "Action params must be a JSON object");
   }
   for (const key of Object.keys(candidate)) {
-    if (!Object.prototype.hasOwnProperty.call(paramRules, key)) {
+    if (!Object.hasOwn(paramRules, key)) {
       throw policyError("UNKNOWN_PARAM", 400, `Unexpected parameter: ${key}`);
     }
   }
 
-  const out = {};
+  const out = Object.create(null);
   for (const [name, rule] of Object.entries(paramRules)) {
     const val = Object.hasOwn(candidate, name) ? candidate[name] : undefined;
     if (val === undefined) {
@@ -303,8 +398,11 @@ function validateActionParams(paramRules, candidate) {
       ) {
         throw policyError("PARAM_OUT_OF_RANGE", 400, `${name} length out of bounds`);
       }
-      if (rule.pattern && !rule.pattern.test(val)) {
-        throw policyError("PARAM_PATTERN_MISMATCH", 400, `${name} failed pattern check`);
+      if (rule.pattern) {
+        if (rule.pattern.global || rule.pattern.sticky) rule.pattern.lastIndex = 0;
+        if (!rule.pattern.test(val)) {
+          throw policyError("PARAM_PATTERN_MISMATCH", 400, `${name} failed pattern check`);
+        }
       }
     } else if (rule.type === "boolean") {
       if (typeof val !== "boolean") {
@@ -317,7 +415,7 @@ function validateActionParams(paramRules, candidate) {
     }
     out[name] = val;
   }
-  return out;
+  return { ...out };
 }
 
 function signPayload(secret, payloadObj) {
@@ -376,17 +474,21 @@ function unsealAssetAes256Gcm(envelope, keyBytes, expectedAadText = "") {
   if (key.length !== 32) {
     throw policyError("BAD_KEY", 400, "AES-256-GCM requires a 32-byte key");
   }
-  const iv = Buffer.isBuffer(envelope.iv) ? envelope.iv : Buffer.from(String(envelope.iv || ""), "base64url");
-  const tag = Buffer.isBuffer(envelope.tag) ? envelope.tag : Buffer.from(String(envelope.tag || ""), "base64url");
+  const toEnvBuf = (v) =>
+    Buffer.isBuffer(v)
+      ? v
+      : v instanceof Uint8Array
+        ? Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+        : Buffer.from(String(v || ""), "base64url");
+  const iv = toEnvBuf(envelope.iv);
+  const tag = toEnvBuf(envelope.tag);
   if (iv.length !== CONFIG.GCM_IV_BYTES) {
     throw policyError("BAD_IV", 400, `AES-256-GCM requires a ${CONFIG.GCM_IV_BYTES}-byte IV`);
   }
   if (tag.length !== CONFIG.GCM_TAG_BYTES) {
     throw policyError("BAD_TAG", 400, `AES-256-GCM requires a ${CONFIG.GCM_TAG_BYTES}-byte auth tag`);
   }
-  const ciphertext = Buffer.isBuffer(envelope.ciphertext)
-    ? envelope.ciphertext
-    : Buffer.from(String(envelope.ciphertext || ""), "base64url");
+  const ciphertext = toEnvBuf(envelope.ciphertext);
   const decipher = crypto.createDecipheriv(CONFIG.AES_ALGO, key, iv, {
     authTagLength: CONFIG.GCM_TAG_BYTES,
   });
@@ -416,7 +518,20 @@ function extractBoundsFromGlb(glbBytes) {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
     throw policyError("INVALID_GLB", 400, "Invalid glTF metadata object");
   }
-  for (const acc of Array.isArray(meta.accessors) ? meta.accessors : []) {
+  const accessors = Array.isArray(meta.accessors) ? meta.accessors : [];
+  const positionIndices = [];
+  for (const mesh of Array.isArray(meta.meshes) ? meta.meshes : []) {
+    for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
+      const idx = prim?.attributes?.POSITION;
+      if (Number.isInteger(idx) && idx >= 0 && idx < accessors.length) {
+        positionIndices.push(idx);
+      }
+    }
+  }
+  const ordered = positionIndices.length > 0
+    ? [...positionIndices.map((i) => accessors[i]), ...accessors]
+    : accessors;
+  for (const acc of ordered) {
     if (
       acc &&
       acc.type === "VEC3" &&
@@ -509,14 +624,44 @@ function buildBoundingBoxPreviewGlb(sourceGlbBytes, opts = {}) {
 }
 
 function redactResult(value, redactFields) {
-  if (!value || typeof value !== "object" || Array.isArray(value) || redactFields.length === 0) {
+  if (!redactFields || redactFields.length === 0 || !value || typeof value !== "object") {
     return value;
   }
-  const clone = { ...value };
-  for (const field of redactFields) {
-    delete clone[field];
+  const fieldSet = new Set(redactFields);
+  const ancestors = new Set();
+  function walk(node) {
+    if (
+      !node ||
+      typeof node !== "object" ||
+      Buffer.isBuffer(node) ||
+      ArrayBuffer.isView(node) ||
+      node instanceof Date ||
+      typeof node.toJSON === "function"
+    ) {
+      return node;
+    }
+    if (ancestors.has(node)) return "[Circular]";
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        const arr = [];
+        for (const item of node) {
+          arr.push(walk(item));
+        }
+        return arr;
+      }
+      const clone = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (!fieldSet.has(k)) {
+          clone[k] = walk(v);
+        }
+      }
+      return clone;
+    } finally {
+      ancestors.delete(node);
+    }
   }
-  return clone;
+  return walk(value);
 }
 
 function createGateway(policy) {
@@ -548,8 +693,8 @@ function createGateway(policy) {
   }
 
   function corsHeadersFor(action, reqOrigin) {
-    if (!action || !reqOrigin) return {};
-    if (action.allowedOrigins.length === 0 || action.allowedOrigins.includes(reqOrigin)) {
+    if (!action || !reqOrigin || action.allowedOrigins.length === 0) return {};
+    if (action.allowedOrigins.includes(reqOrigin)) {
       return { "access-control-allow-origin": reqOrigin, vary: "Origin" };
     }
     return {};
@@ -581,8 +726,14 @@ function createGateway(policy) {
 
   function validateLeaseForAction(action, token, originHeader, now) {
     const claims = verifySignedToken(gatewaySecret, token);
+    if (!claims || typeof claims !== "object" || Array.isArray(claims)) {
+      throw policyError("BAD_LEASE_PAYLOAD", 401, "Malformed lease claims");
+    }
     if (typeof claims.jti !== "string" || claims.jti.length === 0) {
       throw policyError("BAD_LEASE_PAYLOAD", 401, "Lease missing jti");
+    }
+    if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
+      throw policyError("BAD_LEASE_PAYLOAD", 401, "Lease missing valid exp");
     }
     if (claims.exp <= now) {
       throw policyError("LEASE_EXPIRED", 401, "Lease has expired");
@@ -597,6 +748,9 @@ function createGateway(policy) {
       if (!Array.isArray(claims.scp) || !claims.scp.includes(reqScope)) {
         throw policyError("SCOPE_DENIED", 403, `Missing required scope ${reqScope}`);
       }
+    }
+    if (claims.max !== undefined && (!Number.isInteger(claims.max) || claims.max < 1)) {
+      throw policyError("BAD_LEASE_PAYLOAD", 401, "Lease maxUses must be a positive integer");
     }
     const maxUses = Math.min(action.maxUses, claims.max ?? action.maxUses);
     if (!leaseUses.has(claims.jti) && leaseUses.size >= MAX_MAP_ENTRIES) {
@@ -636,32 +790,51 @@ function createGateway(policy) {
       const chunks = [];
       let total = 0;
       let done = false;
+      const finish = (fn, val) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        fn(val);
+      };
+      const timer = setTimeout(() => {
+        if (typeof req.pause === "function") req.pause();
+        const err = policyError("BODY_TIMEOUT", 408, "Request body timed out");
+        err.closeConnection = true;
+        finish(reject, err);
+      }, policy.bodyTimeoutMs ?? CONFIG.DEFAULT_BODY_TIMEOUT_MS);
+      if (typeof timer.unref === "function") timer.unref();
+
       req.on("data", (chunk) => {
         if (done) return;
         total += chunk.length;
         if (total > policy.maxBodyBytes) {
-          done = true;
-          req.resume();
-          reject(policyError("BODY_TOO_LARGE", 413, "Request payload exceeds policy limit"));
+          if (typeof req.pause === "function") req.pause();
+          const err = policyError("BODY_TOO_LARGE", 413, "Request payload exceeds policy limit");
+          err.closeConnection = true;
+          finish(reject, err);
           return;
         }
         chunks.push(chunk);
       });
       req.on("end", () => {
         if (done) return;
-        done = true;
         const raw = Buffer.concat(chunks).toString("utf8");
         try {
-          resolve(raw ? JSON.parse(raw) : {});
+          finish(resolve, raw ? JSON.parse(raw) : {});
         } catch {
-          reject(policyError("BAD_JSON", 400, "Invalid JSON request body"));
+          finish(reject, policyError("BAD_JSON", 400, "Invalid JSON request body"));
+        }
+      });
+      req.on("aborted", () => {
+        finish(reject, policyError("REQUEST_ABORTED", 400, "Client aborted request body"));
+      });
+      req.on("close", () => {
+        if (!done) {
+          finish(reject, policyError("REQUEST_ABORTED", 400, "Connection closed before request body completed"));
         }
       });
       req.on("error", (err) => {
-        if (!done) {
-          done = true;
-          reject(err);
-        }
+        finish(reject, err);
       });
     });
   }
@@ -683,13 +856,21 @@ function createGateway(policy) {
       return;
     }
 
-    const rawUrl = req.originalUrl || req.url || "/";
-    const url = new URL(rawUrl, "http://localhost");
+    const rawUrl = String(req.originalUrl || req.url || "/");
+    if (rawUrl.startsWith("//")) {
+      throw policyError("BAD_URL", 400, "Protocol-relative request URL rejected");
+    }
+    let url;
+    try {
+      url = new URL(rawUrl, "http://localhost");
+    } catch {
+      throw policyError("BAD_URL", 400, "Malformed request URL");
+    }
     if (req.method === "OPTIONS" && url.pathname.startsWith(prefix)) {
       const name = decodeActionName(url.pathname.slice(prefix.length));
       const optAction = Object.hasOwn(policy.actions, name) ? policy.actions[name] : null;
       const reqOrigin = req.headers.origin || "";
-      if (optAction && reqOrigin && (optAction.allowedOrigins.length === 0 || optAction.allowedOrigins.includes(reqOrigin))) {
+      if (optAction && reqOrigin && optAction.allowedOrigins.length > 0 && optAction.allowedOrigins.includes(reqOrigin)) {
         res.writeHead(204, {
           "access-control-allow-origin": reqOrigin,
           "access-control-allow-methods": "POST, OPTIONS",
@@ -820,14 +1001,16 @@ function createGateway(policy) {
         ciphertext: env.ciphertext.toString("base64url"),
       };
       keyBuf.fill(0);
+      const respJson = JSON.stringify(resp);
       res.writeHead(200, { ...corsHdrs, "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify(resp));
+      res.end(respJson);
       return;
     }
 
     const safeData = redactResult(rawOut, action.redactFields);
+    const bodyJson = JSON.stringify({ ok: true, data: safeData });
     res.writeHead(200, { ...corsHdrs, "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify({ ok: true, data: safeData }));
+    res.end(bodyJson);
   }
 
   function handleNodeRequest(req, res, opts) {
@@ -848,8 +1031,15 @@ function createGateway(policy) {
       }
       if (!res.headersSent) {
         const safeErr = status >= 500 ? "Internal server error" : err.message;
-        res.writeHead(status, { ...(req._vsCorsHdrs || {}), "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, code, error: safeErr }));
+        const closeHdr = err.closeConnection ? { connection: "close" } : {};
+        res.writeHead(status, { ...(req._vsCorsHdrs || {}), ...closeHdr, "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, code, error: safeErr }), () => {
+          if (err.closeConnection && typeof req.destroy === "function") {
+            req.destroy();
+          }
+        });
+      } else if (!res.writableEnded) {
+        res.end();
       }
     });
   }
@@ -863,6 +1053,13 @@ function createGateway(policy) {
     },
     handleNodeRequest,
     issueLease({ subject, scopes = [], origin = "", action = "", ttlMs, maxUses }) {
+      const effTtl = ttlMs ?? policy.defaultLeaseTtlMs;
+      if (typeof effTtl !== "number" || !Number.isFinite(effTtl)) {
+        throw policyError("INVALID_LEASE_OPTIONS", 400, "ttlMs must be a finite number");
+      }
+      if (maxUses !== undefined && (!Number.isInteger(maxUses) || maxUses < 1)) {
+        throw policyError("INVALID_LEASE_OPTIONS", 400, "maxUses must be a positive integer");
+      }
       const now = Date.now();
       return signPayload(gatewaySecret, {
         jti: crypto.randomBytes(16).toString("base64url"),
@@ -871,7 +1068,7 @@ function createGateway(policy) {
         org: origin,
         act: action,
         iat: now,
-        exp: now + (ttlMs ?? policy.defaultLeaseTtlMs),
+        exp: now + effTtl,
         max: maxUses,
       });
     },
@@ -883,7 +1080,8 @@ function createGateway(policy) {
         server.once("error", reject);
         server.listen(port, host, () => {
           const addr = server.address();
-          baseUrl = `http://${host}:${addr.port}`;
+          const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+          baseUrl = `http://${urlHost}:${addr.port}`;
           resolve(baseUrl);
         });
       });
@@ -971,8 +1169,16 @@ function createClient({
  */
 function createNodeMiddleware(gateway, { prefix = "/v1/action/" } = {}) {
   return function vibeslayerPolicyMiddleware(req, res, next) {
-    const rawUrl = req.originalUrl || req.url || "/";
-    if (rawUrl.startsWith(prefix)) {
+    const rawUrl = String(req.originalUrl || req.url || "/");
+    let pathname = "";
+    if (!rawUrl.startsWith("//")) {
+      try {
+        pathname = new URL(rawUrl, "http://localhost").pathname;
+      } catch {
+        pathname = "";
+      }
+    }
+    if (pathname.startsWith(prefix)) {
       gateway.handleNodeRequest(req, res, { prefix });
       return;
     }
@@ -991,20 +1197,28 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
   const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
   return async function vibeslayerFetchHandler(request) {
-    const url = new URL(request.url);
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return new Response(
+        JSON.stringify({ ok: false, code: "BAD_URL", error: "Malformed request URL" }),
+        { status: 400, headers: { "content-type": "application/json" } }
+      );
+    }
     const headers = {};
     request.headers.forEach((v, k) => {
       headers[k.toLowerCase()] = v;
     });
 
-    // Compute CORS headers for early 400/413 responses so browsers read structured errors instead of opaque TypeErrors (Loop 4 LOW-5)
+    // Compute CORS headers for early 400/413 responses only when policy is enabled and origin is explicitly allowlisted.
     let earlyCors = {};
     const browserOrigin = headers.origin || "";
-    if (browserOrigin && url.pathname.startsWith(prefix)) {
+    if (gateway.policy?.enabled && browserOrigin && url.pathname.startsWith(prefix)) {
       try {
         const actName = decodeURIComponent(url.pathname.slice(prefix.length));
         const act = Object.hasOwn(gateway.policy.actions, actName) ? gateway.policy.actions[actName] : null;
-        if (act && (act.allowedOrigins.length === 0 || act.allowedOrigins.includes(browserOrigin))) {
+        if (act && act.allowedOrigins.length > 0 && act.allowedOrigins.includes(browserOrigin)) {
           earlyCors = { "access-control-allow-origin": browserOrigin, vary: "Origin" };
         }
       } catch {}
@@ -1012,13 +1226,35 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
 
     let bodyBuf = Buffer.alloc(0);
     if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
+      const bodyTimeoutMs = gateway.policy.bodyTimeoutMs ?? CONFIG.DEFAULT_BODY_TIMEOUT_MS;
+      const deadlineAt = Date.now() + bodyTimeoutMs;
+      const readWithDeadline = (promise, onTimeout) => {
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) {
+          if (onTimeout) onTimeout();
+          return Promise.reject(policyError("BODY_TIMEOUT", 408, "Request body timed out"));
+        }
+        let timer;
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            if (onTimeout) onTimeout();
+            reject(policyError("BODY_TIMEOUT", 408, "Request body timed out"));
+          }, remaining);
+          if (typeof timer.unref === "function") timer.unref();
+        });
+        return Promise.race([promise, timeoutPromise]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      };
       if (request.body && typeof request.body.getReader === "function") {
         const reader = request.body.getReader();
         const parts = [];
         let total = 0;
         try {
           while (true) {
-            const { done, value } = await reader.read();
+            const { done, value } = await readWithDeadline(reader.read(), () => {
+              reader.cancel().catch(() => {});
+            });
             if (done) break;
             total += value.byteLength;
             if (total > maxBodyBytes) {
@@ -1030,7 +1266,13 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
             }
             parts.push(Buffer.from(value));
           }
-        } catch {
+        } catch (err) {
+          if (err && err.code === "BODY_TIMEOUT") {
+            return new Response(
+              JSON.stringify({ ok: false, code: "BODY_TIMEOUT", error: "Request body timed out" }),
+              { status: 408, headers: { ...earlyCors, "content-type": "application/json" } }
+            );
+          }
           return new Response(
             JSON.stringify({ ok: false, code: "BAD_BODY", error: "Failed reading request body" }),
             { status: 400, headers: { ...earlyCors, "content-type": "application/json" } }
@@ -1038,7 +1280,21 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
         }
         bodyBuf = Buffer.concat(parts);
       } else {
-        const raw = Buffer.from(await request.arrayBuffer());
+        let raw;
+        try {
+          raw = Buffer.from(await readWithDeadline(request.arrayBuffer()));
+        } catch (err) {
+          if (err && err.code === "BODY_TIMEOUT") {
+            return new Response(
+              JSON.stringify({ ok: false, code: "BODY_TIMEOUT", error: "Request body timed out" }),
+              { status: 408, headers: { ...earlyCors, "content-type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify({ ok: false, code: "BAD_BODY", error: "Failed reading request body" }),
+            { status: 400, headers: { ...earlyCors, "content-type": "application/json" } }
+          );
+        }
         if (raw.length > maxBodyBytes) {
           return new Response(
             JSON.stringify({ ok: false, code: "BODY_TOO_LARGE", error: "Request payload exceeds policy limit" }),
@@ -1054,7 +1310,15 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
     mockReq.url = `${url.pathname}${url.search}`;
     mockReq.originalUrl = mockReq.url;
     mockReq.headers = headers;
-    mockReq.ip = typeof getClientIp === "function" ? String(getClientIp(request) || "fetch-anon") : "fetch-anon";
+    let resolvedIp = "fetch-anon";
+    if (typeof getClientIp === "function") {
+      try {
+        resolvedIp = String(getClientIp(request) || "fetch-anon");
+      } catch {
+        resolvedIp = "fetch-anon";
+      }
+    }
+    mockReq.ip = resolvedIp;
 
     return new Promise((resolve) => {
       let status = 200;

@@ -186,7 +186,7 @@ test("1. Product 1 (Web): non-extractable ECDH P-256 session wrap + VSPK AEAD bl
   assert.deepEqual(unsealed, rawBundle);
 });
 
-test("2. Product 2 (WASM): ultra-compact encrypted WASM (<1 KB vs BLA 6.88 MB) preserves ABI and runs natively", async () => {
+test("2. Product 2 (WASM): compact encrypted WASM (<1 KB) preserves ABI and runs natively", async () => {
   const { authority } = makeAuthority();
   const rawWasm = wasmProduct.compileCompactComputeWasm();
   assert.equal(WebAssembly.validate(rawWasm), true);

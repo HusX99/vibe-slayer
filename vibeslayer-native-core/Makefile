@@ -47,7 +47,7 @@ $(BIN_DIR)/libvibeslayer.so: $(ROOT_DIR)/sdk_c/vibeslayer.c $(ROOT_DIR)/sdk_c/vi
 	strip --strip-unneeded $@
 
 $(BIN_DIR)/vibeslayer.dll: $(ROOT_DIR)/sdk_c/vibeslayer.c $(ROOT_DIR)/sdk_c/vibeslayer.h $(REPO_ROOT)/vibeslayer-suite/native_src/vs_crypto_core.h | $(BIN_DIR)
-	x86_64-w64-mingw32-gcc -O3 -shared -s -Wall -Wextra -Werror $(ROOT_DIR)/sdk_c/vibeslayer.c -o $@
+	x86_64-w64-mingw32-gcc -O3 -shared -DVIBESLAYER_BUILD_DLL -s -Wall -Wextra -Werror $(ROOT_DIR)/sdk_c/vibeslayer.c -lbcrypt -o $@
 
 $(BIN_DIR)/test_c_sdk: $(BIN_DIR)/libvibeslayer.so $(ROOT_DIR)/sdk_c/test_c_sdk.c | $(BIN_DIR)
 	gcc -O3 -fPIE -pie -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 $(CET_CFLAGS) -Wl,-z,relro,-z,now $(CET_LDFLAGS) -Wall -Wextra -Werror $(ROOT_DIR)/sdk_c/test_c_sdk.c -L$(BIN_DIR) -lvibeslayer -Wl,-rpath,'$$ORIGIN' -o $@

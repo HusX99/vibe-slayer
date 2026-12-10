@@ -22,6 +22,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -29,7 +30,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tower_http::timeout::TimeoutLayer;
 use vs_crypto::{
     aead_seal, ct_eq, ecdh_p256_agree_ephemeral, hkdf_sha256_32, hmac_sha256_parts,
@@ -44,11 +47,46 @@ pub enum GuardMode {
     Observe,
 }
 
+/// Serialize sealed asset blobs compactly as Base64 strings (3.6x smaller than JSON byte arrays)
+/// while transparently deserializing BOTH Base64 strings and legacy `[u8]` arrays.
+mod blob_serde {
+    use super::B64;
+    use base64::Engine;
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&B64.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BlobVisitor;
+        impl<'de> de::Visitor<'de> for BlobVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or byte array")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                B64.decode(v).map_err(E::custom)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16 * 1024 * 1024));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(BlobVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SealedAssetDisk {
     path: String,
     content_type: String,
     etag: String,
+    #[serde(with = "blob_serde")]
     blob: Vec<u8>,
     asset_salt: [u8; 32],
 }
@@ -212,6 +250,7 @@ impl WebBundle {
 
 const MAX_WEB_USED_JTIS: usize = 50_000;
 const MAX_WEB_RATE_BUCKETS: usize = 20_000;
+const MAX_RESUME_TTL_SECS: u64 = 900;
 const SHELL_CSP: &str = "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline' blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
 
 struct WebRateBucket {
@@ -287,8 +326,10 @@ pub struct WebServerState {
     pub allow_anonymous_public_site: bool,
     pub spa_fallback: bool,
     pub guard_mode: GuardMode,
+    pub trusted_proxies: Vec<IpNet>,
     resume_signing_key: SecretKey32,
     guard_state: Arc<Mutex<WebLeaseGuardState>>,
+    lease_sem: Arc<Semaphore>,
 }
 
 impl WebServerState {
@@ -309,15 +350,25 @@ impl WebServerState {
                 SecretKey32::from_bytes(fallback)
             }
         };
+        let lease_permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 32))
+            .unwrap_or(8);
         Self {
             bundle,
             auth_signing_key,
             allow_anonymous_public_site,
             spa_fallback,
             guard_mode,
+            trusted_proxies: Vec::new(),
             resume_signing_key,
             guard_state: Arc::new(Mutex::new(WebLeaseGuardState::new())),
+            lease_sem: Arc::new(Semaphore::new(lease_permits)),
         }
+    }
+
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpNet>) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
     }
 }
 
@@ -373,6 +424,7 @@ async fn handle_shell(State(st): State<WebServerState>) -> impl IntoResponse {
     );
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(SHELL_CSP),
@@ -409,9 +461,14 @@ async fn handle_asset(
     }
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        if query.v.is_some() {
+            HeaderValue::from_static("public, max-age=31536000, immutable")
+        } else {
+            HeaderValue::from_static("public, max-age=300, must-revalidate")
+        },
     );
     if let Ok(ev) = HeaderValue::from_str(&asset.etag) {
         headers.insert(axum::http::header::ETAG, ev);
@@ -419,7 +476,7 @@ async fn handle_asset(
     (StatusCode::OK, headers, asset.blob.clone()).into_response()
 }
 
-fn origin_matches_host(headers: &HeaderMap) -> bool {
+fn origin_matches_host(headers: &HeaderMap, require_https: bool) -> bool {
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -431,9 +488,13 @@ fn origin_matches_host(headers: &HeaderMap) -> bool {
         return false;
     };
     let origin = origin.trim();
-    let rest = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"));
+    let rest = if require_https {
+        origin.strip_prefix("https://")
+    } else {
+        origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+    };
     match rest {
         Some(authority)
             if !authority.is_empty()
@@ -459,6 +520,7 @@ async fn handle_lease(
     // CRIT-01 fix: fail closed unless auth succeeds OR explicit `allow_anonymous_public_site` opt-in.
     let mut allowed_asset_filter: Option<String> = None;
     let mut verified_jti_exp: Option<(String, u64)> = None;
+    let mut verified_resume_exp: Option<u64> = None;
     let mut mint_resume_claims: Option<(String, String, u64)> = None;
     let mut bypass_cross_site_check = false;
     if let Some(ref signing_key) = st.auth_signing_key {
@@ -509,6 +571,7 @@ async fn handle_lease(
                 if !resume_claims.asset_id.is_empty() {
                     allowed_asset_filter = Some(resume_claims.asset_id);
                 }
+                verified_resume_exp = Some(resume_claims.exp);
             }
         } else if let Some(res_tok) = resume_hdr_opt {
             let resume_claims = verify_session_grant(
@@ -525,6 +588,7 @@ async fn handle_lease(
             if !resume_claims.asset_id.is_empty() {
                 allowed_asset_filter = Some(resume_claims.asset_id);
             }
+            verified_resume_exp = Some(resume_claims.exp);
         } else {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -532,22 +596,44 @@ async fn handle_lease(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    let peer_is_trusted_proxy = connect
+        .as_ref()
+        .map(|Extension(ConnectInfo(addr))| {
+            st.trusted_proxies.iter().any(|net| net.contains(&addr.ip()))
+        })
+        .unwrap_or(false);
+    let behind_https_proxy = peer_is_trusted_proxy
+        && headers
+            .get_all("x-forwarded-proto")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
+            .map(|s| s.trim().eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+
     if !bypass_cross_site_check {
+        let has_origin = headers.contains_key(ORIGIN);
         let is_cross_site = headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().eq_ignore_ascii_case("cross-site"))
             .unwrap_or(false);
-        if is_cross_site && !origin_matches_host(&headers) {
+        if (has_origin || is_cross_site) && !origin_matches_host(&headers, behind_https_proxy) {
             return Err(StatusCode::FORBIDDEN);
         }
     }
 
-    // Bounded per-IP + global token-bucket rate limit BEFORE P-256 ECDH & BEFORE burning single-use jti
-    let client_ip = match connect {
-        Some(Extension(ConnectInfo(addr))) => addr.ip().to_string(),
-        None => "local".to_string(),
-    };
+    // Validate client_pub_b64 structure BEFORE consuming rate budget or burning single-use jti.
+    let client_pub = B64
+        .decode(req.client_pub_b64.trim())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if client_pub.len() != 65 || client_pub[0] != 0x04 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Bounded per-IP + global token-bucket rate limit & pre-check BEFORE P-256 ECDH.
+    let client_ip = crate::extract_xff_client_ip(connect, &headers, &st.trusted_proxies);
     {
         let now_inst = Instant::now();
         let now_unix = now_unix_secs();
@@ -558,73 +644,98 @@ async fn handle_lease(
         if !gs.allow_lease_rate(&client_ip, now_inst) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        if let Some((jti, exp)) = verified_jti_exp {
+        if let Some((ref jti, _)) = verified_jti_exp {
             if now_inst.duration_since(gs.last_jti_prune) >= Duration::from_secs(30) {
                 gs.last_jti_prune = now_inst;
                 gs.jti_entries.retain(|_, e| *e > now_unix);
             }
-            if let Some(&existing_exp) = gs.jti_entries.get(&jti) {
+            if let Some(&existing_exp) = gs.jti_entries.get(jti) {
                 if existing_exp > now_unix {
                     return Err(StatusCode::CONFLICT);
                 }
             }
-            if !gs.jti_entries.contains_key(&jti) && gs.jti_entries.len() >= MAX_WEB_USED_JTIS {
+            if !gs.jti_entries.contains_key(jti) && gs.jti_entries.len() >= MAX_WEB_USED_JTIS {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            gs.jti_entries.insert(jti, exp);
         }
     }
 
-    let client_pub = B64
-        .decode(req.client_pub_b64.trim())
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let salt = random_bytes::<32>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let lease_id = hex::encode(random_bytes::<12>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
-    let hkdf_info = format!("VSWEB_V2_LEASE|{}|{lease_id}", st.bundle.site_id);
+    // Offload P-256 ECDH + per-asset HKDF + manifest sealing to spawn_blocking under bounded semaphore.
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        st.lease_sem.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    let (server_pub, wrap_key) =
-        ecdh_p256_agree_ephemeral(&client_pub, &salt, hkdf_info.as_bytes())
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let sess_aead = SessionAead::new(AeadAlg::Aes256Gcm, wrap_key)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Recheck resume grant expiry after waiting for admission permit (CWE-613).
+    if let Some(res_exp) = verified_resume_exp {
+        if res_exp <= now_unix_secs() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
 
-    // O(1) HashSet lookup eliminates quadratic O(|A|*|R|) CPU DoS (HIGH-06)
-    let requested_set: HashSet<&str> = req
-        .asset_paths
-        .iter()
-        .map(|p| p.trim_start_matches('/'))
-        .collect();
+    let bundle = Arc::clone(&st.bundle);
+    let requested_paths = req.asset_paths;
+    let (server_pub, salt, hkdf_info, nonce, ct) = tokio::task::spawn_blocking(move || {
+        let _p = permit;
+        let salt = random_bytes::<32>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let lease_id =
+            hex::encode(random_bytes::<12>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+        let hkdf_info = format!("VSWEB_V2_LEASE|{}|{lease_id}", bundle.site_id);
 
-    let mut entries = Vec::new();
-    for asset in st.bundle.assets.values() {
-        if let Some(ref only_asset) = allowed_asset_filter {
-            if asset.path != *only_asset {
+        let (server_pub, wrap_key) =
+            ecdh_p256_agree_ephemeral(&client_pub, &salt, hkdf_info.as_bytes())
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let sess_aead = SessionAead::new(AeadAlg::Aes256Gcm, wrap_key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let requested_set: HashSet<&str> = requested_paths
+            .iter()
+            .map(|p| p.trim_start_matches('/'))
+            .collect();
+
+        let mut entries = Vec::new();
+        for asset in bundle.assets.values() {
+            if let Some(ref only_asset) = allowed_asset_filter {
+                if asset.path != *only_asset {
+                    continue;
+                }
+            }
+            if !requested_set.is_empty() && !requested_set.contains(asset.path.as_str()) {
                 continue;
             }
+            let info = encode_asset_info(&bundle.site_id, &asset.path, &asset.content_type);
+            let asset_key = hkdf_sha256_32(bundle.master_key.as_bytes(), &asset.asset_salt, &info)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            entries.push(LeaseAssetEntry {
+                path: asset.path.clone(),
+                content_type: asset.content_type.clone(),
+                etag: asset.etag.clone(),
+                asset_key_b64: B64.encode(asset_key.as_bytes()),
+                aad_b64: B64.encode(&info),
+            });
         }
-        if !requested_set.is_empty() && !requested_set.contains(asset.path.as_str()) {
-            continue;
-        }
-        let info = encode_asset_info(&st.bundle.site_id, &asset.path, &asset.content_type);
-        let asset_key = hkdf_sha256_32(st.bundle.master_key.as_bytes(), &asset.asset_salt, &info)
+
+        let manifest_bytes = Zeroizing::new(
+            serde_json::to_vec(&entries).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
+        let (nonce, ct) = sess_aead
+            .seal_next(hkdf_info.as_bytes(), &manifest_bytes)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        entries.push(LeaseAssetEntry {
-            path: asset.path.clone(),
-            content_type: asset.content_type.clone(),
-            etag: asset.etag.clone(),
-            asset_key_b64: B64.encode(asset_key.as_bytes()),
-            aad_b64: B64.encode(&info),
-        });
-    }
+        Ok::<_, StatusCode>((server_pub, salt, hkdf_info, nonce, ct))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
 
-    let manifest_bytes = Zeroizing::new(
-        serde_json::to_vec(&entries).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    );
-    let (nonce, ct) = sess_aead
-        .seal_next(hkdf_info.as_bytes(), &manifest_bytes)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
+    // Prepare optional resume token BEFORE burning the single-use jti so a signing/RNG error cannot consume the grant.
     let resume_token = if let Some((sub, asset_id, exp)) = mint_resume_claims {
+        let now_unix = now_unix_secs();
+        if exp <= now_unix {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let capped_exp = exp.min(now_unix.saturating_add(MAX_RESUME_TTL_SECS));
         let resume_jti =
             hex::encode(random_bytes::<12>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
         let tok = mint_session_grant(
@@ -634,8 +745,8 @@ async fn handle_lease(
                 aud: st.bundle.site_id.clone(),
                 asset_id,
                 jti: resume_jti,
-                iat: now_unix_secs(),
-                exp,
+                iat: now_unix,
+                exp: capped_exp,
                 scopes: vec!["web:resume".into()],
             },
         )
@@ -645,8 +756,30 @@ async fn handle_lease(
         None
     };
 
+    // Atomically burn single-use jti ONLY after ECDH, manifest sealing, and resume minting succeed.
+    if let Some((jti, exp)) = verified_jti_exp {
+        let now_unix = now_unix_secs();
+        if exp <= now_unix {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let mut gs = st
+            .guard_state
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(&existing_exp) = gs.jti_entries.get(&jti) {
+            if existing_exp > now_unix {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
+        if !gs.jti_entries.contains_key(&jti) && gs.jti_entries.len() >= MAX_WEB_USED_JTIS {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        gs.jti_entries.insert(jti, exp);
+    }
+
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     Ok((
         StatusCode::OK,
         resp_headers,
@@ -678,6 +811,7 @@ async fn handle_loader_js() -> impl IntoResponse {
   const leasesByToken = new Map();
   const liveLeaseEntries = new Set();
   const activeScriptBlobUrls = new Set();
+  const activeRawBlobUrls = new Set();
   const activeScriptEls = new Set();
   let leaseSealed = false;
   let pendingSingleUseBearer = null;
@@ -714,6 +848,10 @@ async fn handle_loader_js() -> impl IntoResponse {
       try { URL.revokeObjectURL(u); } catch (_) {}
     }
     activeScriptBlobUrls.clear();
+    for (const u of activeRawBlobUrls) {
+      try { URL.revokeObjectURL(u); } catch (_) {}
+    }
+    activeRawBlobUrls.clear();
     for (const el of activeScriptEls) {
       try { el.remove(); } catch (_) {}
     }
@@ -779,8 +917,15 @@ async fn handle_loader_js() -> impl IntoResponse {
       const singleUseTok = consumeInitialBearerOnce();
       const storedResume = readStorage('vs_resume');
       if (singleUseTok) {
-        attempt = await requestLeaseWithHeaders({ 'Authorization': `Bearer ${singleUseTok}` });
-        if (attempt.res.status === 409 && storedResume) {
+        try {
+          attempt = await requestLeaseWithHeaders({ 'Authorization': `Bearer ${singleUseTok}` });
+        } catch (err) {
+          if (!leaseSealed && !pendingSingleUseBearer) pendingSingleUseBearer = singleUseTok;
+          throw err;
+        }
+        if ((attempt.res.status === 503 || attempt.res.status === 429) && !leaseSealed && !pendingSingleUseBearer) {
+          pendingSingleUseBearer = singleUseTok;
+        } else if (attempt.res.status === 409 && storedResume) {
           attempt = await requestLeaseWithHeaders({ 'X-VibeSlayer-Resume': storedResume });
         }
       } else if (storedResume) {
@@ -924,7 +1069,8 @@ async fn handle_loader_js() -> impl IntoResponse {
       if (!meta) throw new Error(`asset not leased: ${clean}`);
       aadCopy = new Uint8Array(meta.aad);
       const qs = meta.etag ? `?v=${meta.etag}` : '';
-      const res = await fetch(`/assets/${clean}${qs}`);
+      const encodedPath = clean.split('/').map(encodeURIComponent).join('/');
+      const res = await fetch(`/assets/${encodedPath}${qs}`);
       if (!res.ok) throw new Error(`fetch failed: ${res.status}`);
       if (leaseSealed) throw new Error('lease sealed');
       const blob = new Uint8Array(await res.arrayBuffer());
@@ -987,22 +1133,154 @@ async fn handle_loader_js() -> impl IntoResponse {
       const ensureRawBlobUrl = async (p, fallbackMime) => {
         if (rawBlobUrls.has(p)) return rawBlobUrls.get(p);
         const dec = await getDecrypted(p);
+        if (leaseSealed) throw new Error('lease sealed');
         const url = URL.createObjectURL(
           new Blob([dec.bytes], { type: dec.contentType || fallbackMime || 'application/octet-stream' })
         );
         rawBlobUrls.set(p, url);
+        activeRawBlobUrls.add(url);
         return url;
       };
 
-      const rewriteRelativeImports = async (code, baseDir, visiting) => {
-        const staticRe = /(\b(?:import|export)\s+(?:[^'"()]*?\s+from\s+)?)(['"])(\.\.?\/[^'"]+)\2/g;
-        const dynRe = /(\bimport\s*\(\s*)(['"])(\.\.?\/[^'"]+)\2(\s*\))/g;
-        const specs = new Set();
-        let m;
-        while ((m = staticRe.exec(code)) !== null) specs.add(m[3]);
-        while ((m = dynRe.exec(code)) !== null) specs.add(m[3]);
-        if (specs.size === 0) return code;
+      const scanRelativeImportSpans = (code) => {
+        // Strictly O(N) syntax-aware ESM specifier scanner: skips strings, template literals, and comments so
+        // values like `export const label = "from './theme.js'"` are never rewritten while arbitrarily large
+        // formatted or minified import/export clauses are handled in linear time.
+        const spans = [];
+        const n = code.length;
+        const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+        const isIdentCont = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
+        const skipWsAndComments = (pos) => {
+          while (pos < n) {
+            const c = code.charCodeAt(pos);
+            if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 160) { pos++; continue; }
+            if (c === 47 && pos + 1 < n) {
+              const nx = code.charCodeAt(pos + 1);
+              if (nx === 47) {
+                pos += 2;
+                while (pos < n && code.charCodeAt(pos) !== 10 && code.charCodeAt(pos) !== 13) pos++;
+                continue;
+              }
+              if (nx === 42) {
+                const close = code.indexOf('*/', pos + 2);
+                pos = close < 0 ? n : close + 2;
+                continue;
+              }
+            }
+            break;
+          }
+          return pos;
+        };
+        const readQuoted = (pos) => {
+          const q = code.charCodeAt(pos);
+          if (q !== 34 && q !== 39) return null;
+          let j = pos + 1;
+          while (j < n) {
+            const c = code.charCodeAt(j);
+            if (c === 92) { j += 2; continue; }
+            if (c === 10 || c === 13) return null;
+            if (c === q) return { start: pos + 1, end: j, next: j + 1, spec: code.slice(pos + 1, j) };
+            j++;
+          }
+          return null;
+        };
+        let i = 0;
+        let inClause = false;
+        let prevDot = false;
+        while (i < n) {
+          const c = code.charCodeAt(i);
+          if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12) { i++; continue; }
+          if (c === 47 && i + 1 < n) {
+            const nx = code.charCodeAt(i + 1);
+            if (nx === 47) {
+              i += 2;
+              while (i < n && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
+              continue;
+            }
+            if (nx === 42) {
+              const close = code.indexOf('*/', i + 2);
+              i = close < 0 ? n : close + 2;
+              continue;
+            }
+          }
+          if (c === 34 || c === 39) {
+            const qs = readQuoted(i);
+            i = qs ? qs.next : i + 1;
+            prevDot = false;
+            continue;
+          }
+          if (c === 96) {
+            i++;
+            while (i < n) {
+              const tc = code.charCodeAt(i);
+              if (tc === 92) { i += 2; continue; }
+              if (tc === 96) { i++; break; }
+              i++;
+            }
+            prevDot = false;
+            continue;
+          }
+          if (c === 59) { inClause = false; prevDot = false; i++; continue; }
+          if (c === 46) { prevDot = true; i++; continue; }
+          if (isIdentStart(c)) {
+            const start = i;
+            i++;
+            while (i < n && isIdentCont(code.charCodeAt(i))) i++;
+            const word = code.slice(start, i);
+            const wasDot = prevDot;
+            prevDot = false;
+            if (wasDot) continue;
+            if (word === 'import') {
+              const p = skipWsAndComments(i);
+              const pc = p < n ? code.charCodeAt(p) : 0;
+              if (pc === 34 || pc === 39) {
+                const qs = readQuoted(p);
+                if (qs) {
+                  if (qs.spec.startsWith('./') || qs.spec.startsWith('../')) spans.push(qs);
+                  i = qs.next;
+                  inClause = false;
+                  continue;
+                }
+              } else if (pc === 40) {
+                const p2 = skipWsAndComments(p + 1);
+                const qs = p2 < n ? readQuoted(p2) : null;
+                if (qs) {
+                  const p3 = skipWsAndComments(qs.next);
+                  if (p3 < n && code.charCodeAt(p3) === 41) {
+                    if (qs.spec.startsWith('./') || qs.spec.startsWith('../')) spans.push(qs);
+                    i = p3 + 1;
+                    continue;
+                  }
+                }
+              } else if (pc !== 46) {
+                inClause = true;
+              }
+            } else if (word === 'export') {
+              const p = skipWsAndComments(i);
+              const pc = p < n ? code.charCodeAt(p) : 0;
+              inClause = (pc === 123 || pc === 42);
+            } else if (inClause && word === 'from') {
+              const p = skipWsAndComments(i);
+              const qs = p < n ? readQuoted(p) : null;
+              if (qs) {
+                if (qs.spec.startsWith('./') || qs.spec.startsWith('../')) spans.push(qs);
+                i = qs.next;
+                inClause = false;
+                continue;
+              }
+            }
+            continue;
+          }
+          prevDot = false;
+          i++;
+        }
+        return spans;
+      };
 
+      const rewriteRelativeImports = async (code, baseDir, visiting) => {
+        const spans = scanRelativeImportSpans(code);
+        if (spans.length === 0) return code;
+        const specs = new Set(spans.map((s) => s.spec));
         const resolvedMap = new Map();
         for (const spec of specs) {
           const dep = normalizeBundlePath(spec, baseDir);
@@ -1011,13 +1289,16 @@ async fn handle_loader_js() -> impl IntoResponse {
           }
         }
         if (resolvedMap.size === 0) return code;
-        let out = code.replace(staticRe, (full, pre, q, spec) =>
-          resolvedMap.has(spec) ? `${pre}${q}${resolvedMap.get(spec)}${q}` : full
-        );
-        out = out.replace(dynRe, (full, pre, q, spec, post) =>
-          resolvedMap.has(spec) ? `${pre}${q}${resolvedMap.get(spec)}${q}${post}` : full
-        );
-        return out;
+        const parts = [];
+        let cursor = 0;
+        for (const sp of spans) {
+          const rep = resolvedMap.get(sp.spec);
+          if (!rep) continue;
+          parts.push(code.slice(cursor, sp.start), rep);
+          cursor = sp.end;
+        }
+        parts.push(code.slice(cursor));
+        return parts.join('');
       };
 
       const ensureJsBlobUrl = async (p, visiting = new Set()) => {
@@ -1027,6 +1308,7 @@ async fn handle_loader_js() -> impl IntoResponse {
         const dec = await getDecrypted(p);
         const rawCode = new TextDecoder().decode(dec.bytes);
         const rewritten = await rewriteRelativeImports(rawCode, dirnameOf(p), nextVisit);
+        if (leaseSealed) throw new Error('lease sealed');
         const url = URL.createObjectURL(new Blob([rewritten], { type: 'text/javascript' }));
         jsBlobUrls.set(p, url);
         activeScriptBlobUrls.add(url);
@@ -1052,8 +1334,10 @@ async fn handle_loader_js() -> impl IntoResponse {
             deps.has(rawRef) ? `url("${deps.get(rawRef)}")` : full
           );
         }
+        if (leaseSealed) throw new Error('lease sealed');
         const url = URL.createObjectURL(new Blob([css], { type: 'text/css' }));
         rawBlobUrls.set(p, url);
+        activeRawBlobUrls.add(url);
         return url;
       };
 
@@ -1174,6 +1458,7 @@ async fn handle_loader_js() -> impl IntoResponse {
         CONTENT_TYPE,
         HeaderValue::from_static("application/javascript; charset=utf-8"),
     );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
     (StatusCode::OK, headers, LOADER_JS)
 }
@@ -1226,9 +1511,25 @@ mod tests {
         )
         .unwrap();
 
-        // MED-02: bundle serialization authenticates manifest & rejects tampering
+        // MED-02: bundle serialization uses compact base64, authenticates manifest, and stays backward-compatible
         let raw = bundle.to_bytes().unwrap();
+        let disk_json: serde_json::Value = serde_json::from_slice(&raw[40..]).unwrap();
+        assert!(
+            disk_json["assets"][0]["blob"].is_string(),
+            "expected compact base64 blob encoding"
+        );
         assert!(WebBundle::from_bytes(mk.clone(), &raw).is_ok());
+        // Verify legacy JSON byte-array `[u8]` blobs still deserialize cleanly
+        let mut legacy_json = disk_json.clone();
+        let orig_bytes = bundle.assets.get("app.abc123.js").unwrap().blob.to_vec();
+        legacy_json["assets"][0]["blob"] = serde_json::json!(orig_bytes);
+        let legacy_json_bytes = serde_json::to_vec(&legacy_json).unwrap();
+        let legacy_mac = bundle_mac(&mk, &legacy_json_bytes).unwrap();
+        let mut legacy_raw = Vec::new();
+        legacy_raw.extend_from_slice(VSWEB_V2_MAGIC);
+        legacy_raw.extend_from_slice(&legacy_mac);
+        legacy_raw.extend_from_slice(&legacy_json_bytes);
+        assert!(WebBundle::from_bytes(mk.clone(), &legacy_raw).is_ok());
         let mut tampered = raw.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -1241,7 +1542,7 @@ mod tests {
             true,
             GuardMode::Observe,
         );
-        let app = build_web_router(state);
+        let app = build_web_router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -1262,10 +1563,37 @@ mod tests {
         assert!(resp_loader.contains("index.html"));
         assert!(resp_loader.contains("vs_token"));
 
-        // 2. Content-hashed asset gets immutable cache header
-        let resp_asset = raw_http(addr, "GET /assets/app.abc123.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-        assert!(resp_asset.contains("200 OK"));
-        assert!(resp_asset.to_ascii_lowercase().contains("max-age=31536000, immutable"));
+        // 2. Versioned asset gets immutable cache header; unversioned uses must-revalidate
+        let asset_etag = state
+            .bundle
+            .assets
+            .get("app.abc123.js")
+            .unwrap()
+            .etag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(16)
+            .collect::<String>();
+        let resp_asset_v = raw_http(
+            addr,
+            &format!(
+                "GET /assets/app.abc123.js?v={asset_etag} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp_asset_v.contains("200 OK"));
+        assert!(resp_asset_v
+            .to_ascii_lowercase()
+            .contains("max-age=31536000, immutable"));
+        let resp_asset_unver = raw_http(
+            addr,
+            "GET /assets/app.abc123.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp_asset_unver.contains("200 OK"));
+        assert!(resp_asset_unver
+            .to_ascii_lowercase()
+            .contains("must-revalidate"));
 
         // 3. CRIT-01: unauthenticated lease request MUST fail closed with 401!
         let rng = ring::rand::SystemRandom::new();
@@ -1278,7 +1606,8 @@ mod tests {
         ).await;
         assert!(resp_unauth.contains("401"));
 
-        // 4. Scoped bearer token succeeds ONCE and rejects jti replay (409)!
+        // 4. Malformed client_pub_b64 returns 400 WITHOUT burning single-use jti;
+        //    valid request succeeds ONCE and rejects jti replay (409)!
         let now = now_unix_secs();
         let tok = mint_session_grant(
             &auth_key,
@@ -1293,6 +1622,14 @@ mod tests {
             },
         )
         .unwrap();
+        let bad_pub_body = r#"{"client_pub_b64":"AAAA"}"#;
+        let bad_pub_req = format!(
+            "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_pub_body}",
+            bad_pub_body.len()
+        );
+        let resp_bad_pub = raw_http(addr, &bad_pub_req).await;
+        assert!(resp_bad_pub.contains("400"), "expected 400 on bad pubkey, got: {resp_bad_pub}");
+
         let auth_req = format!(
             "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
             lease_body.len()
@@ -1361,7 +1698,20 @@ mod tests {
         let pub_b64 = B64.encode(kp.compute_public_key().unwrap().as_ref());
         let lease_body = format!("{{\"client_pub_b64\":\"{pub_b64}\"}}");
 
-        // Cross-site request with mismatched Origin MUST be rejected with 403
+        // Cross-site request with mismatched Origin MUST be rejected with 403 (even without Sec-Fetch-Site)
+        let cross_bad_no_sfs = raw_http(
+            addr,
+            &format!(
+                "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
+                lease_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            cross_bad_no_sfs.contains("403"),
+            "expected 403 without Sec-Fetch-Site, got: {cross_bad_no_sfs}"
+        );
+
         let cross_bad = raw_http(
             addr,
             &format!(

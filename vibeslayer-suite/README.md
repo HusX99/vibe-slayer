@@ -9,7 +9,7 @@
 1. **No plaintext on disk or CDN:** Sealed files contain no embedded keys and hide original headers (such as `\0asm` or `glTF`). Offline scraping yields only encrypted bytes.
 2. **Bound to the intended runtime:**
    - **Web / WASM / 3D:** Browser clients generate temporary WebCrypto keys that JavaScript cannot export, bound to the origin and asset ID.
-   - **Linux native kit:** Binds decryption to a live hash of the executable's own code in memory so binary patching breaks decryption.
+   - **Linux native kit:** Binds decryption to a live hash of the executable's own code in memory so binary patching breaks decryption. (If an attacker already holds a valid lease key and the unmodified binary, they can still compute that hash offline; use server-only actions for secrets you cannot share with untrusted hosts.)
    - **Desktop kit:** Verifies signed bundles and keeps secrets in a separate native sidecar process outside Electron/Tauri DevTools.
    - **Mobile kit:** Binds decryption in a C/JNI library to the app package name and APK signing certificate so repackaged APKs fail.
 3. **Leak tracing:** The 3D and AI modules support invisible per-session watermarks so leaked files can be traced back to the originating lease.

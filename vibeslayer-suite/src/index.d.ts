@@ -59,7 +59,7 @@ export interface SuiteActionNormalized {
 export interface SuitePolicyConfig {
   version?: string;
   enabled?: boolean;
-  masterKey: Buffer | string;
+  masterKey: Buffer | Uint8Array | string;
   signingPrivateKeyPem: string;
   signingPublicKeyPem: string;
   actions: Record<string, SuiteActionSpec>;
@@ -90,6 +90,7 @@ export interface LeaseAuthority {
   signGrantPayload(payloadObj: Record<string, unknown>): string;
   verifyGrantToken(token: string): SuiteGrantClaims;
   resolveLeaker(watermarkIdHex: string): WatermarkLedgerRecord | null;
+  recordWatermark(watermarkIdHex: string, record: WatermarkLedgerRecord): void;
   authorizeAndWrapKey(opts: {
     action: string;
     params?: Record<string, unknown>;
@@ -293,6 +294,7 @@ export interface Spatial3dProductModule {
     ownerReferencePositionsInt16?: Int16Array;
     capturedPositionsInt16: Int16Array;
   }): {
+    detected: boolean;
     decodedWatermarkIdHex: string;
     wmIdU64: bigint;
     meanChipConfidence: number;
@@ -304,7 +306,9 @@ export interface Spatial3dProductModule {
     basePositionsInt16: Int16Array;
     capturedPositionsInt16: Int16Array;
     candidateWatermarkIds: readonly string[];
+    threshold?: number;
   }): {
+    detected: boolean;
     matchedWatermarkIdHex: string | null;
     bitMatchRatio: number;
     leakerRecord: WatermarkLedgerRecord | null;
@@ -483,14 +487,14 @@ export interface AutoProtectModule {
     domain: string,
     assetId: string,
     context: string,
-    plainBuf: Buffer
+    plainBuf: Buffer | Uint8Array
   ): Buffer;
   unsealVspk3V2Buffer(
     masterKeyHex: string,
     domain: string,
     assetId: string,
     context: string,
-    sealedBuf: Buffer
+    sealedBuf: Buffer | Uint8Array
   ): Buffer;
   scanSecretsInBuffer(
     buf: Buffer,

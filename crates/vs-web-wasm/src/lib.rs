@@ -162,7 +162,23 @@ fn ct_eq_16(a: &[u8; 16], b: &[u8]) -> bool {
     for i in 0..16 {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
+}
+
+#[inline]
+fn ranges_overlap(a_ptr: *const u8, a_len: usize, b_ptr: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_start = a_ptr as usize;
+    let b_start = b_ptr as usize;
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
 }
 
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -191,7 +207,7 @@ fn aes256_gcm_open(
     let tag = &ct_and_tag[ct_len..];
 
     let rk = ZeroizeRoundKeys(aes256_expand_key(key));
-    let h = aes256_encrypt_block(&rk.0, &[0u8; 16]);
+    let mut h = aes256_encrypt_block(&rk.0, &[0u8; 16]);
 
     // Compute GHASH(H, A, C)
     let mut g = [0u8; 16];
@@ -201,18 +217,23 @@ fn aes256_gcm_open(
     len_block[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
     len_block[8..].copy_from_slice(&((ct_len as u64) * 8).to_be_bytes());
     ghash_update(&mut g, h, &len_block);
+    zeroize_bytes(&mut h);
 
     // J0 = nonce || 0x00000001
     let mut j0 = [0u8; 16];
     j0[..12].copy_from_slice(nonce);
     j0[15] = 1;
-    let s_mask = aes256_encrypt_block(&rk.0, &j0);
+    let mut s_mask = aes256_encrypt_block(&rk.0, &j0);
     let mut expected_tag = [0u8; 16];
     for i in 0..16 {
         expected_tag[i] = g[i] ^ s_mask[i];
     }
+    zeroize_bytes(&mut g);
+    zeroize_bytes(&mut s_mask);
 
-    if !ct_eq_16(&expected_tag, tag) {
+    let tag_ok = ct_eq_16(&expected_tag, tag);
+    zeroize_bytes(&mut expected_tag);
+    if !tag_ok {
         return Err(());
     }
 
@@ -222,11 +243,12 @@ fn aes256_gcm_open(
     let mut ctr_block = j0;
     while offset < ct_len {
         ctr_block[12..16].copy_from_slice(&ctr.to_be_bytes());
-        let ks = aes256_encrypt_block(&rk.0, &ctr_block);
+        let mut ks = aes256_encrypt_block(&rk.0, &ctr_block);
         let take = (ct_len - offset).min(16);
         for i in 0..take {
             out[offset + i] = ct[offset + i] ^ ks[i];
         }
+        zeroize_bytes(&mut ks);
         offset += take;
         ctr = ctr.wrapping_add(1);
     }
@@ -342,6 +364,18 @@ pub unsafe extern "C" fn vs_open_aead(
     {
         return -1;
     }
+    if ct_len > isize::MAX as usize || aad_len > isize::MAX as usize {
+        return -1;
+    }
+    let out_len = ct_len - 16;
+    if i32::try_from(out_len).is_err()
+        || ranges_overlap(key_ptr, 32, out_ptr, out_len)
+        || ranges_overlap(nonce_ptr, 12, out_ptr, out_len)
+        || ranges_overlap(aad_ptr, aad_len, out_ptr, out_len)
+        || ranges_overlap(ct_ptr, ct_len, out_ptr, out_len)
+    {
+        return -1;
+    }
     let key_slice = unsafe { core::slice::from_raw_parts(key_ptr, 32) };
     let nonce_slice = unsafe { core::slice::from_raw_parts(nonce_ptr, 12) };
     let aad = if aad_len == 0 {
@@ -350,7 +384,7 @@ pub unsafe extern "C" fn vs_open_aead(
         unsafe { core::slice::from_raw_parts(aad_ptr, aad_len) }
     };
     let ct = unsafe { core::slice::from_raw_parts(ct_ptr, ct_len) };
-    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, ct_len - 16) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_len) };
 
     let mut key = ZeroizeKey([0u8; 32]);
     key.0.copy_from_slice(key_slice);
@@ -359,7 +393,7 @@ pub unsafe extern "C" fn vs_open_aead(
 
     let res = aes256_gcm_open(&key.0, &nonce, aad, ct, out);
     match res {
-        Ok(n) => n as i32,
+        Ok(n) => i32::try_from(n).unwrap_or(-1),
         Err(()) => -1,
     }
 }
@@ -374,7 +408,7 @@ pub unsafe extern "C" fn vs_open_aead(
 /// `buf_ptr` must be valid for reads and writes of `buf_len` bytes in WASM linear memory.
 #[no_mangle]
 pub unsafe extern "C" fn vs_load_vault(buf_ptr: *mut u8, buf_len: usize) -> i32 {
-    if buf_ptr.is_null() || buf_len == 0 {
+    if buf_ptr.is_null() || buf_len == 0 || buf_len > isize::MAX as usize {
         return -1;
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, buf_len) };
@@ -411,7 +445,11 @@ pub unsafe extern "C" fn vs_load_vault(buf_ptr: *mut u8, buf_len: usize) -> i32 
             burned: false,
         });
     }
+    let trailing = off != buf_len;
     zeroize_bytes(buf);
+    if trailing {
+        return -1;
+    }
 
     let Ok(mut guard) = VAULT.lock() else {
         return -1;
@@ -452,8 +490,24 @@ pub unsafe extern "C" fn vs_decrypt_slot(
     if idx >= guard.slots.len() || guard.slots[idx].burned {
         return -1;
     }
+    if blob_len > isize::MAX as usize {
+        return -1;
+    }
+    let out_len = blob_len - 28;
+    if i32::try_from(out_len).is_err()
+        || ranges_overlap(blob_ptr, blob_len, out_ptr, out_len)
+        || ranges_overlap(guard.slots[idx].key.0.as_ptr(), 32, out_ptr, out_len)
+        || ranges_overlap(
+            guard.slots[idx].aad.as_ptr(),
+            guard.slots[idx].aad.len(),
+            out_ptr,
+            out_len,
+        )
+    {
+        return -1;
+    }
     let blob = unsafe { core::slice::from_raw_parts(blob_ptr, blob_len) };
-    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, blob_len - 28) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_len) };
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&blob[..12]);
     let res = aes256_gcm_open(
@@ -468,7 +522,7 @@ pub unsafe extern "C" fn vs_decrypt_slot(
             if burn != 0 {
                 guard.slots[idx].wipe();
             }
-            n as i32
+            i32::try_from(n).unwrap_or(-1)
         }
         Err(()) => -1,
     }
@@ -484,5 +538,166 @@ pub extern "C" fn vs_seal() {
             s.wipe();
         }
         guard.slots.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.chunks_exact(2) {
+            let hi = (chunk[0] as char).to_digit(16).unwrap();
+            let lo = (chunk[1] as char).to_digit(16).unwrap();
+            out.push(((hi << 4) | lo) as u8);
+        }
+        out
+    }
+
+    // NIST SP 800-38D Test Case 13 (AES-256-GCM, empty plaintext & AAD)
+    #[test]
+    fn nist_sp800_38d_tc13_empty_plaintext() {
+        let key: [u8; 32] = hex_decode(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 12] = hex_decode("000000000000000000000000").try_into().unwrap();
+        let tag = hex_decode("530f8afbc74536b9a963b4f1c4cb738b");
+        let mut out = [0u8; 0];
+        assert_eq!(aes256_gcm_open(&key, &nonce, &[], &tag, &mut out), Ok(0));
+
+        let mut bad_tag = tag.clone();
+        bad_tag[15] ^= 0x01;
+        assert_eq!(aes256_gcm_open(&key, &nonce, &[], &bad_tag, &mut out), Err(()));
+    }
+
+    // NIST SP 800-38D Test Case 14 (AES-256-GCM, 16-byte plaintext, empty AAD)
+    #[test]
+    fn nist_sp800_38d_tc14_single_block() {
+        let key: [u8; 32] = hex_decode(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 12] = hex_decode("000000000000000000000000").try_into().unwrap();
+        let mut ct_tag = hex_decode("cea7403d4d606b6e074ec5d3baf39d18");
+        ct_tag.extend_from_slice(&hex_decode("d0d1c8a799996bf0265b98b5d48ab919"));
+        let mut out = [0u8; 16];
+        assert_eq!(aes256_gcm_open(&key, &nonce, &[], &ct_tag, &mut out), Ok(16));
+        assert_eq!(out, [0u8; 16]);
+    }
+
+    // NIST SP 800-38D Test Case 16 (AES-256-GCM, non-block-aligned 60B plaintext + 20B AAD)
+    #[test]
+    fn nist_sp800_38d_tc16_unaligned_plaintext_and_aad() {
+        let key: [u8; 32] = hex_decode(
+            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        )
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 12] = hex_decode("cafebabefacedbaddecaf888").try_into().unwrap();
+        let aad = hex_decode("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let expected_pt = hex_decode(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
+        let mut ct_tag = hex_decode(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        );
+        ct_tag.extend_from_slice(&hex_decode("76fc6ece0f4e1768cddf8853bb2d551b"));
+
+        let mut out = vec![0u8; expected_pt.len()];
+        assert_eq!(
+            aes256_gcm_open(&key, &nonce, &aad, &ct_tag, &mut out),
+            Ok(expected_pt.len())
+        );
+        assert_eq!(out, expected_pt);
+
+        // 1-bit flip in AAD, CT, nonce, and tag must all fail
+        let mut bad_aad = aad.clone();
+        bad_aad[0] ^= 0x80;
+        assert_eq!(aes256_gcm_open(&key, &nonce, &bad_aad, &ct_tag, &mut out), Err(()));
+        let mut bad_ct = ct_tag.clone();
+        bad_ct[5] ^= 0x01;
+        assert_eq!(aes256_gcm_open(&key, &nonce, &aad, &bad_ct, &mut out), Err(()));
+        let mut bad_nonce = nonce;
+        bad_nonce[11] ^= 0x01;
+        assert_eq!(aes256_gcm_open(&key, &bad_nonce, &aad, &ct_tag, &mut out), Err(()));
+    }
+
+    #[test]
+    fn ffi_rejects_overlapping_buffers_and_trailing_vault_bytes() {
+        let key = hex_decode(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        let nonce = hex_decode("000000000000000000000000");
+        let mut buf = hex_decode("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
+        // In-place overlap must fail cleanly (-1) instead of creating aliasing slices
+        let rc = unsafe {
+            vs_open_aead(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                ptr::null(),
+                0,
+                buf.as_ptr(),
+                buf.len(),
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Trailing bytes in vault buffer must be rejected and buffer still wiped
+        let mut vault_with_trailer = Vec::new();
+        vault_with_trailer.extend_from_slice(&1u16.to_le_bytes());
+        vault_with_trailer.extend_from_slice(&key);
+        vault_with_trailer.extend_from_slice(&0u16.to_le_bytes());
+        vault_with_trailer.push(0xAA); // illegal trailing byte
+        let load_rc = unsafe { vs_load_vault(vault_with_trailer.as_mut_ptr(), vault_with_trailer.len()) };
+        assert_eq!(load_rc, -1);
+        assert!(vault_with_trailer.iter().all(|&b| b == 0));
+
+        // Valid vault load, burn-once decrypt, and post-seal rejection
+        let mut valid_vault = Vec::new();
+        valid_vault.extend_from_slice(&1u16.to_le_bytes());
+        valid_vault.extend_from_slice(&key);
+        valid_vault.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            unsafe { vs_load_vault(valid_vault.as_mut_ptr(), valid_vault.len()) },
+            1
+        );
+        assert!(valid_vault.iter().all(|&b| b == 0));
+
+        let mut blob = nonce.clone();
+        blob.extend_from_slice(&buf);
+        let mut out = [0u8; 16];
+        // Overlapping blob/out must be rejected
+        assert_eq!(
+            unsafe { vs_decrypt_slot(0, blob.as_ptr(), blob.len(), blob.as_mut_ptr(), 0) },
+            -1
+        );
+        // Non-overlapping decrypt with burn=1 succeeds once, then fails on replay
+        assert_eq!(
+            unsafe { vs_decrypt_slot(0, blob.as_ptr(), blob.len(), out.as_mut_ptr(), 1) },
+            16
+        );
+        assert_eq!(out, [0u8; 16]);
+        assert_eq!(
+            unsafe { vs_decrypt_slot(0, blob.as_ptr(), blob.len(), out.as_mut_ptr(), 1) },
+            -1
+        );
+
+        // After vs_seal(), loading new vaults is permanently rejected
+        vs_seal();
+        let mut valid_vault2 = Vec::new();
+        valid_vault2.extend_from_slice(&1u16.to_le_bytes());
+        valid_vault2.extend_from_slice(&key);
+        valid_vault2.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            unsafe { vs_load_vault(valid_vault2.as_mut_ptr(), valid_vault2.len()) },
+            -1
+        );
     }
 }

@@ -80,7 +80,9 @@ fn is_path_token(w: &str) -> bool {
     if clean.is_empty() || clean.starts_with('-') {
         return false;
     }
-    clean.starts_with("./")
+    clean == "."
+        || clean == ".."
+        || clean.starts_with("./")
         || clean.starts_with("../")
         || clean.starts_with('/')
         || [
@@ -121,13 +123,19 @@ fn has_unnegated_public_anon(words: &[String]) -> bool {
         "disallowed",
         "disallowing",
         "deny",
+        "denied",
         "denying",
         "block",
+        "blocked",
         "blocking",
         "reject",
+        "rejected",
         "rejecting",
         "prevent",
+        "prevented",
         "preventing",
+        "off",
+        "false",
         "don't",
         "dont",
         "cannot",
@@ -142,20 +150,29 @@ fn has_unnegated_public_anon(words: &[String]) -> bool {
     }) {
         return false;
     }
-    let mut saw_affirmative = false;
+    let mut saw_positive = false;
     for (idx, w) in words.iter().enumerate() {
-        if matches!(w.as_str(), "public" | "anonymous" | "anon") {
-            let start = idx.saturating_sub(3);
-            if words[start..idx]
-                .iter()
-                .any(|prev| NEGATIONS.contains(&prev.as_str()))
-            {
-                return false;
-            }
-            saw_affirmative = true;
+        if !matches!(w.as_str(), "public" | "anonymous" | "anon") {
+            continue;
         }
+        // Check negation scoped around this public/anonymous clause (up to 6 words before or 3 words after)
+        let pre_start = idx.saturating_sub(6);
+        let post_end = (idx + 4).min(words.len());
+        let pre_neg = words[pre_start..idx]
+            .iter()
+            .any(|p| NEGATIONS.contains(&p.as_str()));
+        let post_neg = words[idx + 1..post_end].iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "off" | "false" | "disabled" | "forbidden" | "disallowed" | "denied" | "blocked"
+            )
+        });
+        if pre_neg || post_neg {
+            return false;
+        }
+        saw_positive = true;
     }
-    saw_affirmative
+    saw_positive
 }
 
 fn extract_port(words: &[String], default_port: u16) -> u16 {
@@ -421,7 +438,12 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
             .first()
             .cloned()
             .ok_or_else(|| "Specify the web build directory (e.g. ./dist)".to_string())?;
-        let out = format!("{}.vsweb", dir.trim_end_matches('/'));
+        let trimmed_dir = dir.trim_end_matches('/');
+        let out = if trimmed_dir.is_empty() || trimmed_dir == "." || trimmed_dir == ".." {
+            "site.vsweb".to_string()
+        } else {
+            format!("{trimmed_dir}.vsweb")
+        };
         let auth_suffix = if is_public_anon {
             "--allow-anonymous-public-site"
         } else {
@@ -588,6 +610,8 @@ mod tests {
             "serve ./app.vsweb disable anonymous",
             "serve ./app.vsweb forbid anonymous",
             "serve non-public ./app.vsweb",
+            "serve ./app.vsweb public access is disabled",
+            "serve ./app.vsweb and never allow any kind of public access",
         ] {
             let p_neg = translate(negated).unwrap();
             assert_eq!(p_neg.intent, "serve", "failed intent for: {negated}");
@@ -598,6 +622,14 @@ mod tests {
                 p_neg.argv
             );
         }
+        let p_root_dir = translate("bundle website ./").unwrap();
+        assert_eq!(p_root_dir.argv[3], "site.vsweb");
+        let p_dot_dir = translate("bundle website .").unwrap();
+        assert_eq!(p_dot_dir.argv, vec!["website", ".", "--out", "site.vsweb"]);
+        let p_dotdot_dir = translate("bundle website ..").unwrap();
+        assert_eq!(p_dotdot_dir.argv, vec!["website", "..", "--out", "site.vsweb"]);
+        let p_pub_unrelated_neg = translate("serve public website ./app.vsweb without logging").unwrap();
+        assert!(p_pub_unrelated_neg.argv.contains(&"--allow-anonymous-public-site".to_string()));
         for negated_web in [
             "protect website ./dist without anonymous",
             "bundle website ./dist not public",

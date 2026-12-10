@@ -16,9 +16,21 @@ function ensureBuilt() {
   }
 }
 
+const IPC_TOKEN_FORBIDDEN_RE = /[\s\0]/;
+
+function assertSafeIpcToken(label, val) {
+  if (typeof val !== "string" || val.length === 0 || IPC_TOKEN_FORBIDDEN_RE.test(val)) {
+    throw vsError("BAD_IPC_TOKEN", `${label} must be a non-empty token without whitespace or NUL`);
+  }
+}
+
 function packDesktopBundle({ authority, outPath, appId, files }) {
+  assertSafeIpcToken("appId", appId);
   const entries = {};
   for (const [relPath, rawBuf] of Object.entries(files)) {
+    if (typeof relPath !== "string" || relPath.length === 0 || /[\r\n\0|]/.test(relPath)) {
+      throw vsError("BAD_BUNDLE_PATH", "relPath must be a non-empty string without CR, LF, NUL, or '|'");
+    }
     const plain = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
     const key = authority.deriveAssetKey("desktop", `${appId}:${relPath}`, appId);
     const nonce = crypto.randomBytes(12);
@@ -50,8 +62,12 @@ function packDesktopBundle({ authority, outPath, appId, files }) {
 }
 
 async function spawnDesktopEnclave({ authority, bundlePath, appId }) {
+  assertSafeIpcToken("appId", appId);
   ensureBuilt();
   const rawArchive = JSON.parse(fs.readFileSync(bundlePath, "utf8"));
+  if (typeof rawArchive?.manifestBody !== "string" || typeof rawArchive?.sig !== "string") {
+    throw vsError("BAD_BUNDLE_SIGNATURE", "Malformed desktop bundle archive");
+  }
   const sigOk = crypto.verify(
     null,
     Buffer.from(rawArchive.manifestBody, "utf8"),
@@ -67,9 +83,17 @@ async function spawnDesktopEnclave({ authority, bundlePath, appId }) {
   }
 
   const enclaveRel = "enclave/pricing-rules.json";
-  const entry = manifest.entries[enclaveRel];
+  const entry = manifest.entries && Object.hasOwn(manifest.entries, enclaveRel) ? manifest.entries[enclaveRel] : null;
   if (!entry) {
     throw vsError("MISSING_ENCLAVE_RULES", "Bundle missing enclave/pricing-rules.json");
+  }
+  assertSafeIpcToken("entry.aad", entry.aad);
+  if (
+    !/^[0-9a-f]{24}$/i.test(String(entry.nonceHex || "")) ||
+    !/^[0-9a-f]{32}$/i.test(String(entry.tagHex || "")) ||
+    !/^[0-9a-f]+$/i.test(String(entry.cipherHex || ""))
+  ) {
+    throw vsError("BAD_ENCLAVE_ENTRY", "Malformed encrypted enclave entry");
   }
 
   const proc = spawn(ENCLAVE_BIN, [], { stdio: ["pipe", "pipe", "pipe"] });
@@ -146,11 +170,14 @@ async function spawnDesktopEnclave({ authority, bundlePath, appId }) {
     enclaveDumpable: readyMsg.enclaveDumpable,
     async invokeIpc({ action, params, subject, scopes }) {
       authority.checkPolicyAction(action, params, scopes, "");
+      assertSafeIpcToken("params.op", params?.op);
+      const seatsToken = String(params?.seats ?? "");
+      assertSafeIpcToken("params.seats", seatsToken);
       if (exited || proc.exitCode !== null || proc.signalCode !== null) {
         throw new Error(exitReason || `ENCLAVE_EXITED:${proc.exitCode ?? proc.signalCode ?? "closed"}`);
       }
       const linePromise = nextLine();
-      proc.stdin.write(`${params.op} ${params.seats}\n`);
+      proc.stdin.write(`${params.op} ${seatsToken}\n`);
       return linePromise;
     },
     async close() {

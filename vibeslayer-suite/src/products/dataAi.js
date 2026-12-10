@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const { SERVER_ONLY_GRANT_SEEDS, deriveAssetKey32, vsError } = require("../core/authority.js");
 const {
   parseVsraForGrant,
+  parseAuthenticatedVsraMeta,
   unsealWeightChunkClient,
   unsealWeightChunkBytesClient,
   unsealSingleChunkBytesClient,
@@ -206,8 +207,8 @@ const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
  * AEAD AAD so header/range tampering is cryptographically rejected before watermarking!
  */
 function packRandomAccessWeights({ authority, tensorId, plainBytes, chunkBytes = 65536, dtype = "F32" }) {
-  if (typeof tensorId !== "string" || tensorId.length === 0) {
-    throw vsError("BAD_VSRA", "Non-empty tensorId required");
+  if (typeof tensorId !== "string" || tensorId.length === 0 || tensorId.includes("|")) {
+    throw vsError("BAD_VSRA", "Non-empty tensorId without '|' required");
   }
   if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes > MAX_CHUNK_BYTES || (chunkBytes & 3) !== 0) {
     throw vsError("BAD_VSRA", "chunkBytes must be a positive multiple of 4 (<= 64 MiB)");
@@ -307,6 +308,16 @@ function issueChunkLease({
     ? authority.computeWatermarkCarrierSeed(`${tensorId}#${chunkIndex}`, watermarkIdHex)
     : null;
 
+  if (typeof authority.recordWatermark === "function") {
+    authority.recordWatermark(watermarkIdHex, {
+      subject,
+      action,
+      assetId: `${tensorId}#${chunkIndex}`,
+      origin: "",
+      jti,
+      issuedAt: Date.now(),
+    });
+  }
   const grantObj = {
     subject,
     tensorId,
@@ -347,13 +358,15 @@ function decryptWatermarkAndReencryptChunk({
     dec.setAuthTag(tag);
     plain = Buffer.concat([dec.update(ct), dec.final()]);
 
+    // Parse & validate VSR2 metadata ONLY after ChaCha20-Poly1305 authenticates metaHashHex!
+    const authenticatedF32Ranges = parsed.isV2 ? parseAuthenticatedVsraMeta(parsed) : [];
     wmPlain = Buffer.from(plain);
     const serverCtx = SERVER_ONLY_GRANT_SEEDS.get(grant);
     const resolvedSeed = wmSeed !== undefined ? wmSeed : serverCtx?.wmSeed || null;
     // Prefer container-authenticated VSR2 metadata; fail closed to "RAW" if unspecified (HIGH-17)
     const resolvedDtype = parsed.isV2 ? parsed.dtype : (dtype ?? serverCtx?.dtype ?? "RAW");
     const resolvedLayout = parsed.isV2
-      ? { isSafetensors: parsed.isSafetensors, f32Ranges: parsed.f32Ranges }
+      ? { isSafetensors: parsed.isSafetensors, f32Ranges: authenticatedF32Ranges }
       : (safetensorsLayout ?? serverCtx?.safetensorsLayout ?? null);
 
     const watermarked = applyDtypeSafeWatermark(wmPlain, {

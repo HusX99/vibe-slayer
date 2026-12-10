@@ -29,8 +29,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/policy-kit.test.js",
-    "coverage": "node --test --experimental-test-coverage test/policy-kit.test.js",
+    "test": "node --test test/policy-kit.test.js test/fuzz-invariants.test.js",
+    "coverage": "node --test --experimental-test-coverage test/policy-kit.test.js test/fuzz-invariants.test.js",
     "bench": "node bench/compare-modes.js"
   },
   "engines": {

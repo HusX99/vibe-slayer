@@ -714,7 +714,8 @@ func (p *Policy) UnsealActionVspk2(action string, args map[string]any, vspk []by
 	domBytes := vspk[40 : 40+dlen]
 	aidBytes := vspk[40+dlen : 40+dlen+alen]
 	ctxBytes := vspk[40+dlen+alen : hdrEnd]
-	if bytes.IndexByte(domBytes, 0) >= 0 || bytes.IndexByte(aidBytes, 0) >= 0 || bytes.IndexByte(ctxBytes, 0) >= 0 {
+	if bytes.IndexByte(domBytes, 0) >= 0 || bytes.IndexByte(aidBytes, 0) >= 0 || bytes.IndexByte(ctxBytes, 0) >= 0 ||
+		bytes.IndexByte(domBytes, '|') >= 0 || bytes.IndexByte(aidBytes, '|') >= 0 || bytes.IndexByte(ctxBytes, '|') >= 0 {
 		return nil, ErrVaultAuthFailed
 	}
 	domain := string(domBytes)

@@ -69,7 +69,7 @@ function parseVsraForGrant(vspkRaBytes, grant) {
   let tensorId;
   let dtype = "RAW";
   let isSafetensors = false;
-  let f32Ranges = [];
+  let metaSlice = Buffer.alloc(0);
   let metaHashHex = "";
 
   if (!isV2) {
@@ -79,30 +79,18 @@ function parseVsraForGrant(vspkRaBytes, grant) {
   } else {
     if (buf.length < 22 + idLen) throw new Error("BAD_VSRA");
     const dtypeCode = buf[16];
+    if (!Object.hasOwn(DTYPE_CODE_TO_STR, dtypeCode)) throw new Error("BAD_VSRA");
+    if (buf[17] !== 0 && buf[17] !== 1) throw new Error("BAD_VSRA");
     isSafetensors = buf[17] === 1;
     const metaLen = buf.readUInt32LE(18);
     if (metaLen > MAX_META_BYTES) throw new Error("BAD_VSRA");
     hdrEnd = 22 + idLen + metaLen;
     if (!Number.isSafeInteger(hdrEnd) || hdrEnd > buf.length) throw new Error("BAD_VSRA");
-    dtype = DTYPE_CODE_TO_STR[dtypeCode] || "RAW";
+    dtype = DTYPE_CODE_TO_STR[dtypeCode];
     tensorId = buf.subarray(22, 22 + idLen).toString("utf8");
-    const metaSlice = buf.subarray(22 + idLen, hdrEnd);
+    metaSlice = buf.subarray(22 + idLen, hdrEnd);
+    // Defer JSON.parse(metaSlice) until AFTER AEAD tag verification to prevent pre-auth JSON DoS!
     metaHashHex = crypto.createHash("sha256").update(metaSlice).digest("hex");
-    if (metaLen > 0) {
-      let parsedMeta;
-      try {
-        parsedMeta = JSON.parse(metaSlice.toString("utf8"));
-      } catch {
-        throw new Error("BAD_VSRA");
-      }
-      if (!parsedMeta || typeof parsedMeta !== "object" || Array.isArray(parsedMeta)) {
-        throw new Error("BAD_VSRA");
-      }
-      if (parsedMeta.f32Ranges !== undefined) {
-        const maxByteLimit = chunkCount * chunkBytes;
-        f32Ranges = validateF32Ranges(parsedMeta.f32Ranges, maxByteLimit);
-      }
-    }
   }
 
   if (
@@ -117,7 +105,7 @@ function parseVsraForGrant(vspkRaBytes, grant) {
 
   const recordStride = 32 + chunkBytes;
   const expectedTotalBytes = hdrEnd + chunkCount * recordStride;
-  if (!Number.isSafeInteger(expectedTotalBytes) || expectedTotalBytes > buf.length) {
+  if (!Number.isSafeInteger(expectedTotalBytes) || expectedTotalBytes !== buf.length) {
     throw new Error("BAD_VSRA");
   }
   const recOff = hdrEnd + grant.chunkIndex * recordStride;
@@ -127,6 +115,14 @@ function parseVsraForGrant(vspkRaBytes, grant) {
   const plainLen = buf.readUInt32LE(recOff);
   if (plainLen === 0 || plainLen > chunkBytes) {
     throw new Error("BAD_VSRA");
+  }
+  // Reject non-zero dead padding bytes in partial final records to eliminate covert channels / malleability.
+  const padStart = recOff + 32 + plainLen;
+  const padEnd = recOff + recordStride;
+  for (let i = padStart; i < padEnd; i++) {
+    if (buf[i] !== 0) {
+      throw new Error("BAD_VSRA");
+    }
   }
   const nonce = buf.subarray(recOff + 4, recOff + 16);
   const tag = buf.subarray(recOff + 16, recOff + 32);
@@ -147,7 +143,7 @@ function parseVsraForGrant(vspkRaBytes, grant) {
     tensorId,
     dtype,
     isSafetensors,
-    f32Ranges,
+    metaSlice,
     metaHashHex,
     aadPrefix,
     recordStride,
@@ -157,6 +153,24 @@ function parseVsraForGrant(vspkRaBytes, grant) {
     tag,
     ct,
   };
+}
+
+function parseAuthenticatedVsraMeta(parsed) {
+  if (!parsed || !parsed.isV2 || !parsed.metaSlice || parsed.metaSlice.length === 0) {
+    return [];
+  }
+  let parsedMeta;
+  try {
+    parsedMeta = JSON.parse(parsed.metaSlice.toString("utf8"));
+  } catch {
+    throw new Error("BAD_VSRA");
+  }
+  if (!parsedMeta || typeof parsedMeta !== "object" || Array.isArray(parsedMeta)) {
+    throw new Error("BAD_VSRA");
+  }
+  if (parsedMeta.f32Ranges === undefined) return [];
+  const maxByteLimit = parsed.chunkCount * parsed.chunkBytes;
+  return validateF32Ranges(parsedMeta.f32Ranges, maxByteLimit);
 }
 
 /**
@@ -174,9 +188,12 @@ function unsealSingleChunkBytesClient({ sealedChunk, grant }) {
   const plainLen = buf.readUInt32LE(4);
   const dtypeCode = buf[8];
   const flags = buf[9];
+  if (!Object.hasOwn(DTYPE_CODE_TO_STR, dtypeCode) || (flags & ~3) !== 0) {
+    throw new Error("BAD_VSR1");
+  }
   const isV2Aad = (flags & 1) === 1;
   const isSafetensors = (flags & 2) === 2;
-  const dtype = DTYPE_CODE_TO_STR[dtypeCode] || "RAW";
+  const dtype = DTYPE_CODE_TO_STR[dtypeCode];
   if (plainLen === 0 || 38 + plainLen !== buf.length) {
     throw new Error("BAD_VSR1");
   }
@@ -239,6 +256,7 @@ function unsealWeightChunkClient({ vspkRaBytes, grant }) {
 module.exports = {
   DTYPE_CODE_TO_STR,
   parseVsraForGrant,
+  parseAuthenticatedVsraMeta,
   unsealWeightChunkClient,
   unsealWeightChunkBytesClient,
   unsealSingleChunkBytesClient,

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use ipnet::IpNet;
 use vibeslayer_core::{pack_vspk2, scan, unseal_vspk2, VERSION};
 use vs_3d::AssetCatalog;
 use vs_crypto::{
-    mint_session_grant, now_unix_secs, random_bytes, sha256, verify_session_grant, AeadAlg,
+    ct_eq, mint_session_grant, now_unix_secs, random_bytes, sha256, verify_session_grant, AeadAlg,
     SecretKey32, SessionGrantClaims,
 };
 use vs_nl::{translate as translate_nl, NaturalPlan};
@@ -30,8 +30,10 @@ use vs_vault::{
 use vs_watermark::decode_frame_rgb_blind;
 use zeroize::Zeroizing;
 
-/// Max container size permitted for legacy in-memory VSPK3 v1 fallback (prevents OOM on huge v2 files).
+/// Max plaintext size permitted for legacy in-memory VSPK2 / VSPK3 v1 operations (prevents OOM on huge files).
 const MAX_V1_FALLBACK_BYTES: u64 = 256 * 1024 * 1024;
+/// Headroom for sealed header, AEAD tag, and v1 padding quantum so any max-size plaintext sealed by pack/pack-v3 unseals cleanly.
+const MAX_V1_SEALED_BYTES: u64 = MAX_V1_FALLBACK_BYTES + 8192;
 const MAX_WEB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WEB_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -103,13 +105,19 @@ impl KeyArgs {
 }
 
 fn read_key_file(path: &Path, allow_insecure: bool) -> Result<SecretKey32, String> {
-    // Open once, fstat the open fd for permissions, and cap reads to 256 bytes.
+    // Open once, fstat the open fd for regular file & permissions, and cap reads to 256 bytes.
     let file = File::open(path).map_err(|e| format!("open key file failed: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat key file failed: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "key file {} must be a regular file",
+            path.display()
+        ));
+    }
     #[cfg(unix)]
     if !allow_insecure {
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("fstat key file failed: {e}"))?;
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             return Err(format!(
@@ -128,6 +136,36 @@ fn read_key_file(path: &Path, allow_insecure: bool) -> Result<SecretKey32, Strin
         .map_err(|e| format!("read key file failed: {e}"))?;
     SecretKey32::from_hex(raw.trim())
         .map_err(|_| "invalid key file contents: expected 64 hex chars (32 bytes)".into())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat {} failed: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file {} exceeds {} byte cap ({} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let mut out = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    if (out.len() as u64) > max_bytes {
+        return Err(format!(
+            "file {} exceeds {} byte cap",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(out)
 }
 
 fn write_key_file_0600(path: &Path, key: &SecretKey32) -> Result<(), String> {
@@ -274,6 +312,9 @@ enum Commands {
         /// Non-blocking guard mode (off | observe)
         #[arg(long, value_enum, default_value_t = GuardModeArg::Observe)]
         mode: GuardModeArg,
+        /// Trusted reverse-proxy CIDR ranges for X-Forwarded-For rate limiting (repeatable)
+        #[arg(long)]
+        trust_proxy: Vec<IpNet>,
     },
 
     /// Mint or verify IP-agnostic HMAC-SHA256 session grant tokens
@@ -529,17 +570,37 @@ fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Stri
                     }
                 }
             } else if ft.is_file() {
-                // Never pack private keys or nested .vsweb archives (including bare `.key`/`.vsweb` filenames) into a web bundle (CWE-552).
+                // Never pack dotfiles (.env, .npmrc, .htpasswd, .DS_Store, .key, .vsweb), private keys,
+                // certificates, databases, or nested .vsweb archives into a web bundle (CWE-552).
                 let fname_lower = p
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|n| n.to_ascii_lowercase())
                     .unwrap_or_default();
-                if fname_lower.ends_with(".key") || fname_lower.ends_with(".vsweb") {
+                if fname_lower.starts_with('.')
+                    || fname_lower.ends_with(".key")
+                    || fname_lower.ends_with(".vsweb")
+                    || fname_lower.ends_with(".pem")
+                    || fname_lower.ends_with(".p12")
+                    || fname_lower.ends_with(".pfx")
+                    || fname_lower.ends_with(".kdbx")
+                    || fname_lower.ends_with(".sqlite")
+                    || fname_lower.ends_with(".sqlite3")
+                    || fname_lower.ends_with(".db")
+                    || matches!(
+                        fname_lower.as_str(),
+                        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "authorized_keys"
+                    )
+                {
                     continue;
                 }
                 if out.len() >= 4096 {
                     return Err("web bundle exceeds 4096 file-count cap".into());
+                }
+                let lmeta = fs::symlink_metadata(&p)
+                    .map_err(|e| format!("lstat {} failed: {e}", p.display()))?;
+                if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                    continue;
                 }
                 let file =
                     File::open(&p).map_err(|e| format!("open {} failed: {e}", p.display()))?;
@@ -548,6 +609,13 @@ fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Stri
                     .map_err(|e| format!("fstat {} failed: {e}", p.display()))?;
                 if !meta.is_file() {
                     continue;
+                }
+                #[cfg(unix)]
+                if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+                    return Err(format!(
+                        "file {} changed concurrently during web bundling",
+                        p.display()
+                    ));
                 }
                 if meta.len() > MAX_WEB_FILE_BYTES {
                     return Err(format!(
@@ -659,7 +727,7 @@ fn vault_seal_cmd(
     legacy_v1: bool,
 ) -> Result<serde_json::Value, String> {
     if legacy_v1 {
-        let plain = fs::read(in_path).map_err(|e| format!("read input failed: {e}"))?;
+        let plain = read_bounded_file(in_path, MAX_V1_FALLBACK_BYTES)?;
         let sealed =
             seal_vspk3_v1(key, domain, asset_id, context, &plain).map_err(|e| e.to_string())?;
         write_atomic_0600(out_path, &sealed)?;
@@ -709,17 +777,19 @@ fn try_unseal_v2_to_temp(
     asset_id: &str,
     context: &str,
 ) -> Result<u64, String> {
-    // CRIT-11 fix: verify 64-byte header commitment BEFORE creating any temp file!
+    // CRIT-11 fix: open once, verify 64-byte header commitment BEFORE creating any temp file,
+    // then rewind the same fd so path-swap TOCTOU cannot substitute another file.
+    let mut input = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
     let mut prefix = [0u8; VSPK3_V2_PREFIX_LEN];
-    {
-        let mut f = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
-        f.read_exact(&mut prefix)
-            .map_err(|_| "vault authentication failed".to_string())?;
-    }
+    input
+        .read_exact(&mut prefix)
+        .map_err(|_| "vault authentication failed".to_string())?;
     verify_vspk3_v2_header_commitment(key, alg, domain, asset_id, context, &prefix)
         .map_err(|e| e.to_string())?;
+    input
+        .rewind()
+        .map_err(|e| format!("rewind input failed: {e}"))?;
 
-    let input = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
     let (tmp_guard, output) = create_unique_sibling_temp(out_path)?;
     let mut writer = BufWriter::new(output);
     let plain_bytes = unseal_vspk3_v2_stream(
@@ -769,38 +839,39 @@ fn vault_unseal_cmd(
         }
     }
 
-    // CRIT-10 fix: guard legacy v1 fallback with size bounds + O(1) prefix92 CMT-4 check before fs::read!
+    // CRIT-10 fix: single-fd bounded legacy v1 fallback with O(1) prefix92 CMT-4 check before reading!
     if cipher_hint.is_none() {
-        let len = fs::metadata(in_path)
-            .map_err(|e| format!("stat input failed: {e}"))?
-            .len();
+        let mut f = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("fstat input failed: {e}"))?;
+        let len = meta.len();
         let min_v1 = (VSPK3_V1_PREFIX_LEN + VSPK3_V1_PAD_QUANTUM) as u64;
-        if len >= min_v1
-            && len <= MAX_V1_FALLBACK_BYTES
+        if meta.is_file()
+            && len >= min_v1
+            && len <= MAX_V1_SEALED_BYTES
             && (len - VSPK3_V1_PREFIX_LEN as u64).is_multiple_of(VSPK3_V1_PAD_QUANTUM as u64)
         {
             let mut prefix92 = [0u8; VSPK3_V1_PREFIX_LEN];
-            let mut f = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
             if f.read_exact(&mut prefix92).is_ok()
                 && verify_vspk3_v1_header_commitment(key, domain, asset_id, context, &prefix92)
                     .is_ok()
             {
-                let blob = fs::read(in_path).map_err(|e| format!("read input failed: {e}"))?;
-                if let Ok(plain) = unseal_vspk3_v1(key, domain, asset_id, context, &blob) {
-                    let (tmp_guard, mut out_f) = create_unique_sibling_temp(out_path)?;
-                    out_f
-                        .write_all(&plain)
-                        .map_err(|e| format!("write output failed: {e}"))?;
-                    out_f
-                        .sync_all()
-                        .map_err(|e| format!("sync output failed: {e}"))?;
-                    drop(out_f);
-                    tmp_guard.persist(out_path)?;
-                    return Ok(serde_json::json!({
-                        "ok": true,
-                        "format": "vspk3-v1",
-                        "plainBytes": plain.len(),
-                    }));
+                let mut blob = Vec::with_capacity((len as usize).min(16 * 1024 * 1024));
+                blob.extend_from_slice(&prefix92);
+                let remaining_cap = MAX_V1_SEALED_BYTES - (VSPK3_V1_PREFIX_LEN as u64);
+                f.take(remaining_cap + 1)
+                    .read_to_end(&mut blob)
+                    .map_err(|e| format!("read input failed: {e}"))?;
+                if (blob.len() as u64) <= MAX_V1_SEALED_BYTES {
+                    if let Ok(plain) = unseal_vspk3_v1(key, domain, asset_id, context, &blob) {
+                        write_atomic_0600(out_path, &plain)?;
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "format": "vspk3-v1",
+                            "plainBytes": plain.len(),
+                        }));
+                    }
                 }
             }
         }
@@ -916,12 +987,23 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     gen
                 }
             };
+            if !max_sphere_coverage.is_finite() {
+                return Err((1, "--max-sphere-coverage must be a finite number".into()));
+            }
             let auth_key = match auth_key_file {
                 Some(ref p) => Some(
                     read_key_file(p, key_args.allow_insecure_key_file).map_err(|e| (1, e))?,
                 ),
                 None => None,
             };
+            if let Some(ref ak) = auth_key {
+                if ct_eq(ak.as_bytes(), master.as_bytes()) {
+                    return Err((
+                        1,
+                        "--auth-key-file must be distinct from the watermark master key".into(),
+                    ));
+                }
+            }
 
             let catalog = AssetCatalog::new();
             let count = if path.is_dir() {
@@ -1117,29 +1199,30 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             key_out,
             site_id,
         } => {
-            let master = match key_args.resolve_optional().map_err(|e| (1, e))? {
-                Some(k) => k,
+            let (master, generated_key_out) = match key_args.resolve_optional().map_err(|e| (1, e))? {
+                Some(k) => (k, None),
                 None => {
-                    let gen = SecretKey32::generate().map_err(|e| (1, e.to_string()))?;
-                    if let Some(ref ko) = key_out {
-                        write_key_file_0600(ko, &gen).map_err(|e| (1, e))?;
-                        eprintln!("[vibe-slayer] wrote 0600 website master key to {}", ko.display());
-                    } else {
+                    let Some(ref ko) = key_out else {
                         return Err((
                             1,
                             "pass --key-file / VIBESLAYER_KEY or --key-out <FILE> to store generated key securely".into(),
                         ));
-                    }
-                    gen
+                    };
+                    let gen = SecretKey32::generate().map_err(|e| (1, e.to_string()))?;
+                    (gen, Some(ko.clone()))
                 }
             };
             let files = collect_web_files(&dir).map_err(|e| (1, e))?;
             let count = files.len();
-            let bundle = WebBundle::seal_files(&site_id, master, files)
+            let bundle = WebBundle::seal_files(&site_id, master.clone(), files)
                 .map_err(|e| (1, format!("seal web bundle failed: {e}")))?;
             let bytes = bundle
                 .to_bytes()
                 .map_err(|e| (1, format!("serialize bundle failed: {e}")))?;
+            if let Some(ref ko) = generated_key_out {
+                write_key_file_0600(ko, &master).map_err(|e| (1, e))?;
+                eprintln!("[vibe-slayer] wrote 0600 website master key to {}", ko.display());
+            }
             write_atomic_0600(&out, &bytes)
                 .map_err(|e| (1, format!("write bundle failed: {e}")))?;
             println!(
@@ -1163,6 +1246,7 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             allow_anonymous_public_site,
             no_spa_fallback,
             mode,
+            trust_proxy,
         } => {
             let master = key_args.resolve_required().map_err(|e| (1, e))?;
             let auth_key = match auth_key_file {
@@ -1171,35 +1255,21 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 ),
                 None => None,
             };
+            if let Some(ref ak) = auth_key {
+                if ct_eq(ak.as_bytes(), master.as_bytes()) {
+                    return Err((
+                        1,
+                        "--auth-key-file must be distinct from the bundle master key".into(),
+                    ));
+                }
+            }
             if auth_key.is_none() && !allow_anonymous_public_site {
                 return Err((
                     1,
                     "pass --auth-key-file <PATH> (recommended) or explicit --allow-anonymous-public-site".into(),
                 ));
             }
-            let bundle_file =
-                File::open(&bundle).map_err(|e| (1, format!("open bundle failed: {e}")))?;
-            let bundle_meta = bundle_file
-                .metadata()
-                .map_err(|e| (1, format!("stat bundle failed: {e}")))?;
-            if bundle_meta.len() > MAX_WEB_BUNDLE_BYTES {
-                return Err((
-                    1,
-                    format!(
-                        "web bundle {} exceeds 128 MiB cap ({} bytes)",
-                        bundle.display(),
-                        bundle_meta.len()
-                    ),
-                ));
-            }
-            let mut raw = Vec::with_capacity((bundle_meta.len() as usize).min(16 * 1024 * 1024));
-            bundle_file
-                .take(MAX_WEB_BUNDLE_BYTES + 1)
-                .read_to_end(&mut raw)
-                .map_err(|e| (1, format!("read bundle failed: {e}")))?;
-            if (raw.len() as u64) > MAX_WEB_BUNDLE_BYTES {
-                return Err((1, "web bundle exceeds 128 MiB cap".into()));
-            }
+            let raw = read_bounded_file(&bundle, MAX_WEB_BUNDLE_BYTES).map_err(|e| (1, e))?;
             let wb = WebBundle::from_bytes(master, &raw).map_err(|e| (3, e))?;
             let state = WebServerState::new(
                 Arc::new(wb),
@@ -1210,7 +1280,8 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     GuardModeArg::Off => GuardMode::Off,
                     GuardModeArg::Observe => GuardMode::Observe,
                 },
-            );
+            )
+            .with_trusted_proxies(trust_proxy);
             let app = build_web_router(state);
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
@@ -1233,6 +1304,13 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 scopes,
                 ttl,
             } => {
+                if subject.trim().is_empty() || origin.trim().is_empty() || ttl == 0 {
+                    return Err((
+                        1,
+                        "token mint requires non-empty --subject, non-empty --origin, and --ttl > 0"
+                            .into(),
+                    ));
+                }
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
                 let now = now_unix_secs();
                 let jti = hex::encode(random_bytes::<12>().map_err(|e| (1, e.to_string()))?);
@@ -1333,7 +1411,7 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             out_path,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let plain = fs::read(&in_path).map_err(|e| (1, format!("read failed: {e}")))?;
+            let plain = read_bounded_file(&in_path, MAX_V1_FALLBACK_BYTES).map_err(|e| (1, e))?;
             let vspk = pack_vspk2(&k, &domain, &asset_id, &context, &plain)
                 .map_err(|e| (1, e.to_string()))?;
             write_atomic_0600(&out_path, &vspk).map_err(|e| (1, format!("write failed: {e}")))?;
@@ -1357,7 +1435,7 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             out_path,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let blob = fs::read(&in_path).map_err(|e| (1, format!("read failed: {e}")))?;
+            let blob = read_bounded_file(&in_path, MAX_V1_SEALED_BYTES).map_err(|e| (1, e))?;
             let plain = unseal_vspk2(&k, &domain, asset_id.as_deref(), &context, &blob)
                 .map_err(|e| (3, e.to_string()))?;
             write_atomic_0600(&out_path, &plain)
@@ -1507,6 +1585,12 @@ mod tests {
         fs::create_dir_all(dir.join("sealed-deploy")).unwrap();
         fs::write(dir.join("index.html"), "<!doctype html><title>ok</title>").unwrap();
         fs::write(dir.join("site.key"), "secret-root-key").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        fs::write(dir.join(".env.local"), "SECRET=2").unwrap();
+        fs::write(dir.join(".npmrc"), "//registry/:_authToken=secret").unwrap();
+        fs::write(dir.join("server.pem"), "-----BEGIN PRIVATE KEY-----").unwrap();
+        fs::write(dir.join("users.db"), "sqlite-bytes").unwrap();
+        fs::write(dir.join("id_rsa"), "ssh-private-key").unwrap();
         fs::write(dir.join(".key"), "bare-dot-key").unwrap();
         fs::write(dir.join(".vsweb"), "bare-dot-vsweb").unwrap();
         fs::write(dir.join("old.vsweb"), "old-bundle").unwrap();
