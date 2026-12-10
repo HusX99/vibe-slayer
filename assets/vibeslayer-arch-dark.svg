@@ -15,7 +15,6 @@
       .hdr-title { font-size: 15px; font-weight: 700; fill: #F8FAFC; letter-spacing: -0.015em; }
       .hdr-sub { font-size: 12.5px; font-weight: 400; fill: #94A3B8; }
       .hdr-pill { font-size: 11px; font-weight: 600; fill: #CBD5E1; text-anchor: middle; }
-      .zone-num { font-size: 10px; font-weight: 700; text-anchor: middle; }
       .zone-lbl { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; fill: #94A3B8; }
       .zone-lbl-acc { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; fill: #7DD3FC; }
       .zone-sub { font-size: 11px; font-weight: 500; fill: #94A3B8; text-anchor: end; }
@@ -87,17 +86,13 @@
 
   <!-- Zone Headers & Containers -->
   <g>
-    <!-- Zone 1: Build -->
-    <rect x="24" y="72" width="22" height="18" rx="5" fill="#172030" stroke="#263349" stroke-width="0.9"/>
-    <text class="sans zone-num" x="35" y="84.5" fill="#CBD5E1">01</text>
-    <text class="sans zone-lbl" x="54" y="85">BUILD &amp; SEAL</text>
+    <!-- Zone: Build -->
+    <text class="sans zone-lbl" x="28" y="85">BUILD &amp; SEAL</text>
     <text class="sans zone-sub" x="286" y="85">Local / CI</text>
     <rect x="24" y="98" width="264" height="382" rx="16" fill="#0E131D" stroke="#1E293B" stroke-width="1.1"/>
 
-    <!-- Zone 2: Trusted Runtime -->
-    <rect x="332" y="72" width="22" height="18" rx="5" fill="#0D243A" stroke="#1E4B72" stroke-width="0.9"/>
-    <text class="sans zone-num" x="343" y="84.5" fill="#7DD3FC">02</text>
-    <text class="sans zone-lbl-acc" x="362" y="85">TRUSTED RUNTIME</text>
+    <!-- Zone: Trusted Runtime -->
+    <text class="sans zone-lbl-acc" x="336" y="85">TRUSTED RUNTIME</text>
     <text class="sans zone-sub" x="604" y="85">Your Infra</text>
     <rect x="332" y="98" width="276" height="382" rx="16" fill="#0C1829" stroke="#1D4265" stroke-width="1.2"/>
 
@@ -106,10 +101,8 @@
     <rect x="620" y="70" width="136" height="22" rx="11" fill="#0B2239" stroke="#1D4E75" stroke-width="1"/>
     <text class="sans tb-pill" x="688" y="84.5">TRUST BOUNDARY</text>
 
-    <!-- Zone 3: Client -->
-    <rect x="768" y="72" width="22" height="18" rx="5" fill="#0B2922" stroke="#145343" stroke-width="0.9"/>
-    <text class="sans zone-num" x="779" y="84.5" fill="#6EE7B7">03</text>
-    <text class="sans zone-lbl" x="798" y="85">CLIENT</text>
+    <!-- Zone: Client -->
+    <text class="sans zone-lbl" x="772" y="85">CLIENT</text>
     <text class="sans zone-sub" x="1034" y="85">Browser / App</text>
     <rect x="768" y="98" width="268" height="382" rx="16" fill="#0C1019" stroke="#293548" stroke-width="1.15" stroke-dasharray="5 4"/>
   </g>

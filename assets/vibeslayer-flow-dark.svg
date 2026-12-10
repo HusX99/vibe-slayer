@@ -64,10 +64,10 @@
   <rect x="1" y="1" width="1038" height="322" rx="20" fill="none" stroke="#1E293B" stroke-width="1"/>
 
   <!-- Column Stage Labels -->
-  <text class="sans eyebrow" x="30" y="38">01 · INPUT</text>
-  <text class="sans eyebrow" x="270" y="38">02 · ENGINE</text>
-  <text class="sans eyebrow" x="536" y="38">03 · PROTECTION LAYERS</text>
-  <text class="sans eyebrow" x="822" y="38">04 · OUTCOME</text>
+  <text class="sans eyebrow" x="30" y="38">INPUT</text>
+  <text class="sans eyebrow" x="270" y="38">ENGINE</text>
+  <text class="sans eyebrow" x="536" y="38">PROTECTION LAYERS</text>
+  <text class="sans eyebrow" x="822" y="38">OUTCOME</text>
 
   <!-- Orthogonal Rounded Connectors + Subtle Pulse Beams -->
   <g>

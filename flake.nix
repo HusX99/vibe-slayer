@@ -20,7 +20,7 @@
         let
           vibeSlayer = pkgs.rustPlatform.buildRustPackage {
             pname = "vibe-slayer";
-            version = "2.1.2";
+            version = "2.1.3";
 
             src = pkgs.lib.cleanSource ./.;
 

@@ -16,11 +16,3 @@ node_modules/
 *.vsshield.key
 .env
 .env.*
-
-# Local agent instructions & project memory (never commit)
-AGENT.md
-AGENTS.md
-MEMORY.md
-.memory/
-.planning/
-.visual-qa/
