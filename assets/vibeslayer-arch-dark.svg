@@ -1,275 +1,263 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="620" viewBox="0 0 1040 620" role="img" aria-label="Vibe-Slayer v2 Modular Protection Architecture and Trust Boundaries">
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="544" viewBox="0 0 1060 544" role="img" aria-label="VibeSlayer Architecture: Build and Seal, Trusted Runtime, Trust Boundary, and Client execution across web bundles, 3D streaming, AI vaults, and API policy gateways">
+  <title>VibeSlayer Architecture</title>
   <defs>
-    <pattern id="cad-dots" width="20" height="20" patternUnits="userSpaceOnUse">
-      <circle cx="10" cy="10" r="0.65" fill="#1E293B" opacity="0.42"/>
+    <pattern id="vsa-dark-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="9" cy="9" r="0.85" fill="#334155" opacity="0.42"/>
     </pattern>
-
-    <marker id="arr-art" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0.5 1 L 7.2 4 L 0.5 7 Z" fill="#64748B"/>
-    </marker>
-    <marker id="arr-enc" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0.5 1 L 7.2 4 L 0.5 7 Z" fill="#38BDF8"/>
-    </marker>
-    <marker id="arr-enc-rev" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 7.5 1 L 0.8 4 L 7.5 7 Z" fill="#38BDF8"/>
-    </marker>
-    <marker id="arr-iso" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0.5 1 L 7.2 4 L 0.5 7 Z" fill="#10B981"/>
-    </marker>
-
-    <clipPath id="clip-canvas"><rect x="1" y="1" width="1038" height="618" rx="10"/></clipPath>
-    <clipPath id="clip-srv-1"><rect x="362" y="98" width="248" height="104" rx="4"/></clipPath>
-    <clipPath id="clip-srv-2"><rect x="362" y="214" width="248" height="136" rx="4"/></clipPath>
-    <clipPath id="clip-srv-4"><rect x="362" y="494" width="248" height="68" rx="4"/></clipPath>
-
+    <filter id="vsa-dark-shadow" x="-8%" y="-14%" width="116%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+    <clipPath id="vsa-dark-canvas-clip">
+      <rect x="1" y="1" width="1058" height="542" rx="20"/>
+    </clipPath>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
-      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-
-      .hdr-brand { font-size: 12.5px; font-weight: 700; fill: #F1F5F9; letter-spacing: 0.9px; }
-      .hdr-sub   { font-size: 9.8px; font-weight: 500; fill: #94A3B8; letter-spacing: 0.7px; }
-      .hdr-pkgs  { font-size: 9.1px; font-weight: 400; fill: #64748B; text-anchor: end; }
-
-      .zone-lbl      { font-size: 9.4px; font-weight: 700; fill: #94A3B8; letter-spacing: 0.85px; }
-      .zone-lbl-acc  { font-size: 9.4px; font-weight: 700; fill: #38BDF8; letter-spacing: 0.85px; }
-      .zone-sub      { font-size: 8.5px; font-weight: 500; fill: #64748B; letter-spacing: 0.65px; text-anchor: end; }
-      .tb-stamp      { font-size: 8.2px; font-weight: 700; fill: #7DD3FC; letter-spacing: 0.75px; text-anchor: middle; }
-      .micro-hdr     { font-size: 8.2px; font-weight: 700; fill: #64748B; letter-spacing: 0.85px; }
-
-      .node-cmd  { font-size: 11.2px; font-weight: 700; fill: #38BDF8; }
-      .node-ttl  { font-size: 11.2px; font-weight: 600; fill: #F1F5F9; }
-      .node-ttl-sm { font-size: 10.6px; font-weight: 600; fill: #F1F5F9; }
-      .lane-cmd  { font-size: 10.2px; font-weight: 700; fill: #38BDF8; }
-      .lane-cmd2 { font-size: 10.2px; font-weight: 700; fill: #CBD5E1; }
-      .lane-ttl  { font-size: 10px; font-weight: 500; fill: #CBD5E1; }
-
-      .line-hi   { font-size: 10px; font-weight: 400; fill: #CBD5E1; }
-      .line-md   { font-size: 9.8px; font-weight: 400; fill: #94A3B8; }
-      .line-lo   { font-size: 9px; font-weight: 400; fill: #7E92AD; }
-      .mono-hi   { font-size: 9.1px; font-weight: 500; fill: #CBD5E1; }
-      .mono-md   { font-size: 8.6px; font-weight: 400; fill: #94A3B8; }
-      .mono-lo   { font-size: 8.3px; font-weight: 400; fill: #64748B; }
-      .mono-dim  { font-size: 8.4px; font-weight: 400; fill: #7E92AD; }
-
-      .wire-art-lbl { font-size: 8.4px; font-weight: 500; fill: #94A3B8; text-anchor: middle; }
-      .wire-enc-lbl { font-size: 8.5px; font-weight: 600; fill: #7DD3FC; text-anchor: middle; }
-      .wire-sub-lbl { font-size: 7.9px; font-weight: 400; fill: #94A3B8; text-anchor: middle; }
-      .wire-iso-lbl { font-size: 8.5px; font-weight: 600; fill: #6EE7B7; text-anchor: middle; }
-
-      .leg-txt { font-size: 8.6px; font-weight: 400; fill: #7E92AD; }
-      .leg-end { font-size: 8.6px; font-weight: 400; fill: #7E92AD; text-anchor: end; }
+      .hdr-title { font-size: 15px; font-weight: 700; fill: #F8FAFC; letter-spacing: -0.015em; }
+      .hdr-sub { font-size: 12.5px; font-weight: 400; fill: #94A3B8; }
+      .hdr-pill { font-size: 11px; font-weight: 600; fill: #CBD5E1; text-anchor: middle; }
+      .zone-num { font-size: 10px; font-weight: 700; text-anchor: middle; }
+      .zone-lbl { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; fill: #94A3B8; }
+      .zone-lbl-acc { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; fill: #7DD3FC; }
+      .zone-sub { font-size: 11px; font-weight: 500; fill: #94A3B8; text-anchor: end; }
+      .tb-pill { font-size: 10px; font-weight: 700; letter-spacing: 0.05em; fill: #7DD3FC; text-anchor: middle; }
+      .card-title { font-size: 13.5px; font-weight: 600; fill: #F1F5F9; letter-spacing: -0.01em; }
+      .card-sub { font-size: 11.8px; font-weight: 400; fill: #94A3B8; }
+      .wire-pill { font-size: 11px; font-weight: 600; text-anchor: middle; }
+      .foot-txt { font-size: 11.5px; font-weight: 500; fill: #CBD5E1; }
+      .foot-end { font-size: 11.5px; font-weight: 500; fill: #94A3B8; text-anchor: end; }
+      .beam-soft {
+        fill: none;
+        stroke: #38BDF8;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-dasharray: 22 78;
+        stroke-dashoffset: 100;
+        opacity: 0.72;
+        animation: vsa-dark-flow 3.6s linear infinite;
+      }
+      .beam-a {
+        fill: none;
+        stroke: #38BDF8;
+        stroke-width: 1.85;
+        stroke-linecap: round;
+        stroke-dasharray: 18 82;
+        stroke-dashoffset: 100;
+        animation: vsa-dark-flow 3.6s linear infinite;
+      }
+      .beam-ok {
+        fill: none;
+        stroke: #34D399;
+        stroke-width: 1.85;
+        stroke-linecap: round;
+        stroke-dasharray: 18 82;
+        stroke-dashoffset: 100;
+        animation: vsa-dark-flow 3.6s linear infinite;
+      }
+      @keyframes vsa-dark-flow {
+        from { stroke-dashoffset: 100; }
+        to { stroke-dashoffset: 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .beam-soft, .beam-a, .beam-ok { animation: none; stroke-dasharray: none; stroke-dashoffset: 0; opacity: 0.55; }
+      }
     </style>
   </defs>
 
-  <rect x="1" y="1" width="1038" height="618" rx="10" fill="#05070B"/>
-  <g clip-path="url(#clip-canvas)">
-    <rect x="1" y="50" width="1038" height="532" fill="url(#cad-dots)"/>
-    <line x1="12" y1="1.5" x2="1028" y2="1.5" stroke="#334155" stroke-width="0.9" opacity="0.55"/>
+  <!-- Outer Canvas -->
+  <rect x="1" y="1" width="1058" height="542" rx="20" fill="#0B0F17"/>
+  <g clip-path="url(#vsa-dark-canvas-clip)">
+    <rect x="1" y="60" width="1058" height="432" fill="url(#vsa-dark-dots)"/>
+    <!-- Header Rail -->
+    <rect x="1" y="1" width="1058" height="59" fill="#0F141F"/>
+    <line x1="1" y1="60" x2="1059" y2="60" stroke="#1E293B" stroke-width="1"/>
+    <!-- Footer Rail -->
+    <rect x="1" y="492" width="1058" height="51" fill="#0F141F"/>
+    <line x1="1" y1="492" x2="1059" y2="492" stroke="#1E293B" stroke-width="1"/>
   </g>
-  <rect x="1" y="1" width="1038" height="618" rx="10" fill="none" stroke="#1E293B" stroke-width="1"/>
+  <rect x="1" y="1" width="1058" height="542" rx="20" fill="none" stroke="#1E293B" stroke-width="1"/>
 
-  <g id="header-rail">
-    <polygon points="28,21 33.5,26.5 28,32 22.5,26.5" fill="none" stroke="#38BDF8" stroke-width="1.35"/>
-    <circle cx="28" cy="26.5" r="1.4" fill="#38BDF8"/>
-    <text class="sans hdr-brand" x="42" y="30.5">VIBE-SLAYER v2</text>
-    <text class="mono hdr-sub" x="166" y="30.2"><tspan fill="#334155">/</tspan>  MODULAR ARCHITECTURE &amp; TRUST BOUNDARIES</text>
-    <text class="mono hdr-pkgs" x="1016" y="30.2">crates/vs-* · forbid(unsafe_code) · ring (BoringSSL)</text>
-    <line x1="1" y1="50" x2="1039" y2="50" stroke="#151E2C" stroke-width="1"/>
-  </g>
-
-  <g id="zone-frames">
-    <text class="mono zone-lbl" x="26" y="76">OFFLINE BUILD &amp; SEAL</text>
-    <text class="mono zone-sub" x="286" y="76">LOCAL · CI</text>
-    <rect x="24" y="86" width="264" height="488" rx="6" fill="#080C12" stroke="#162030" stroke-width="1"/>
-
-    <text class="mono zone-lbl-acc" x="352" y="76">TRUSTED RUNTIME &amp; POLICY</text>
-    <text class="mono zone-sub" x="620" y="76">SERVER · VAULT</text>
-    <rect x="350" y="86" width="272" height="488" rx="6" fill="#080F18" stroke="#192D42" stroke-width="1"/>
-
-    <line x1="683" y1="86" x2="683" y2="574" stroke="#38BDF8" stroke-width="1.2" stroke-dasharray="4 4" opacity="0.62"/>
-    <rect x="631" y="64" width="104" height="17" rx="3" fill="#071828" stroke="#1E4968" stroke-width="0.9"/>
-    <text class="mono tb-stamp" x="683" y="75.3">TRUST BOUNDARY</text>
-
-    <text class="mono zone-lbl" x="746" y="76">UNTRUSTED EXECUTION</text>
-    <text class="mono zone-sub" x="1014" y="76">CLIENT · HOST</text>
-    <rect x="744" y="86" width="272" height="488" rx="6" fill="#06090E" stroke="#1A2434" stroke-width="1" stroke-dasharray="4 3"/>
+  <!-- Header Content -->
+  <g>
+    <rect x="24" y="17" width="26" height="26" rx="7" fill="#0D243A"/>
+    <g transform="translate(29.5 22.5) scale(0.625)" fill="none" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 19 6v5.4c0 4.5-3 7.9-7 9.3-4-1.4-7-4.8-7-9.3V6l7-2.8Z"/><path d="m9 12 2 2 4-4"/></g>
+    <text class="sans" x="60" y="35"><tspan class="hdr-title">VibeSlayer Architecture</tspan><tspan class="hdr-sub" dx="10">·  Build, serve, and isolate sensitive assets</tspan></text>
+    <rect x="896" y="18" width="140" height="25" rx="12.5" fill="#172030" stroke="#263349" stroke-width="1"/>
+    <text class="sans hdr-pill" x="966" y="34.5">Safe Rust Core</text>
   </g>
 
-  <!-- ==================== BAND 1: AUTHENTICATED .VSWEB V2 BUNDLES ==================== -->
-  <g id="band-web">
-    <rect x="36" y="98" width="240" height="104" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <text x="48" y="118"><tspan class="mono node-cmd">website</tspan><tspan class="sans node-ttl"> · .vsweb v2 Builder</tspan></text>
-    <text class="sans line-hi" x="48" y="137">Per-asset HKDF AES-256-GCM</text>
-    <text class="sans line-md" x="48" y="154">HMAC-SHA256 manifest + typed AAD</text>
-    <text class="mono mono-dim" x="48" y="171">VSWEBV02 · 0600 key generation</text>
-    <text class="mono mono-lo" x="48" y="191">crates/vs-server/src/web.rs</text>
+  <!-- Zone Headers & Containers -->
+  <g>
+    <!-- Zone 1: Build -->
+    <rect x="24" y="72" width="22" height="18" rx="5" fill="#172030" stroke="#263349" stroke-width="0.9"/>
+    <text class="sans zone-num" x="35" y="84.5" fill="#CBD5E1">01</text>
+    <text class="sans zone-lbl" x="54" y="85">BUILD &amp; SEAL</text>
+    <text class="sans zone-sub" x="286" y="85">Local / CI</text>
+    <rect x="24" y="98" width="264" height="382" rx="16" fill="#0E131D" stroke="#1E293B" stroke-width="1.1"/>
 
-    <circle cx="276" cy="150" r="2.1" fill="#64748B"/>
-    <line x1="278" y1="150" x2="359" y2="150" stroke="#64748B" stroke-width="1.2" marker-end="url(#arr-art)"/>
-    <text class="mono wire-art-lbl" x="319" y="143">.vsweb</text>
+    <!-- Zone 2: Trusted Runtime -->
+    <rect x="332" y="72" width="22" height="18" rx="5" fill="#0D243A" stroke="#1E4B72" stroke-width="0.9"/>
+    <text class="sans zone-num" x="343" y="84.5" fill="#7DD3FC">02</text>
+    <text class="sans zone-lbl-acc" x="362" y="85">TRUSTED RUNTIME</text>
+    <text class="sans zone-sub" x="604" y="85">Your Infra</text>
+    <rect x="332" y="98" width="276" height="382" rx="16" fill="#0C1829" stroke="#1D4265" stroke-width="1.2"/>
 
-    <rect x="362" y="98" width="248" height="104" rx="4" fill="#0B1522" stroke="#1E4968" stroke-width="1.1"/>
-    <g clip-path="url(#clip-srv-1)"><rect x="362" y="98" width="248" height="2" fill="#38BDF8"/></g>
-    <text x="374" y="118"><tspan class="mono node-cmd">serve</tspan><tspan class="sans node-ttl"> · Async Tokio / Axum</tspan></text>
-    <text class="mono mono-hi" x="374" y="137">POST /__vibeslayer/lease (ECDH)</text>
-    <text class="sans line-md" x="374" y="154">Fail-closed scoped bearer + jti</text>
-    <text class="sans line-md" x="374" y="171">Immutable /assets/* + SPA shell</text>
-    <text class="mono mono-lo" x="374" y="191">vs-server (feature = "web")</text>
+    <!-- Trust Boundary Divider -->
+    <line x1="688" y1="98" x2="688" y2="480" stroke="#38BDF8" stroke-width="1.4" stroke-dasharray="5 5" opacity="0.65"/>
+    <rect x="620" y="70" width="136" height="22" rx="11" fill="#0B2239" stroke="#1D4E75" stroke-width="1"/>
+    <text class="sans tb-pill" x="688" y="84.5">TRUST BOUNDARY</text>
 
-    <line x1="613" y1="150" x2="753" y2="150" stroke="#38BDF8" stroke-width="1.35" marker-start="url(#arr-enc-rev)" marker-end="url(#arr-enc)"/>
-    <rect x="631" y="135" width="104" height="30" rx="3" fill="#05070B" stroke="#1E3A52" stroke-width="0.9"/>
-    <text class="mono wire-enc-lbl" x="683" y="147.5">ECDH P-256</text>
-    <text class="mono wire-sub-lbl" x="683" y="159">pubkey-bound HKDF</text>
-
-    <rect x="756" y="98" width="248" height="104" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="114" r="3" fill="#10B981"/>
-    <text class="sans node-ttl" x="781" y="118">Closure-Scoped WebCrypto</text>
-    <text class="mono mono-hi" x="768" y="137">CryptoKey { extractable: false }</text>
-    <text class="sans line-md" x="768" y="154">No global window key manifests</text>
-    <text class="sans line-md" x="768" y="171">Per-token cache + transient retry</text>
-    <text class="mono mono-lo" x="768" y="191">/__vibeslayer/loader.js</text>
+    <!-- Zone 3: Client -->
+    <rect x="768" y="72" width="22" height="18" rx="5" fill="#0B2922" stroke="#145343" stroke-width="0.9"/>
+    <text class="sans zone-num" x="779" y="84.5" fill="#6EE7B7">03</text>
+    <text class="sans zone-lbl" x="798" y="85">CLIENT</text>
+    <text class="sans zone-sub" x="1034" y="85">Browser / App</text>
+    <rect x="768" y="98" width="268" height="382" rx="16" fill="#0C1019" stroke="#293548" stroke-width="1.15" stroke-dasharray="5 4"/>
   </g>
 
-  <!-- ==================== BAND 2: SERVER-SIDE 3D STREAMING & FORENSICS ==================== -->
-  <g id="band-3d">
-    <rect x="36" y="214" width="240" height="136" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <text x="48" y="234"><tspan class="mono node-cmd">vs-3d</tspan><tspan class="sans node-ttl"> · Optional 3D Module</tspan></text>
-    <text class="sans line-hi" x="48" y="254">Bounded multi-SKU glTF catalog</text>
-    <text class="sans line-md" x="48" y="272">Optical tilt-shift + smooth harmonics</text>
-    <text class="sans line-md" x="48" y="290">192-bin spherical coverage budget</text>
-    <text class="sans line-md" x="48" y="308">64-bit + 32-bit MAC blind watermark</text>
-    <text class="mono mono-lo" x="48" y="338">crates/vs-3d · crates/vs-watermark</text>
-
-    <circle cx="276" cy="282" r="2.1" fill="#64748B"/>
-    <line x1="278" y1="282" x2="359" y2="282" stroke="#64748B" stroke-width="1.2" marker-end="url(#arr-art)"/>
-    <text class="mono wire-art-lbl" x="319" y="275">AssetCatalog</text>
-
-    <rect x="362" y="214" width="248" height="136" rx="4" fill="#0B1522" stroke="#1E4968" stroke-width="1.1"/>
-    <g clip-path="url(#clip-srv-2)"><rect x="362" y="214" width="248" height="2" fill="#38BDF8"/></g>
-    <text x="374" y="233"><tspan class="mono node-cmd">serve-3d</tspan><tspan class="sans node-ttl"> · Multi-SKU Axum</tspan></text>
-
-    <rect x="372" y="241" width="228" height="46" rx="3" fill="#0C1B28" stroke="#1E4968" stroke-width="0.95"/>
-    <text x="382" y="259"><tspan class="mono lane-cmd">stream</tspan><tspan class="sans lane-ttl"> — Encrypted 2D frames</tspan></text>
-    <text class="mono mono-md" x="382" y="276">/v1/models/{id}/frame · claims.sub</text>
-
-    <rect x="372" y="301" width="228" height="46" rx="3" fill="#090E16" stroke="#1E293B" stroke-width="0.95"/>
-    <text x="382" y="319"><tspan class="mono lane-cmd2">trace-3d</tspan><tspan class="sans lane-ttl"> — Blind FFT/DCT MAC</tspan></text>
-    <text class="mono mono-dim" x="382" y="336">/v1/forensics/trace (scoped + 4 MiB)</text>
-
-    <circle cx="600" cy="264" r="2.1" fill="#10B981"/>
-    <line x1="602" y1="264" x2="753" y2="264" stroke="#10B981" stroke-width="1.35" marker-end="url(#arr-iso)"/>
-    <rect x="631" y="254" width="104" height="20" rx="3" fill="#05070B" stroke="#144D3D" stroke-width="0.9"/>
-    <text class="mono wire-iso-lbl" x="683" y="266.8">AES-GCM frames</text>
-
-    <circle cx="600" cy="324" r="2.1" fill="#38BDF8"/>
-    <line x1="602" y1="324" x2="753" y2="324" stroke="#38BDF8" stroke-width="1.3" marker-start="url(#arr-enc-rev)" marker-end="url(#arr-enc)"/>
-    <rect x="631" y="314" width="104" height="20" rx="3" fill="#05070B" stroke="#1E3A52" stroke-width="0.9"/>
-    <text class="mono wire-enc-lbl" x="683" y="326.8">32-bit MAC WM</text>
-
-    <text class="mono micro-hdr" x="758" y="227">3D STREAM CLIENT &amp; TRACE</text>
-
-    <rect x="756" y="238" width="248" height="52" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="252.5" r="3" fill="#10B981"/>
-    <text class="sans node-ttl-sm" x="781" y="256">&lt;vs-3d-viewer&gt; Canvas2D</text>
-    <text class="sans line-hi" x="768" y="271">Pixels only · DOM-safe Canvas2D</text>
-    <text class="sans line-lo" x="768" y="283.5">SSR poster · wheel/key · 401 recovery</text>
-
-    <rect x="756" y="298" width="248" height="52" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="312.5" r="3" fill="#38BDF8"/>
-    <text class="sans node-ttl-sm" x="781" y="316">Blind Leak Attribution</text>
-    <text class="sans line-hi" x="768" y="331">Survives 20% crop · 85% scale · Q70</text>
-    <text class="sans line-lo" x="768" y="343.5">128×128 2D-FFT sync + Chase decode</text>
+  <!-- Wires & Flow Labels -->
+  <g>
+    <!-- Row 1 Wires -->
+    <line x1="274" y1="152" x2="346" y2="152" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-soft" d="M 274 152 H 346" pathLength="100" style="animation-delay:0.00s"/>
+    <line x1="594" y1="152" x2="782" y2="152" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-a" d="M 594 152 H 782" pathLength="100" style="animation-delay:0.60s"/>
+    <rect x="620" y="140" width="136" height="24" rx="12" fill="#0B1422" stroke="#1E496E" stroke-width="1.05"/>
+    <text class="sans wire-pill" x="688" y="156" fill="#7DD3FC">Session keys</text>
+    <!-- Row 2 Wires -->
+    <line x1="274" y1="244" x2="346" y2="244" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-soft" d="M 274 244 H 346" pathLength="100" style="animation-delay:0.35s"/>
+    <line x1="594" y1="244" x2="782" y2="244" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-ok" d="M 594 244 H 782" pathLength="100" style="animation-delay:0.95s"/>
+    <rect x="620" y="232" width="136" height="24" rx="12" fill="#0B1422" stroke="#165745" stroke-width="1.05"/>
+    <text class="sans wire-pill" x="688" y="248" fill="#6EE7B7">Rendered frames</text>
+    <!-- Row 3 Wires -->
+    <line x1="274" y1="336" x2="346" y2="336" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-soft" d="M 274 336 H 346" pathLength="100" style="animation-delay:0.70s"/>
+    <line x1="594" y1="336" x2="782" y2="336" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-ok" d="M 594 336 H 782" pathLength="100" style="animation-delay:1.30s"/>
+    <rect x="620" y="324" width="136" height="24" rx="12" fill="#0B1422" stroke="#165745" stroke-width="1.05"/>
+    <text class="sans wire-pill" x="688" y="340" fill="#6EE7B7">Authorized stream</text>
+    <!-- Row 4 Wires -->
+    <line x1="274" y1="428" x2="346" y2="428" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-soft" d="M 274 428 H 346" pathLength="100" style="animation-delay:1.05s"/>
+    <line x1="594" y1="428" x2="782" y2="428" stroke="#2A364B" stroke-width="1.5"/>
+    <path class="beam-a" d="M 594 428 H 782" pathLength="100" style="animation-delay:1.65s"/>
+    <rect x="620" y="416" width="136" height="24" rx="12" fill="#0B1422" stroke="#1E496E" stroke-width="1.05"/>
+    <text class="sans wire-pill" x="688" y="432" fill="#7DD3FC">Safe response</text>
   </g>
 
-  <!-- ==================== BAND 3: STREAMING VAULTS & AI WEIGHTS ==================== -->
-  <g id="band-vault">
-    <rect x="36" y="362" width="240" height="120" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <text class="mono node-cmd" x="48" y="381">vault · scan · vs-nl</text>
-    <text class="sans line-hi" x="48" y="399">VSPK3 v2 STREAM (64-bit chunks)</text>
-    <text class="sans line-md" x="48" y="416">Bellare-Hoang CMT-4 · O(1) RAM</text>
-    <text class="sans line-md" x="48" y="433">VSR2 safetensors/BF16-safe chunks</text>
-    <text class="sans line-md" x="48" y="450">Offline deterministic NL planner</text>
-    <text class="mono mono-lo" x="48" y="471">crates/vs-vault · vs-crypto · vs-nl</text>
-
-    <circle cx="276" cy="422" r="2.1" fill="#64748B"/>
-    <line x1="278" y1="422" x2="359" y2="422" stroke="#64748B" stroke-width="1.2" marker-end="url(#arr-art)"/>
-    <text class="mono wire-art-lbl" x="319" y="415">VSPK3 / VSR2</text>
-
-    <rect x="362" y="362" width="248" height="120" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <text class="sans node-ttl" x="374" y="381">Key Authority &amp; Atomic Commit</text>
-    <text class="sans line-hi" x="374" y="399">0600 fd-checked keys + Zeroizing</text>
-    <text class="sans line-md" x="374" y="416">HKDF domain/asset subkey isolation</text>
-    <text class="mono mono-hi" x="374" y="433">66,656 B lookahead · RAII temp</text>
-    <text class="sans line-md" x="374" y="450">O(1) VSR2 single-chunk re-sealing</text>
-    <text class="mono mono-lo" x="374" y="471">vibeslayer-core · vibeslayer-suite</text>
-
-    <circle cx="610" cy="390" r="2.1" fill="#10B981"/>
-    <line x1="612" y1="390" x2="753" y2="390" stroke="#10B981" stroke-width="1.35" marker-end="url(#arr-iso)"/>
-    <rect x="631" y="380" width="104" height="20" rx="3" fill="#05070B" stroke="#144D3D" stroke-width="0.9"/>
-    <text class="mono wire-iso-lbl" x="683" y="392.8">VSPK3 v2 (~2 GB/s)</text>
-
-    <circle cx="610" cy="454" r="2.1" fill="#38BDF8"/>
-    <line x1="612" y1="454" x2="753" y2="454" stroke="#38BDF8" stroke-width="1.3" marker-end="url(#arr-enc)"/>
-    <rect x="631" y="444" width="104" height="20" rx="3" fill="#05070B" stroke="#1E3A52" stroke-width="0.9"/>
-    <text class="mono wire-enc-lbl" x="683" y="456.8">VSR2 / Ed25519</text>
-
-    <rect x="756" y="362" width="248" height="56" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="378" r="3" fill="#10B981"/>
-    <text class="sans node-ttl-sm" x="781" y="381.5">3-Language Polyglot SDKs</text>
-    <text class="mono mono-hi" x="768" y="397.5">Rust · C99 (libvibeslayer) · Go</text>
-    <text class="sans line-lo" x="768" y="411">Wire-identical AEAD + CMT-4 parity</text>
-
-    <rect x="756" y="426" width="248" height="56" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="442" r="3" fill="#38BDF8"/>
-    <text class="sans node-ttl-sm" x="781" y="445.5">Modular Node.js Suite</text>
-    <text class="sans line-hi" x="768" y="461.5">Subpath exports (7 asset targets)</text>
-    <text class="sans line-lo" x="768" y="475">AI VSR2 · WASM · ELF64 · Enclave</text>
+  <!-- Protection Cards -->
+  <g>
+    <!-- Row 1 Cards -->
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="38" y="116" width="236" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="50" y="134" width="36" height="36" rx="9" fill="#1B2436"/>
+    <g transform="translate(58.64 142.64) scale(0.7800)" fill="none" stroke="#CBD5E1" color="#CBD5E1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.6 3.5 5.5 3.5 8.5s-1.1 5.9-3.5 8.5c-2.4-2.6-3.5-5.5-3.5-8.5s1.1-5.9 3.5-8.5Z"/></g>
+      <text class="sans card-title" x="98" y="148">Web Bundler</text>
+      <text class="sans card-sub" x="98" y="167">Pack &amp; encrypt site assets</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="346" y="116" width="248" height="72" rx="13" fill="#112036" stroke="#224C73" stroke-width="1.15"/>
+      <rect x="358" y="134" width="36" height="36" rx="9" fill="#0D243A"/>
+    <g transform="translate(366.64 142.64) scale(0.7800)" fill="none" stroke="#38BDF8" color="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 19 6v5.4c0 4.5-3 7.9-7 9.3-4-1.4-7-4.8-7-9.3V6l7-2.8Z"/><path d="m9 12 2 2 4-4"/></g>
+      <text class="sans card-title" x="406" y="148">Web Server</text>
+      <text class="sans card-sub" x="406" y="167">Unlock per active session</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="782" y="116" width="240" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="794" y="134" width="36" height="36" rx="9" fill="#0B2922"/>
+    <g transform="translate(802.64 142.64) scale(0.7800)" fill="none" stroke="#34D399" color="#34D399" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8 11V7.8a4 4 0 0 1 8 0V11"/></g>
+      <text class="sans card-title" x="842" y="148">Browser Loader</text>
+      <text class="sans card-sub" x="842" y="167">Decrypts in memory only</text>
+    </g>
+    <!-- Row 2 Cards -->
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="38" y="208" width="236" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="50" y="226" width="36" height="36" rx="9" fill="#1B2436"/>
+    <g transform="translate(58.64 234.64) scale(0.7800)" fill="none" stroke="#CBD5E1" color="#CBD5E1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8l8-4.5Z"/><path d="M12 12.2 20 8M12 12.2 4 8M12 12.2v8.3"/></g>
+      <text class="sans card-title" x="98" y="240">3D Packer</text>
+      <text class="sans card-sub" x="98" y="259">Prepare 3D model catalog</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="346" y="208" width="248" height="72" rx="13" fill="#112036" stroke="#224C73" stroke-width="1.15"/>
+      <rect x="358" y="226" width="36" height="36" rx="9" fill="#0D243A"/>
+    <g transform="translate(366.64 234.64) scale(0.7800)" fill="none" stroke="#38BDF8" color="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 3.5 8 12 12.5 20.5 8 12 3.5Z"/><path d="M3.5 12.2 12 16.7 20.5 12.2"/><path d="M3.5 16.4 12 20.9 20.5 16.4"/></g>
+      <text class="sans card-title" x="406" y="240">3D Streamer</text>
+      <text class="sans card-sub" x="406" y="259">Render &amp; watermark views</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="782" y="208" width="240" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="794" y="226" width="36" height="36" rx="9" fill="#0B2922"/>
+    <g transform="translate(802.64 234.64) scale(0.7800)" fill="none" stroke="#34D399" color="#34D399" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 12s3.5-6 9.2-6 9.2 6 9.2 6-3.5 6-9.2 6-9.2-6-9.2-6Z"/><circle cx="12" cy="12" r="2.7"/></g>
+      <text class="sans card-title" x="842" y="240">3D Viewer</text>
+      <text class="sans card-sub" x="842" y="259">Pixels only, never meshes</text>
+    </g>
+    <!-- Row 3 Cards -->
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="38" y="300" width="236" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="50" y="318" width="36" height="36" rx="9" fill="#1B2436"/>
+    <g transform="translate(58.64 326.64) scale(0.7800)" fill="none" stroke="#CBD5E1" color="#CBD5E1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6.5" rx="7.5" ry="2.8"/><path d="M4.5 6.5v11c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8v-11"/><path d="M4.5 12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8"/></g>
+      <text class="sans card-title" x="98" y="332">File Vault</text>
+      <text class="sans card-sub" x="98" y="351">Seal AI models &amp; binaries</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="346" y="300" width="248" height="72" rx="13" fill="#112036" stroke="#224C73" stroke-width="1.15"/>
+      <rect x="358" y="318" width="36" height="36" rx="9" fill="#0D243A"/>
+    <g transform="translate(366.64 326.64) scale(0.7800)" fill="none" stroke="#38BDF8" color="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.5" cy="12" r="3.6"/><path d="M12.1 12h8.4M17.5 12v3M20 12v2.2"/></g>
+      <text class="sans card-title" x="406" y="332">Vault Runtime</text>
+      <text class="sans card-sub" x="406" y="351">Unseals fast in ~13 MiB RAM</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="782" y="300" width="240" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="794" y="318" width="36" height="36" rx="9" fill="#0B2922"/>
+    <g transform="translate(802.64 326.64) scale(0.7800)" fill="none" stroke="#34D399" color="#34D399" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 7.5 4 12l4.5 4.5M15.5 7.5 20 12l-4.5 4.5M13.5 5.5 10.5 18.5"/></g>
+      <text class="sans card-title" x="842" y="332">App SDKs</text>
+      <text class="sans card-sub" x="842" y="351">Rust, Go, C &amp; Node.js</text>
+    </g>
+    <!-- Row 4 Cards -->
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="38" y="392" width="236" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="50" y="410" width="36" height="36" rx="9" fill="#1B2436"/>
+    <g transform="translate(58.64 418.64) scale(0.7800)" fill="none" stroke="#CBD5E1" color="#CBD5E1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M4.5 12h15M4.5 17h15"/><circle cx="9" cy="7" r="2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="12" r="2" fill="currentColor" stroke="none"/><circle cx="10.5" cy="17" r="2" fill="currentColor" stroke="none"/></g>
+      <text class="sans card-title" x="98" y="424">Policy Rules</text>
+      <text class="sans card-sub" x="98" y="443">Mark private logic &amp; fields</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="346" y="392" width="248" height="72" rx="13" fill="#112036" stroke="#224C73" stroke-width="1.15"/>
+      <rect x="358" y="410" width="36" height="36" rx="9" fill="#0D243A"/>
+    <g transform="translate(366.64 418.64) scale(0.7800)" fill="none" stroke="#38BDF8" color="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="6" rx="1.8"/><rect x="3.5" y="13.5" width="17" height="6" rx="1.8"/><circle cx="7.5" cy="7.5" r="0.9" fill="currentColor" stroke="none"/><circle cx="7.5" cy="16.5" r="0.9" fill="currentColor" stroke="none"/></g>
+      <text class="sans card-title" x="406" y="424">Policy Gateway</text>
+      <text class="sans card-sub" x="406" y="443">Run formulas on your server</text>
+    </g>
+    <g filter="url(#vsa-dark-shadow)">
+      <rect x="782" y="392" width="240" height="72" rx="13" fill="#131926" stroke="#232F43" stroke-width="1.05"/>
+      <rect x="794" y="410" width="36" height="36" rx="9" fill="#0B2922"/>
+    <g transform="translate(802.64 418.64) scale(0.7800)" fill="none" stroke="#34D399" color="#34D399" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="M3.5 9.2h17"/><circle cx="6.8" cy="6.9" r="0.7" fill="currentColor" stroke="none"/><circle cx="9.4" cy="6.9" r="0.7" fill="currentColor" stroke="none"/></g>
+      <text class="sans card-title" x="842" y="424">Client App</text>
+      <text class="sans card-sub" x="842" y="443">Receives safe output only</text>
+    </g>
   </g>
 
-  <!-- ==================== BAND 4: SOURCE-CONFIGURED API POLICY BOUNDARY ==================== -->
-  <g id="band-policy">
-    <rect x="36" y="494" width="240" height="68" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <text x="48" y="513"><tspan class="mono node-cmd">definePolicy()</tspan><tspan class="sans node-ttl"> · Policy Spec</tspan></text>
-    <text class="sans line-md" x="48" y="531">enabled: false default · typed params</text>
-    <text class="mono mono-lo" x="48" y="551">vibeslayer-policy-kit/src/index.js</text>
-
-    <circle cx="276" cy="528" r="2.1" fill="#64748B"/>
-    <line x1="278" y1="528" x2="359" y2="528" stroke="#64748B" stroke-width="1.2" marker-end="url(#arr-art)"/>
-    <text class="mono wire-art-lbl" x="319" y="521">Policy</text>
-
-    <rect x="362" y="494" width="248" height="68" rx="4" fill="#0B1522" stroke="#1E4968" stroke-width="1.1"/>
-    <g clip-path="url(#clip-srv-4)"><rect x="362" y="494" width="248" height="2" fill="#38BDF8"/></g>
-    <text x="374" y="513"><tspan class="mono node-cmd">vibeslayer-policy-kit</tspan><tspan class="sans node-ttl"> · Gateway</tspan></text>
-    <text class="sans line-hi" x="374" y="531">server-only · preview · client-sealed</text>
-    <text class="mono mono-dim" x="374" y="551">Node + Web Fetch · CORS · replay guard</text>
-
-    <circle cx="610" cy="528" r="2.1" fill="#38BDF8"/>
-    <line x1="612" y1="528" x2="753" y2="528" stroke="#38BDF8" stroke-width="1.3" marker-end="url(#arr-enc)"/>
-    <rect x="631" y="518" width="104" height="20" rx="3" fill="#05070B" stroke="#1E3A52" stroke-width="0.9"/>
-    <text class="mono wire-enc-lbl" x="683" y="530.8">HMAC + attest</text>
-
-    <rect x="756" y="494" width="248" height="68" rx="4" fill="#0C111B" stroke="#1E293B" stroke-width="1"/>
-    <circle cx="771" cy="509.5" r="3" fill="#10B981"/>
-    <text class="sans node-ttl-sm" x="781" y="513">Redacted API &amp; Edge Clients</text>
-    <text class="sans line-hi" x="768" y="531">Redacted fields · coarse previews</text>
-    <text class="sans line-lo" x="768" y="551">Pairs with ProxySnare &amp; VeilBreak</text>
+  <!-- Ringed Entry Ports (drawn above cards so never sliced) -->
+  <g>
+    <circle cx="346" cy="152" r="3.4" fill="#38BDF8" stroke="#112036" stroke-width="2"/>
+    <circle cx="782" cy="152" r="3.4" fill="#38BDF8" stroke="#131926" stroke-width="2"/>
+    <circle cx="346" cy="244" r="3.4" fill="#38BDF8" stroke="#112036" stroke-width="2"/>
+    <circle cx="782" cy="244" r="3.4" fill="#34D399" stroke="#131926" stroke-width="2"/>
+    <circle cx="346" cy="336" r="3.4" fill="#38BDF8" stroke="#112036" stroke-width="2"/>
+    <circle cx="782" cy="336" r="3.4" fill="#34D399" stroke="#131926" stroke-width="2"/>
+    <circle cx="346" cy="428" r="3.4" fill="#38BDF8" stroke="#112036" stroke-width="2"/>
+    <circle cx="782" cy="428" r="3.4" fill="#38BDF8" stroke="#131926" stroke-width="2"/>
   </g>
 
-  <g id="legend-rail">
-    <line x1="1" y1="582" x2="1039" y2="582" stroke="#151E2C" stroke-width="1"/>
+  <!-- Footer Legend -->
+  <g>
+    <circle cx="32" cy="518" r="3.6" fill="#38BDF8"/>
+    <text class="sans foot-txt" x="44" y="522">Session-scoped keys &amp; API policy</text>
 
-    <line x1="24" y1="601" x2="39" y2="601" stroke="#64748B" stroke-width="1.3" marker-end="url(#arr-art)"/>
-    <text class="mono leg-txt" x="46" y="604">Build / catalog</text>
+    <circle cx="294" cy="518" r="3.6" fill="#34D399"/>
+    <text class="sans foot-txt" x="306" y="522">Isolated streams (raw 3D meshes &amp; formulas stay server-side)</text>
 
-    <line x1="156" y1="601" x2="171" y2="601" stroke="#38BDF8" stroke-width="1.35" marker-end="url(#arr-enc)"/>
-    <text class="mono leg-txt" x="178" y="604">Encrypted wire / lease</text>
-
-    <line x1="328" y1="601" x2="343" y2="601" stroke="#10B981" stroke-width="1.35" marker-end="url(#arr-iso)"/>
-    <text class="mono leg-txt" x="350" y="604">Isolated stream / no raw asset</text>
-
-    <line x1="528" y1="595.25" x2="528" y2="606.75" stroke="#38BDF8" stroke-width="1.2" stroke-dasharray="2.5 2"/>
-    <text class="mono leg-txt" x="536" y="604">No plaintext or master keys cross</text>
-
-    <text class="mono leg-end" x="1016" y="604">Rust · #![forbid(unsafe_code)]</text>
+    <text class="sans foot-end" x="1034" y="522">Pairs with ProxySnare &amp; VeilBreak</text>
   </g>
 </svg>

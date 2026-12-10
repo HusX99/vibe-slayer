@@ -3,6 +3,12 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.2] - 2026-12-10
+
+### Changed
+- Replaced the clipped Mermaid "How it works" diagram in `README.md` with clean, theme-aware (`<picture>` light/dark) vector flowcharts (`assets/vibeslayer-flow-{light,dark}.svg`).
+- Redesigned the architecture diagram (`assets/vibeslayer-arch-{light,dark}.svg`) into a light, plain-English 3-zone trust-boundary diagram with native light and dark themes and accessible SVG `<title>`/`aria-label` metadata.
+
 ## [2.1.1] - 2026-12-10
 
 ### Changed

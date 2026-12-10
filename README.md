@@ -64,16 +64,13 @@ VS=./target/release/vibe-slayer
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A["Your Assets (Web / AI / 3D / API)"] --> B["VibeSlayer CLI & SDKs"]
-    B --> C["Encrypted Web & File Vaults"]
-    B --> D["Server-Side APIs & 3D Streaming"]
-    B --> E["Invisible Leak Watermarks"]
-    C --> F["Authorized Sessions Only"]
-    D --> F
-    E --> G["Leak Tracing"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/vibeslayer-flow-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/vibeslayer-flow-light.svg" />
+    <img src="assets/vibeslayer-flow-light.svg" alt="How VibeSlayer works: assets flow through VibeSlayer into encrypted vaults, server-side shielding, and leak watermarks for safe delivery and leak tracing" width="100%" />
+  </picture>
+</p>
 
 ## Capabilities
 
@@ -101,10 +98,14 @@ flowchart LR
 </table>
 
 <details>
-  <summary><strong>Full architecture diagram &amp; Linux benchmarks</strong></summary>
+  <summary><strong>Architecture overview &amp; Linux benchmarks</strong></summary>
   <br />
   <p align="center">
-    <img src="assets/vibeslayer-arch-dark.svg" alt="VibeSlayer Architecture" width="100%" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/vibeslayer-arch-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/vibeslayer-arch-light.svg" />
+      <img src="assets/vibeslayer-arch-light.svg" alt="VibeSlayer Architecture: Build and Seal, Trusted Server, Trust Boundary, and Client execution" width="100%" />
+    </picture>
   </p>
 
 | Benchmark (`v2.0.0`, Linux `x86_64`, `--cipher chacha20`) | Result | Peak RAM |
