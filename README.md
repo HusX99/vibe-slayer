@@ -18,6 +18,7 @@
 </p>
 
 <p>
+  <a href="https://vibeslayer.temperature0.org">Website</a> &nbsp;&bull;&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;&bull;&nbsp;
   <a href="#how-it-works">How it works</a> &nbsp;&bull;&nbsp;
   <a href="#capabilities">Capabilities</a> &nbsp;&bull;&nbsp;

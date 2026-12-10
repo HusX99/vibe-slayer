@@ -3,7 +3,7 @@
 const crypto = require("node:crypto");
 
 const CONFIG = Object.freeze({
-  VERSION: "2.1.3",
+  VERSION: "2.1.4",
   DEFAULT_ENABLED: false,
   DEFAULT_TTL_MS: 30_000,
   MAX_WATERMARK_LEDGER_ENTRIES: 10_000,

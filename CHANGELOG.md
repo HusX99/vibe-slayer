@@ -3,6 +3,11 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.4] - 2026-12-10
+
+### Changed
+- Added website link (`https://vibeslayer.temperature0.org`) to the `README.md` header navigation.
+
 ## [2.1.3] - 2026-12-10
 
 ### Changed
