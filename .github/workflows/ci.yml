@@ -2,35 +2,49 @@ name: CI
 
 on:
   push:
-    branches: ['**']
-    tags: ['v*']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     name: Linux Polyglot Suite (Ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Install Rust toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain with clippy & wasm32 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust workspace & WASM crate
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: "false"
+          workspaces: |
+            . -> target
+            crates/vs-web-wasm -> target
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.23"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: 1a. Rust workspace clippy (--locked, -D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -42,17 +56,22 @@ jobs:
           cargo test --locked -p vs-server --no-default-features --features web
           cargo test --locked -p vs-server --no-default-features --features 3d
 
-      - name: 1c. Rust workspace unit & integration tests (--locked, --release)
+      - name: 1c. Rust workspace unit & integration tests (--locked --release)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
         run: cargo test --locked --workspace --release
 
       - name: 1d. Pure-Rust WASM vault build (wasm32-unknown-unknown)
         run: |
-          rustup target add wasm32-unknown-unknown
           cargo clippy --locked --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
           cargo test --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml
           cargo build --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown
 
-      - name: 2. Native CLI & C99 SDK build and self-test
+      - name: 2. Native CLI & C99 SDK build and self-test (thin-LTO CI release)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
         run: |
           make -C vibeslayer-native-core all
           ./vibeslayer-native-core/bin/test_c_sdk
@@ -66,189 +85,46 @@ jobs:
       - name: 4. 3-language polyglot wire interop (Rust <-> C99 <-> Go)
         run: node --test vibeslayer-native-core/tests/test_v2_polyglot.js
 
-      - name: 5. vibeslayer-suite tests, strict TypeScript declarations, and pack check
-        working-directory: vibeslayer-suite
+      - name: 5. JS SDK tests, pack hygiene & strict TypeScript declarations
         run: |
-          npm test
-          npm install --no-save typescript @types/node
-          trap 'rm -f .ci_typecheck.mts .ci_dom_typecheck.mts .ci_dom_tsconfig.json' EXIT
-          cat <<'EOF' > .ci_typecheck.mts
-          import {
-            CONFIG,
-            defineSuitePolicy,
-            createLeaseAuthority,
-            webProduct,
-            wasmProduct,
-            spatial3dProduct,
-            nativeProduct,
-            desktopProduct,
-            mobileProduct,
-            dataAiProduct,
-            autoProtect,
-          } from "vibeslayer-suite";
-          import { createBrowserEphemeralSession, unsealVspkClient } from "vibeslayer-suite/web-client";
-          import { unsealToGpuBuffersClient } from "vibeslayer-suite/spatial3d-client";
-          import { instantiateSealedWasmClient } from "vibeslayer-suite/wasm-client";
-          import { packRandomAccessWeights } from "vibeslayer-suite/data-ai";
-          import { unsealSingleChunkBytesClient } from "vibeslayer-suite/data-ai-client";
-          import { scanTarget } from "vibeslayer-suite/auto";
+          set -euo pipefail
+          (cd vibeslayer-suite && npm test && npm pack --dry-run)
+          (cd vibeslayer-policy-kit && npm test && npm pack --dry-run)
+          bash scripts/ci-typecheck.sh
 
-          const policy = defineSuitePolicy({
-            enabled: true,
-            masterKey: "00".repeat(32),
-            signingPrivateKeyPem: "pem",
-            signingPublicKeyPem: "pem",
-            actions: {
-              "web.load": { product: "web", params: { seats: { type: "int", min: 1, max: 100 } } },
-            },
-          });
-          const auth = createLeaseAuthority(policy);
-          const issued = auth.authorizeAndWrapKey({ action: "web.load", params: { seats: 5 }, subject: "u1", assetId: "a1" });
-          const _exp: number = issued.claims.exp;
-          void _exp; void CONFIG; void auth; void webProduct; void wasmProduct; void spatial3dProduct;
-          void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
-          void createBrowserEphemeralSession; void unsealVspkClient; void unsealToGpuBuffersClient;
-          void instantiateSealedWasmClient; void packRandomAccessWeights; void unsealSingleChunkBytesClient; void scanTarget;
-          EOF
-          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
-          cat <<'EOF' > .ci_dom_typecheck.mts
-          import { createBrowserEphemeralSession, unsealVspkClient, verifyGrantEd25519Client } from "./src/client/web-client.js";
-          import { instantiateSealedWasmClient } from "./src/client/wasm-client.js";
-          import { unsealToGpuBuffersClient } from "./src/client/spatial3d-client.js";
-          import { unsealSingleChunkBytesClient } from "./src/client/data-ai-client.js";
-          import type { IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims } from "./src/client/types.js";
-          void createBrowserEphemeralSession; void unsealVspkClient; void verifyGrantEd25519Client;
-          void instantiateSealedWasmClient; void unsealToGpuBuffersClient; void unsealSingleChunkBytesClient;
-          export type _DomChecks = [IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims];
-          EOF
-          cat <<'EOF' > .ci_dom_tsconfig.json
-          {
-            "compilerOptions": {
-              "noEmit": true,
-              "strict": true,
-              "module": "nodenext",
-              "moduleResolution": "nodenext",
-              "target": "es2022",
-              "lib": ["ES2022", "DOM"],
-              "types": []
-            },
-            "files": [".ci_dom_typecheck.mts"]
-          }
-          EOF
-          npx tsc -p .ci_dom_tsconfig.json
-          npm pack --dry-run
-
-      - name: 6. vibeslayer-policy-kit tests, strict TypeScript declarations, and pack check
-        working-directory: vibeslayer-policy-kit
-        run: |
-          npm test
-          npm install --no-save typescript @types/node
-          trap 'rm -f .ci_typecheck.mts' EXIT
-          cat <<'EOF' > .ci_typecheck.mts
-          import {
-            definePolicy,
-            createGateway,
-            createNodeMiddleware,
-            createFetchHandler,
-            createClient,
-            verifyStealthRequest,
-            buildStealthAttestation,
-            buildBoundingBoxPreviewGlb,
-            sealAssetAes256Gcm,
-            unsealAssetAes256Gcm,
-          } from "vibeslayer-policy-kit";
-          const policy = definePolicy({
-            signingSecret: "test-secret-0123456789abcdef0123456789",
-            actions: {
-              ping: {
-                mode: "server-only",
-                allowedOrigins: ["https://app.example.com"],
-                params: { seats: { type: "int", min: 1, max: 1000 } },
-                handler: ({ params }: { params: { seats: number } }) => ({ ok: true, quoteUsd: params.seats * 49 }),
-              },
-            },
-          });
-          const gw = createGateway(policy);
-          const mw = createNodeMiddleware(gw, { prefix: "/v1/action/" });
-          const fh = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: (req) => req.headers.get("x-real-ip") });
-          const fhNull = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: null });
-          const cli = createClient({ baseUrl: "https://app.example.com" });
-          const att = buildStealthAttestation({ mode: "strict", actionName: "ping", origin: "https://app.example.com" });
-          const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att });
-          void mw; void fh; void fhNull; void cli; void sv; void buildBoundingBoxPreviewGlb; void sealAssetAes256Gcm; void unsealAssetAes256Gcm;
-          EOF
-          npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
-          npm pack --dry-run
-
-      - name: 7. VibeSlayer AI Skill deterministic self-tests (advisor + audit-ux + CLI parity)
+      - name: 6. VibeSlayer AI Skill deterministic self-tests (advisor + audit-ux + CLI parity)
         run: node skills/vibe-slayer/scripts/self-test.js
 
-  debian-13-check:
-    name: Debian 13 (GCC 14 / glibc 2.41 / Node / CLI)
-    runs-on: ubuntu-latest
-    container:
-      image: debian:13-slim
-    steps:
-      - uses: actions/checkout@v4
+      - name: 7. Verify Node.js 20 LTS compatibility (JS SDKs & Skill)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
 
-      - name: Install Debian 13 C99, Node.js & Rust toolchains
-        shell: bash
+      - name: 7b. Run JS SDK & Skill suites under Node.js 20 LTS
         run: |
           set -euo pipefail
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            build-essential ca-certificates curl nodejs npm
-          gcc --version | sed -n '1p'
-          ldd --version | sed -n '1p'
-          node --version
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Build & self-test Rust vs-ffi C ABI library under Debian 13 GCC 14
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p vibeslayer-native-core/bin
-          cargo build --locked --release -p vs-ffi
-          cp target/release/libvibeslayer.so vibeslayer-native-core/bin/libvibeslayer.so
-          cp target/release/libvibeslayer.a vibeslayer-native-core/bin/libvibeslayer.a
-          gcc -O3 -std=c99 -fPIE -pie -fstack-protector-strong \
-            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
-            -Wl,-z,relro,-z,now -Wall -Wextra -Werror \
-            vibeslayer-native-core/sdk_c/test_c_sdk.c \
-            -Lvibeslayer-native-core/bin -lvibeslayer -Wl,-rpath,'$ORIGIN' \
-            -o vibeslayer-native-core/bin/test_c_sdk
-          ./vibeslayer-native-core/bin/test_c_sdk
-
-      - name: Run Node.js SDK suites under Debian 13 Node.js
-        shell: bash
-        run: |
-          set -euo pipefail
+          node -v
           (cd vibeslayer-suite && npm test)
           (cd vibeslayer-policy-kit && npm test)
-
-      - name: Build & smoke-test Rust CLI on Debian 13
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --bin vibe-slayer
-          ./target/debug/vibe-slayer --version
-          (cd /tmp && "$GITHUB_WORKSPACE/target/debug/vibe-slayer" demo)
+          node skills/vibe-slayer/scripts/self-test.js
 
   windows-check:
-    name: Windows MSVC (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-2022]
+    name: Windows MSVC (windows-2025)
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: "false"
 
       - name: Rust clippy & workspace tests (MSVC)
         shell: pwsh
@@ -263,9 +139,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --locked --bin vibe-slayer
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked -p vs-ffi
+          cargo build --locked -p vibeslayer-core -p vs-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\debug\vibe-slayer.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -294,25 +168,35 @@ jobs:
     name: macOS ARM64 (macos-15)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - name: Rust workspace check & clippy
-        run: |
-          set -euo pipefail
-          cargo check --locked --workspace --all-targets
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: "false"
 
-      - name: Build & self-test Rust vs-ffi dylib (arm64)
+      - name: Rust clippy, full workspace tests & CLI smoke test (macOS ARM64)
         run: |
           set -euo pipefail
-          cargo build --locked --release -p vs-ffi
+          ulimit -n 4096
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo build --locked -p vibeslayer-core -p vs-ffi
+          ./target/debug/vibe-slayer --version
+          (cd /tmp && "$GITHUB_WORKSPACE/target/debug/vibe-slayer" demo)
+
+      - name: Self-test Rust vs-ffi dylib via C99 SDK (macOS ARM64)
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dist-lib"
-          cp target/release/libvibeslayer.dylib "$RUNNER_TEMP/dist-lib/libvibeslayer.dylib"
+          cp target/debug/libvibeslayer.dylib "$RUNNER_TEMP/dist-lib/libvibeslayer.dylib"
           clang -arch arm64 -O3 -std=c99 -fstack-protector-strong \
             -Wall -Wextra -Werror \
             vibeslayer-native-core/sdk_c/test_c_sdk.c \

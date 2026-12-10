@@ -42,3 +42,14 @@ regexTarget = "line"
 regexes = [
     '''\("(?:RSA_|EC_)?PRIVATE_KEY_PEM",\s*"HIGH",\s*"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----"\)''',
 ]
+
+[[allowlists]]
+description = "Historical v1.0.0-beta.3 initial commit synthetic test vectors (NIST SP 800-38D & removed Python test fixtures)"
+condition = "AND"
+commits = [
+    "867fa8614eabab5e1bb16df9e0c68a9c93e442c0",
+]
+paths = [
+    '''^vibeslayer-native-core/tests/''',
+    '''^vibeslayer-native-core/rust_core/src/web_runtime\.rs$''',
+]

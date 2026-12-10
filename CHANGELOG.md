@@ -3,6 +3,13 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.5] - 2026-12-10
+
+### Changed
+- Eliminated CI/CD duplication and bottlenecks between GitHub Actions and CircleCI: GitHub Actions owns cross-platform Linux, Windows (`windows-2025`), and macOS ARM64 (`macos-15`) test suites with `Swatinem/rust-cache`, `concurrency` guards, and shared `scripts/ci-typecheck.sh`, while CircleCI runs parallel Docker-executor static musl packaging (`rust:1-alpine3.22`) and baseline glibc `vs-ffi` builds (`rust:1-slim-bookworm`) with `rustc`-keyed caches and 5-distro verification.
+- Upgraded `macos-check` to execute the full Rust workspace test suite (`cargo test --locked --workspace` with `ulimit -n 4096`), CLI smoke tests, and `vs-ffi` C99 dylib verification on Apple Silicon.
+- Hardened release and security workflows: added 5-second `preflight` SemVer lockstep guard, gated `publish-oci` on `release`, added prerelease guards on stable registry jobs, pinned 100% of GitHub Actions to commit SHAs, switched `security.yml` to a single-pass Trivy FS SARIF CRITICAL gate (`vuln,secret,misconfig`) and full-history Gitleaks fallback, pinned Arch AUR Ed25519 host key, and replaced transitive WinGet publishing with SHA-256-verified Komac v2.17.2.
+
 ## [2.1.4] - 2026-12-10
 
 ### Changed

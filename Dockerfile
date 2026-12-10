@@ -1,14 +1,11 @@
 # syntax=docker/dockerfile:1
 
-FROM alpine:3.21 AS builder
+FROM rust:1-alpine3.21 AS builder
 
 ARG TARGETARCH
 
-RUN apk add --no-cache musl-dev gcc build-base curl ca-certificates && \
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-      sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+RUN apk add --no-cache file
 
-ENV PATH="/root/.cargo/bin:${PATH}"
 ENV RUSTFLAGS="-C target-feature=+crt-static"
 
 WORKDIR /src
@@ -25,18 +22,20 @@ RUN set -eux; \
       *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
     esac; \
     cargo build --locked --release --target "${RUST_TARGET}" --bin vibe-slayer; \
-    install -Dm755 "target/${RUST_TARGET}/release/vibe-slayer" /out/vibe-slayer; \
+    bin="target/${RUST_TARGET}/release/vibe-slayer"; \
+    file "${bin}" | grep -Eq 'static(ally|-pie)? linked'; \
+    install -Dm755 "${bin}" /out/vibe-slayer; \
     /out/vibe-slayer --version
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-ARG VERSION="2.1.4"
+ARG VERSION="2.1.5"
 ARG REVISION=""
 ARG CREATED=""
 
 LABEL org.opencontainers.image.title="vibe-slayer" \
-      org.opencontainers.image.description="Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing" \
-      org.opencontainers.image.url="https://github.com/HusX99/vibe-slayer" \
+      org.opencontainers.image.description="Runtime protection for web apps, AI models, 3D assets, APIs, and binaries" \
+      org.opencontainers.image.url="https://vibeslayer.temperature0.org" \
       org.opencontainers.image.source="https://github.com/HusX99/vibe-slayer" \
       org.opencontainers.image.documentation="https://github.com/HusX99/vibe-slayer#readme" \
       org.opencontainers.image.vendor="HusX99" \

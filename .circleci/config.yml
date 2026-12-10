@@ -1,162 +1,64 @@
-# CircleCI v2.1 configuration — Hybrid Multi-Distro Build, Packaging & Docker Smoke Matrix
+# CircleCI v2.1 configuration — Static musl & Baseline glibc Packaging + 5-Distro Smoke Matrix
+# Complementary to GitHub Actions (zero overlap with GHA Ubuntu/Windows/macOS test suites).
 version: 2.1
 
 jobs:
-  build-and-verify:
-    machine:
-      image: ubuntu-2404:current
+  build-musl-packages:
+    docker:
+      - image: rust:1-alpine3.22
     resource_class: large
+    environment:
+      CARGO_HOME: /tmp/vs-musl-cargo
+      CARGO_TARGET_DIR: /tmp/vs-musl-target
+      CARGO_INCREMENTAL: "0"
     steps:
-      - checkout
-
       - run:
-          name: Configure Rust stable, Node.js 22, Go, GCC & packaging tools
+          name: Install Alpine checkout & packaging tools and record rustc version
+          shell: /bin/sh -eu
           command: |
-            set -euo pipefail
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends build-essential pkg-config gettext-base file
-            if ! command -v rustup >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-            fi
-            export PATH="$HOME/.cargo/bin:$PATH"
-            rustup toolchain install stable --profile minimal --component clippy,rustfmt
-            rustup default stable
-            export NVM_DIR="/opt/circleci/.nvm"
-            [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-            nvm install 22
-            nvm alias default 22
-            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
-            echo 'export NVM_DIR="/opt/circleci/.nvm"' >> "$BASH_ENV"
-            echo '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"' >> "$BASH_ENV"
+            apk add --no-cache git openssh-client tar gzip gettext-envsubst file curl
+            rustc -Vv > /tmp/rustc-version.txt
+            cat /tmp/rustc-version.txt
+
+      - checkout
 
       - restore_cache:
           keys:
-            - vibeslayer-cargo-v2-{{ checksum "Cargo.lock" }}
-            - vibeslayer-cargo-v2-
+            - vibeslayer-musl-reg-v4-{{ checksum "Cargo.lock" }}
+            - vibeslayer-musl-reg-v4-
+
+      - restore_cache:
+          keys:
+            - vibeslayer-musl-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-{{ checksum "Cargo.lock" }}
+            - vibeslayer-musl-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-
 
       - run:
-          name: 1. Verify Rust Workspace & WASM Vault (Clippy -D warnings, feature splits & release tests)
+          name: Build static x86_64 musl CLI & package .deb / .rpm / .apk (nFPM v2.49.0)
+          shell: /bin/sh -eu
           command: |
-            set -euo pipefail
-            cargo clippy --locked --workspace --all-targets -- -D warnings
-            cargo check --locked -p vs-server --no-default-features --features web
-            cargo check --locked -p vs-server --no-default-features --features 3d
-            cargo test --locked --workspace --release
-            rustup target add wasm32-unknown-unknown
-            cargo clippy --locked --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-            cargo test --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml
-            cargo build --locked --release --manifest-path crates/vs-web-wasm/Cargo.toml --target wasm32-unknown-unknown
+            ARTIFACTS_DIR="/tmp/vs-ws/musl"
+            mkdir -p "$ARTIFACTS_DIR" "$CARGO_HOME" "$CARGO_TARGET_DIR"
 
-      - run:
-          name: 2. Verify Hardened C99 SDK & Shared Library
-          command: |
-            set -euo pipefail
-            rm -rf vibeslayer-native-core/bin
-            make -C vibeslayer-native-core all
-            ./vibeslayer-native-core/bin/test_c_sdk
+            RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --locked --release --target x86_64-unknown-linux-musl --bin vibe-slayer
 
-      - run:
-          name: 3. Verify Go SDK (go vet + go test)
-          command: |
-            set -euo pipefail
-            cd vibeslayer-native-core/sdk_go
-            go vet ./...
-            go test -v ./...
-
-      - run:
-          name: 4. Verify 3-Language Polyglot Interop (Rust + C99 + Go)
-          command: node --test vibeslayer-native-core/tests/test_v2_polyglot.js
-
-      - run:
-          name: 5. Verify Node/TypeScript SDKs (vibeslayer-suite & vibeslayer-policy-kit)
-          command: |
-            set -euo pipefail
-            npm install --no-save typescript @types/node
-            for pkg in vibeslayer-suite vibeslayer-policy-kit; do
-              (
-                cd "$pkg"
-                npm test
-                npm pack --dry-run
-              )
-            done
-            ./node_modules/.bin/tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target ES2022 --types node vibeslayer-suite/src/index.d.ts vibeslayer-policy-kit/src/index.d.ts
-            printf '%s\n' '{"compilerOptions":{"strict":true,"noEmit":true,"module":"ESNext","moduleResolution":"Bundler","target":"ES2022","lib":["ES2022","DOM"],"types":[]},"files":["vibeslayer-suite/src/client/web-client.d.ts","vibeslayer-suite/src/client/wasm-client.d.ts"]}' > .tsconfig.dom.json
-            ./node_modules/.bin/tsc -p .tsconfig.dom.json
-            rm -f .tsconfig.dom.json
-
-      - run:
-          name: 5b. Verify VibeSlayer AI Skill deterministic self-tests
-          command: node skills/vibe-slayer/scripts/self-test.js
-
-      - run:
-          name: 6. Build Static x86_64 musl CLI (Alpine 3.21), Baseline libvibeslayer.so (Debian 12) & Native Packages (nFPM v2.49.0)
-          command: |
-            set -euo pipefail
-            ARTIFACTS_DIR="/tmp/vibe-slayer-artifacts"
-            MUSL_TARGET_DIR="/tmp/vs-musl-target"
-            ALPINE_CARGO_HOME="/tmp/vs-alpine-cargo"
-            mkdir -p "$ARTIFACTS_DIR" "$MUSL_TARGET_DIR" "$ALPINE_CARGO_HOME"
-
-            # Build statically linked x86_64-unknown-linux-musl CLI inside Alpine 3.21
-            docker run --rm \
-              -v "$PWD:/work:ro" \
-              -v "$MUSL_TARGET_DIR:/target" \
-              -v "$ALPINE_CARGO_HOME:/cargo-home" \
-              -w /work \
-              -e CARGO_TARGET_DIR=/target \
-              -e CARGO_HOME=/cargo-home \
-              -e RUSTUP_HOME=/cargo-home/rustup \
-              -e RUSTFLAGS="-C target-feature=+crt-static" \
-              alpine:3.21 sh -euxc '
-                apk add --no-cache musl-dev gcc build-base curl ca-certificates
-                if [ ! -x /cargo-home/bin/cargo ]; then
-                  curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-                fi
-                export PATH="/cargo-home/bin:$PATH"
-                cargo build --locked --release --target x86_64-unknown-linux-musl --bin vibe-slayer
-              '
-
-            MUSL_BIN="$MUSL_TARGET_DIR/x86_64-unknown-linux-musl/release/vibe-slayer"
+            MUSL_BIN="${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/vibe-slayer"
             FILE_OUT="$(file "$MUSL_BIN")"
             echo "$FILE_OUT"
-            echo "$FILE_OUT" | grep -Eq 'static(-pie)? linked'
+            echo "$FILE_OUT" | grep -Eq 'static(ally|-pie)? linked'
+
             cp "$MUSL_BIN" "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl"
             chmod 0755 "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl"
             "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl" --version
             (cd /tmp && "$ARTIFACTS_DIR/vibe-slayer-linux-x86_64-musl" demo)
 
-            # Build baseline glibc 2.36 Rust vs-ffi libvibeslayer.so inside Debian 12 for portable C99/Go FFI
-            DEB12_TARGET_DIR="/tmp/vs-deb12-target"
-            DEB12_CARGO_HOME="/tmp/vs-deb12-cargo"
-            mkdir -p "$DEB12_TARGET_DIR" "$DEB12_CARGO_HOME"
-            docker run --rm \
-              -v "$PWD:/work:ro" \
-              -v "$ARTIFACTS_DIR:/out" \
-              -v "$DEB12_TARGET_DIR:/target" \
-              -v "$DEB12_CARGO_HOME:/cargo-home" \
-              -w /work \
-              -e CARGO_TARGET_DIR=/target \
-              -e CARGO_HOME=/cargo-home \
-              -e RUSTUP_HOME=/cargo-home/rustup \
-              debian:12-slim sh -euxc '
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev curl ca-certificates
-                if [ ! -x /cargo-home/bin/cargo ]; then
-                  curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-                fi
-                export PATH="/cargo-home/bin:$PATH"
-                cargo build --locked --release -p vs-ffi
-                cp /target/release/libvibeslayer.so /out/libvibeslayer.so
-              '
-            cp vibeslayer-native-core/sdk_c/vibeslayer.h "$ARTIFACTS_DIR/vibeslayer.h"
-
-            # Package .deb, .rpm, and .apk via pinned, SHA-256-verified nFPM v2.49.0
             NFPM_URL="https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz"
             NFPM_SHA256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
             curl -fsSL "$NFPM_URL" -o /tmp/nfpm.tar.gz
             echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
             tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
             /tmp/nfpm --version
+
             VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
             APK_VERSION="$(printf '%s' "$VERSION" | sed 's/-\([a-zA-Z]*\)\.\([0-9]\)/-\1\2/')"
             export VERSION
@@ -169,25 +71,113 @@ jobs:
             VERSION="$APK_VERSION" envsubst < packaging/nfpm.yaml > /tmp/nfpm.apk.rendered.yaml
             /tmp/nfpm package --config /tmp/nfpm.apk.rendered.yaml --packager apk --target "$ARTIFACTS_DIR/"
 
-            sudo chown -R "$(id -u):$(id -g)" "$ARTIFACTS_DIR"
-            (cd "$ARTIFACTS_DIR" && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+            (cd "$ARTIFACTS_DIR" && sha256sum * > SHA256SUMS.musl.txt && sha256sum -c SHA256SUMS.musl.txt)
             ls -lh "$ARTIFACTS_DIR"
 
+            # Prune final binaries & workspace crate outputs before caching third-party deps
+            rm -rf \
+              "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/vibe-slayer" \
+              "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/vibe-slayer.d" \
+              "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/deps/vibe_slayer"* \
+              "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/deps/libvibeslayer"* \
+              "${CARGO_TARGET_DIR}/x86_64-unknown-linux-musl/release/deps/libvs_"*
+
       - save_cache:
-          key: vibeslayer-cargo-v2-{{ checksum "Cargo.lock" }}
+          key: vibeslayer-musl-reg-v4-{{ checksum "Cargo.lock" }}
           paths:
-            - ~/.cargo/registry
-            - ~/.cargo/git
-            - target
+            - /tmp/vs-musl-cargo/registry/index
+            - /tmp/vs-musl-cargo/registry/cache
+
+      - save_cache:
+          key: vibeslayer-musl-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-{{ checksum "Cargo.lock" }}
+          paths:
+            - /tmp/vs-musl-target
 
       - persist_to_workspace:
-          root: /tmp/vibe-slayer-artifacts
+          root: /tmp/vs-ws
           paths:
-            - "."
+            - musl
 
       - store_artifacts:
-          path: /tmp/vibe-slayer-artifacts
-          destination: vibe-slayer-release
+          path: /tmp/vs-ws/musl
+          destination: vibe-slayer-musl-packages
+
+  build-glibc-ffi:
+    docker:
+      - image: rust:1-slim-bookworm
+    resource_class: medium
+    environment:
+      CARGO_HOME: /tmp/vs-deb12-cargo
+      CARGO_TARGET_DIR: /tmp/vs-deb12-target
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - run:
+          name: Install Debian 12 checkout prerequisites and record rustc version
+          command: |
+            set -euo pipefail
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git openssh-client
+            rustc -Vv > /tmp/rustc-version.txt
+            cat /tmp/rustc-version.txt
+
+      - checkout
+
+      - restore_cache:
+          keys:
+            - vibeslayer-deb12-reg-v4-{{ checksum "Cargo.lock" }}
+            - vibeslayer-deb12-reg-v4-
+
+      - restore_cache:
+          keys:
+            - vibeslayer-deb12-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-{{ checksum "Cargo.lock" }}
+            - vibeslayer-deb12-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-
+
+      - run:
+          name: Build & self-test baseline glibc 2.36 libvibeslayer.so (vs-ffi)
+          command: |
+            set -euo pipefail
+            ARTIFACTS_DIR="/tmp/vs-ws/ffi"
+            mkdir -p "$ARTIFACTS_DIR" "$CARGO_HOME" "$CARGO_TARGET_DIR"
+
+            cargo build --locked --release -p vs-ffi
+            cp "${CARGO_TARGET_DIR}/release/libvibeslayer.so" "$ARTIFACTS_DIR/libvibeslayer.so"
+            cp vibeslayer-native-core/sdk_c/vibeslayer.h "$ARTIFACTS_DIR/vibeslayer.h"
+            cp vibeslayer-native-core/sdk_c/test_c_sdk.c "$ARTIFACTS_DIR/test_c_sdk.c"
+            objdump -T "$ARTIFACTS_DIR/libvibeslayer.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 10 || true
+
+            gcc -O3 -std=c99 -fPIE -pie -fstack-protector-strong \
+              -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
+              -Wl,-z,relro,-z,now -Wall -Wextra -Werror \
+              "$ARTIFACTS_DIR/test_c_sdk.c" \
+              -I"$ARTIFACTS_DIR" -L"$ARTIFACTS_DIR" -lvibeslayer -Wl,-rpath,"$ARTIFACTS_DIR" \
+              -o /tmp/test_c_sdk
+            /tmp/test_c_sdk
+
+            # Prune workspace crate outputs before caching third-party deps
+            rm -rf \
+              "${CARGO_TARGET_DIR}/release/libvibeslayer"* \
+              "${CARGO_TARGET_DIR}/release/deps/libvibeslayer"* \
+              "${CARGO_TARGET_DIR}/release/deps/libvs_"*
+
+      - save_cache:
+          key: vibeslayer-deb12-reg-v4-{{ checksum "Cargo.lock" }}
+          paths:
+            - /tmp/vs-deb12-cargo/registry/index
+            - /tmp/vs-deb12-cargo/registry/cache
+
+      - save_cache:
+          key: vibeslayer-deb12-target-v4-{{ checksum "/tmp/rustc-version.txt" }}-{{ checksum "Cargo.lock" }}
+          paths:
+            - /tmp/vs-deb12-target
+
+      - persist_to_workspace:
+          root: /tmp/vs-ws
+          paths:
+            - ffi
+
+      - store_artifacts:
+          path: /tmp/vs-ws/ffi
+          destination: vibe-slayer-glibc-ffi
 
   verify-debian-13:
     docker:
@@ -195,38 +185,31 @@ jobs:
     resource_class: small
     steps:
       - run:
-          name: Install workspace prerequisites (ca-certificates, tar, gzip)
+          name: Install workspace prerequisites & GCC 14
           command: |
             set -eu
-            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tar gzip
-      - attach_workspace:
-          at: /tmp/vibe-slayer-artifacts
-      - run:
-          name: Install .deb on Debian 13 & verify CLI + GCC 14 C99 FFI
-          command: |
-            set -eu
-            cd /tmp/vibe-slayer-artifacts
             apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ./vibe-slayer_*.deb gcc libc6-dev
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates tar gzip gcc libc6-dev
+      - attach_workspace:
+          at: /tmp/vs-ws
+      - run:
+          name: Install .deb on Debian 13 & verify CLI + full hardened GCC 14 C99 FFI suite
+          command: |
+            set -eu
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /tmp/vs-ws/musl/vibe-slayer_*.deb
             vibe-slayer --version
             (cd /tmp && vibe-slayer demo)
             test -f /usr/include/vibeslayer.h
+            cmp -s /usr/include/vibeslayer.h /tmp/vs-ws/ffi/vibeslayer.h
+            cp /tmp/vs-ws/ffi/test_c_sdk.c /tmp/test_c_sdk.c
             gcc --version | head -n 1
-            printf '%s\n' \
-              '#include <stdio.h>' \
-              '#include <vibeslayer.h>' \
-              'int main(void) {' \
-              '    uint8_t key[32] = {0};' \
-              '    uint8_t out[16] = {0};' \
-              '    int rc = vs_unseal_vspk3(key, "d", "a", "c", (const uint8_t *)"bad", 3, out, sizeof(out));' \
-              '    if (rc != VS_ERR_AUTH) return 1;' \
-              '    printf("debian13-c99-ffi-ok: VS_ERR_AUTH=%d\n", rc);' \
-              '    return 0;' \
-              '}' > /tmp/check_ffi.c
-            gcc -std=c99 -Wall -Wextra -Werror /tmp/check_ffi.c \
-              -L/tmp/vibe-slayer-artifacts -lvibeslayer \
-              -Wl,-rpath,/tmp/vibe-slayer-artifacts -o /tmp/check_ffi
-            /tmp/check_ffi
+            gcc -O3 -std=c99 -fPIE -pie -fstack-protector-strong \
+              -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fcf-protection=full \
+              -Wl,-z,relro,-z,now -Wall -Wextra -Werror \
+              /tmp/test_c_sdk.c \
+              -L/tmp/vs-ws/ffi -lvibeslayer \
+              -Wl,-rpath,/tmp/vs-ws/ffi -o /tmp/test_c_sdk
+            /tmp/test_c_sdk
 
   verify-ubuntu-2404:
     docker:
@@ -237,16 +220,15 @@ jobs:
           name: Install workspace prerequisites (ca-certificates, tar, gzip)
           command: |
             set -eu
-            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tar gzip
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates tar gzip
       - attach_workspace:
-          at: /tmp/vibe-slayer-artifacts
+          at: /tmp/vs-ws
       - run:
           name: Install .deb on Ubuntu 24.04 & verify CLI
           command: |
             set -eu
-            cd /tmp/vibe-slayer-artifacts
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ./vibe-slayer_*.deb
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /tmp/vs-ws/musl/vibe-slayer_*.deb
             vibe-slayer --version
             (cd /tmp && vibe-slayer demo)
 
@@ -261,13 +243,12 @@ jobs:
             set -eu
             dnf install -y tar gzip ca-certificates
       - attach_workspace:
-          at: /tmp/vibe-slayer-artifacts
+          at: /tmp/vs-ws
       - run:
           name: Install .rpm on Fedora 42 & verify CLI
           command: |
             set -eu
-            cd /tmp/vibe-slayer-artifacts
-            dnf install -y --disablerepo='*' ./vibe-slayer-*.rpm
+            dnf install -y --disablerepo='*' /tmp/vs-ws/musl/vibe-slayer-*.rpm
             vibe-slayer --version
             (cd /tmp && vibe-slayer demo)
 
@@ -282,13 +263,12 @@ jobs:
             set -eu
             dnf install -y tar gzip ca-certificates
       - attach_workspace:
-          at: /tmp/vibe-slayer-artifacts
+          at: /tmp/vs-ws
       - run:
           name: Install .rpm on Rocky Linux 9 & verify CLI
           command: |
             set -eu
-            cd /tmp/vibe-slayer-artifacts
-            dnf install -y --disablerepo='*' ./vibe-slayer-*.rpm
+            dnf install -y --disablerepo='*' /tmp/vs-ws/musl/vibe-slayer-*.rpm
             vibe-slayer --version
             (cd /tmp && vibe-slayer demo)
 
@@ -303,13 +283,12 @@ jobs:
           command: |
             apk add --no-cache ca-certificates tar gzip
       - attach_workspace:
-          at: /tmp/vibe-slayer-artifacts
+          at: /tmp/vs-ws
       - run:
           name: Install .apk on Alpine 3.21 & verify static musl execution
           shell: /bin/sh -eu
           command: |
-            cd /tmp/vibe-slayer-artifacts
-            apk add --no-cache --allow-untrusted ./vibe-slayer_*_x86_64.apk
+            apk add --no-cache --allow-untrusted /tmp/vs-ws/musl/vibe-slayer_*_x86_64.apk
             PKG_VER="$(apk info -e -v vibe-slayer | sed 's/^vibe-slayer-//; s/-r[0-9]*$//')"
             echo "Installed APK pkgver: $PKG_VER"
             apk version -c "$PKG_VER"
@@ -328,19 +307,21 @@ jobs:
 workflows:
   ci:
     jobs:
-      - build-and-verify
+      - build-musl-packages
+      - build-glibc-ffi
       - verify-debian-13:
           requires:
-            - build-and-verify
+            - build-musl-packages
+            - build-glibc-ffi
       - verify-ubuntu-2404:
           requires:
-            - build-and-verify
+            - build-musl-packages
       - verify-fedora-42:
           requires:
-            - build-and-verify
+            - build-musl-packages
       - verify-rocky-9:
           requires:
-            - build-and-verify
+            - build-musl-packages
       - verify-alpine-321:
           requires:
-            - build-and-verify
+            - build-musl-packages

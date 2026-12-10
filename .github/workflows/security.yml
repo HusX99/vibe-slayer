@@ -23,13 +23,16 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Generate Trivy FS SARIF report
-        uses: aquasecurity/trivy-action@v0.36.0
+      - name: Run single-pass Trivy FS scan (vuln, secret, misconfig -> SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
           format: 'sarif'
           output: 'trivy-results.sarif'
           ignore-unfixed: true
@@ -38,21 +41,53 @@ jobs:
 
       - name: Upload Trivy SARIF to GitHub Code Scanning
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-fs'
 
-      - name: Enforce Trivy FS CRITICAL gate
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          format: 'table'
-          exit-code: '1'
-          severity: 'CRITICAL'
-          ignore-unfixed: true
-          hide-progress: true
+      - name: Enforce CRITICAL gate from single-pass SARIF
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const sarif = JSON.parse(fs.readFileSync("trivy-results.sarif", "utf8"));
+            if (!Array.isArray(sarif.runs) || sarif.runs.length === 0) {
+              console.error("ERROR: Trivy SARIF report contains no runs (failing closed).");
+              process.exit(1);
+            }
+            const critMsgRe = /(?:^|\r?\n)Severity:[ \t]*CRITICAL\b/i;
+            const critical = [];
+            for (const run of sarif.runs) {
+              const rules = new Map();
+              for (const r of run?.tool?.driver?.rules || []) {
+                if (r && typeof r.id === "string") rules.set(r.id, r);
+              }
+              for (const res of run?.results || []) {
+                const rid = String(res?.ruleId || "");
+                const msg = String(res?.message?.text || "");
+                const ruleProps = rules.get(rid)?.properties || {};
+                const resProps = res?.properties || {};
+                const tags = [
+                  ...(Array.isArray(ruleProps.tags) ? ruleProps.tags : []),
+                  ...(Array.isArray(resProps.tags) ? resProps.tags : []),
+                ].map((t) => String(t).toUpperCase());
+                const sevLabel = String(resProps.severity || ruleProps.severity || "").toUpperCase();
+                const score = resProps["security-severity"] ?? ruleProps["security-severity"] ?? "n/a";
+                if (tags.includes("CRITICAL") || sevLabel === "CRITICAL" || critMsgRe.test(msg)) {
+                  const firstLine = (msg.split(/\r?\n/)[0] || "(no message)").trim();
+                  critical.push(`${rid} (cvss=${score}): ${firstLine}`);
+                }
+              }
+            }
+            if (critical.length > 0) {
+              console.error("ERROR: Trivy found CRITICAL issue(s):");
+              for (const item of critical) console.error(`  - ${item}`);
+              process.exit(1);
+            }
+            console.log("Trivy single-pass CRITICAL gate passed (0 CRITICAL findings).");
+          '
 
   gitleaks:
     name: Gitleaks Secret Scan (v8.30.1)
@@ -60,9 +95,18 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install verified Gitleaks v8.30.1 and scan repository
+      - name: Install verified Gitleaks v8.30.1 and scan working tree + git history
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -72,8 +116,20 @@ jobs:
           curl -fsSL "$GITLEAKS_URL" -o "$RUNNER_TEMP/gitleaks/gitleaks.tar.gz"
           echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks" gitleaks
-          "$RUNNER_TEMP/gitleaks/gitleaks" version
-          "$RUNNER_TEMP/gitleaks/gitleaks" dir . --no-banner --redact
+          GL="$RUNNER_TEMP/gitleaks/gitleaks"
+          "$GL" version
+          "$GL" dir . --no-banner --redact
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ] \
+             && git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null \
+             && git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
+            "$GL" git . --log-opts="--diff-merges=separate ${PR_BASE}..${PR_HEAD}" --no-banner --redact
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] \
+               && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            "$GL" git . --log-opts="--diff-merges=separate ${PUSH_BEFORE}..${HEAD_SHA}" --no-banner --redact
+          else
+            "$GL" git . --log-opts="--full-history --all --diff-filter=tuxdb --diff-merges=separate" --no-banner --redact
+          fi
 
   rust-supply-chain:
     name: Rust, Node.js & Go Supply-Chain Audit
@@ -81,43 +137,27 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Run cargo-deny (advisories, bans, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Run cargo-deny on workspace (advisories, bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
           command-arguments: advisories bans licenses sources
 
       - name: Run cargo-deny on standalone vs-web-wasm crate
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           manifest-path: crates/vs-web-wasm/Cargo.toml
           command: check
           command-arguments: advisories bans licenses sources
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run cargo-audit (v0.23.0)
-        shell: bash
-        run: |
-          set -euo pipefail
-          AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
-          AUDIT_SHA256="4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
-          mkdir -p "$RUNNER_TEMP/cargo-audit"
-          curl -fsSL "$AUDIT_URL" -o "$RUNNER_TEMP/cargo-audit/cargo-audit.tgz"
-          echo "${AUDIT_SHA256}  ${RUNNER_TEMP}/cargo-audit/cargo-audit.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/cargo-audit/cargo-audit.tgz" -C "$RUNNER_TEMP/cargo-audit" --strip-components=1
-          export PATH="$RUNNER_TEMP/cargo-audit:$PATH"
-          cargo audit --version
-          cargo audit
-          cargo audit -f crates/vs-web-wasm/Cargo.lock
-
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Run npm audit (--omit=dev) on JS SDK packages
         shell: bash
@@ -142,19 +182,22 @@ jobs:
             )
           done
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.23"
-
-      - name: Build Rust vs-ffi for Go cgo vet
+      - name: Verify Go SDK maintains zero external module dependencies
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p vibeslayer-native-core/bin
-          cargo build --locked --release -p vs-ffi
-          cp target/release/libvibeslayer.a target/release/libvibeslayer.so vibeslayer-native-core/bin/
-
-      - name: Run go vet on Go SDK
-        working-directory: vibeslayer-native-core/sdk_go
-        run: go vet ./...
+          GO_MOD="vibeslayer-native-core/sdk_go/go.mod"
+          if [ ! -r "$GO_MOD" ]; then
+            echo "ERROR: Required Go manifest is missing or unreadable: ${GO_MOD}" >&2
+            exit 1
+          fi
+          rc=0
+          grep -Eq '^[[:space:]]*require\b' "$GO_MOD" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "ERROR: External Go dependencies detected in ${GO_MOD}; add govulncheck to security.yml." >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "ERROR: Failed to inspect ${GO_MOD} (grep exit status ${rc})." >&2
+            exit 1
+          fi
+          echo "Verified zero external dependencies in ${GO_MOD}."
