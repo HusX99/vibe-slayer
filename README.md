@@ -78,7 +78,8 @@ openssl rand -hex 32 > auth.key  && chmod 600 auth.key
 "$VS_BIN" vault unseal ./weights.vsp3 -o ./weights.restored \
   --key-file ./vault.key --asset-id llama-7b
 
-# 2) Pack & serve an authenticated .vsweb v2 web app bundle (fail-closed ECDH P-256 leases)
+# 2) Audit silent UX/contrast, then pack & serve an authenticated .vsweb v2 web app bundle
+"$VS_BIN" audit-ux ./dist --strict --json
 "$VS_BIN" website ./dist --out ./site.vsweb --site-id my-app --key-out ./site.key
 "$VS_BIN" serve ./site.vsweb --bind 127.0.0.1:8080 \
   --key-file ./site.key --auth-key-file ./auth.key
@@ -137,13 +138,14 @@ const gateway = createGateway(policy); // Mount with Node http/Express or Web Fe
 | :--- | :--- | :--- |
 | [`crates/vs-crypto`](crates/vs-crypto/Cargo.toml) | `ring`-Backed Crypto Core | AES-256-GCM, ChaCha20-Poly1305, pubkey-bound P-256 ECDH, monotonic session AEAD, constant-time bearer grant verification. |
 | [`crates/vs-vault`](crates/vs-vault/Cargo.toml) | Streaming Asset Vault | 64-bit STREAM AEAD + Bellare-Hoang CMT-4 (`VSPK3 v2`), `O(1)` RAM random access, legacy `VSPK2`/`VSPK3 v1` support. |
-| [`crates/vs-server`](crates/vs-server/Cargo.toml) | Async Tokio/Axum Server | Feature-split (`web`, `3d`) `.vsweb v2` asset server and optional 3D streamer, closure-scoped WebCrypto loader, bounded backpressure. |
+| [`crates/vs-server`](crates/vs-server/Cargo.toml) | Async Tokio/Axum Server + UX Auditor | Feature-split (`web`, `3d`) `.vsweb v2` asset server, optional 3D streamer, and `audit-ux` deterministic silent-UX/contrast/shield checker. |
 | [`crates/vs-watermark`](crates/vs-watermark/Cargo.toml) | Blind Forensic Watermarking | 128×128 2D-FFT sync, mid-band DCT payload + 32-bit keyed HMAC-SHA256 MAC, Chase soft decoding, Tardos collusion codebook. |
 | [`crates/vs-3d`](crates/vs-3d/Cargo.toml) | Optional 3D Module | glTF 2.0 PBR renderer, anti-3DGS camera perturbation, 192-bin spherical view budget, bounded multi-SKU catalog. |
 | [`crates/vs-nl`](crates/vs-nl/Cargo.toml) | Offline NL Translator | Deterministic flag-injection-safe English-to-CLI compiler with POSIX-safe command quoting. |
 | [`vibeslayer-native-core/`](vibeslayer-native-core/README.md) | CLI + Polyglot SDKs | `vibe-slayer` CLI facade + wire-compatible **Go** (AES-256-GCM seal/unseal) and **C99** (`libvibeslayer.so` ChaCha20-Poly1305 unseal) SDKs. |
 | [`vibeslayer-suite/`](vibeslayer-suite/README.md) | Multi-Asset JS Suite | Node.js `>= 20` (built-in modules only) subpath exports: Web, WASM, `VSR2` AI weights, 3D Spatial, plus Native/Desktop/Mobile reference kits. |
 | [`vibeslayer-policy-kit/`](vibeslayer-policy-kit/README.md) | API Policy Gateway | Node.js `>= 20` (built-in modules only) policy gateway + `.d.ts` types: `server-only`, `public-preview`, `client-sealed`, Express/Fetch adapters, opt-in `antiStealth`. |
+| [`skills/vibe-slayer/`](skills/vibe-slayer/SKILL.md) | AI Agent Skill (`Apache-2.0`) | Deterministic ecosystem advisor (`recommend.js`), setup & silent-UX verifier (`verify-setup.js`), self-tests (`self-test.js`), and reference playbooks for coding agents. |
 
 ## Performance
 
@@ -188,6 +190,7 @@ make -C vibeslayer-native-core all
 node --test vibeslayer-native-core/tests/test_v2_polyglot.js
 npm test --prefix vibeslayer-policy-kit
 npm test --prefix vibeslayer-suite
+node skills/vibe-slayer/scripts/self-test.js
 ```
 
 ## Related Projects

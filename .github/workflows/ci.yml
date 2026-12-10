@@ -179,6 +179,9 @@ jobs:
           npx tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --types node .ci_typecheck.mts
           npm pack --dry-run
 
+      - name: 7. VibeSlayer AI Skill deterministic self-tests (advisor + audit-ux + CLI parity)
+        run: node skills/vibe-slayer/scripts/self-test.js
+
   debian-13-check:
     name: Debian 13 (GCC 14 / glibc 2.41 / Node / CLI)
     runs-on: ubuntu-latest

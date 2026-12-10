@@ -6,7 +6,7 @@ Thin feature-gated **Rust** CLI (`vibe-slayer`) built on the `#![forbid(unsafe_c
 
 ## Artifacts (`bin/` & `target/release/`)
 
-- `target/release/vibe-slayer` (and `bin/vibe-slayer` via `Makefile`) — Standalone CLI facade (`demo`, `vault`, `website`, `serve`, `token`, `scan`, `serve-3d`, `trace-3d`, `explain`, `ask`, plus legacy `pack`/`unseal`/`pack-v3`/`unseal-v3`).
+- `target/release/vibe-slayer` (and `bin/vibe-slayer` via `Makefile`) — Standalone CLI facade (`demo`, `vault`, `website`, `serve`, `token`, `scan`, `audit-ux`, `serve-3d`, `trace-3d`, `explain`, `ask`, plus legacy `pack`/`unseal`/`pack-v3`/`unseal-v3`).
 - `bin/libvibeslayer.so` (or `vibeslayer.dll` on Windows) — C99 shared library (`VSPK2`, `VSPK3 v1`, and `VSPK3 v2 STREAM` ChaCha20-Poly1305 unseal) consumed by C/C++ and FFI callers.
 
 ## Polyglot `VSPK3 v2 STREAM` Wire Parity

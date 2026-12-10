@@ -19,6 +19,7 @@ use vs_crypto::{
     SecretKey32, SessionGrantClaims,
 };
 use vs_nl::{translate as translate_nl, NaturalPlan};
+use vs_server::ux_audit::{audit_site_ux, Severity as UxSeverity};
 use vs_server::web::{build_web_router, GuardMode, WebBundle, WebServerState};
 use vs_server::{build_3d_router, App3dState, Server3dConfig};
 use vs_vault::{
@@ -287,6 +288,20 @@ enum Commands {
         path: PathBuf,
     },
 
+    /// Audit a web/shield directory for blocking cursor prompts, session continuity, clean URLs & WCAG contrast
+    #[command(name = "audit-ux", alias = "audit_ux")]
+    AuditUx {
+        /// Site or sealed-deployment directory to audit
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Treat warnings (e.g. missing cross-route session cookie) as non-zero failures
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
+
     /// Preview the exact CLI command for a plain-English request without executing it
     Explain {
         #[arg(required = true)]
@@ -505,11 +520,24 @@ fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Stri
             let p = entry.path();
             if ft.is_dir() {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with('.') && name != "node_modules" {
+                    // Never bundle hidden tooling dirs, dependencies, or deployment secret dirs (CWE-552).
+                    if !name.starts_with('.')
+                        && name != "node_modules"
+                        && !name.eq_ignore_ascii_case("sealed-deploy")
+                    {
                         stack.push(p);
                     }
                 }
             } else if ft.is_file() {
+                // Never pack private keys or nested .vsweb archives (including bare `.key`/`.vsweb` filenames) into a web bundle (CWE-552).
+                let fname_lower = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if fname_lower.ends_with(".key") || fname_lower.ends_with(".vsweb") {
+                    continue;
+                }
                 if out.len() >= 4096 {
                     return Err("web bundle exceeds 4096 file-count cap".into());
                 }
@@ -1375,6 +1403,45 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             println!("{res}");
             Ok(())
         }
+        Commands::AuditUx { path, json, strict } => {
+            let report = audit_site_ux(&path, strict).map_err(|e| (1, e))?;
+            if json {
+                let s = serde_json::to_string_pretty(&report)
+                    .map_err(|e| (1, format!("json encode failed: {e}")))?;
+                println!("{s}");
+            } else {
+                println!(
+                    "vibe-slayer audit-ux: {} (files={}, errors={}, warnings={})",
+                    if report.ok { "PASS" } else { "FAIL" },
+                    report.files_scanned,
+                    report.error_count,
+                    report.warning_count
+                );
+                for f in &report.findings {
+                    let sev = match f.severity {
+                        UxSeverity::Error => "ERROR",
+                        UxSeverity::Warning => "WARN ",
+                    };
+                    let loc = match f.line {
+                        Some(ln) => format!("{}:{ln}", f.file),
+                        None => f.file.clone(),
+                    };
+                    println!("  [{sev}] {} ({loc}): {}", f.rule, f.message);
+                    println!("          fix: {}", f.fix);
+                }
+            }
+            if report.ok {
+                Ok(())
+            } else {
+                Err((
+                    2,
+                    format!(
+                        "audit-ux found {} error(s) and {} warning(s)",
+                        report.error_count, report.warning_count
+                    ),
+                ))
+            }
+        }
     }
 }
 
@@ -1413,6 +1480,7 @@ mod tests {
             "unseal ./weights.safetensors.vsp3",
             "inspect ./weights.safetensors.vsp3",
             "scan ./my-repo",
+            "audit website ux and contrast ./site",
             "bundle website ./dist",
             "serve ./site.vsweb on port 8081",
             "serve public ./site.vsweb on port 8081",
@@ -1427,5 +1495,29 @@ mod tests {
                 "NL plan for '{s}' failed clap parse: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn collect_web_files_excludes_sealed_deploy_and_key_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vs_collect_web_{nanos}"));
+        fs::create_dir_all(dir.join("sealed-deploy")).unwrap();
+        fs::write(dir.join("index.html"), "<!doctype html><title>ok</title>").unwrap();
+        fs::write(dir.join("site.key"), "secret-root-key").unwrap();
+        fs::write(dir.join(".key"), "bare-dot-key").unwrap();
+        fs::write(dir.join(".vsweb"), "bare-dot-vsweb").unwrap();
+        fs::write(dir.join("old.vsweb"), "old-bundle").unwrap();
+        fs::write(dir.join("sealed-deploy/origin.key"), "secret-deploy-key").unwrap();
+        fs::write(dir.join("sealed-deploy/shield.js"), "not-public-asset").unwrap();
+        fs::write(dir.join("sealed-deploy/site.vsweb"), "nested-bundle").unwrap();
+
+        let files = collect_web_files(&dir).unwrap();
+        fs::remove_dir_all(&dir).ok();
+
+        let paths: Vec<&str> = files.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["index.html"], "unexpected bundled files: {paths:?}");
     }
 }

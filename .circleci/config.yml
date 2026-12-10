@@ -80,6 +80,10 @@ jobs:
             rm -f .tsconfig.dom.json
 
       - run:
+          name: 5b. Verify VibeSlayer AI Skill deterministic self-tests
+          command: node skills/vibe-slayer/scripts/self-test.js
+
+      - run:
           name: 6. Build Static x86_64 musl CLI (Alpine 3.21), Baseline libvibeslayer.so (Debian 12) & Native Packages (nFPM v2.49.0)
           command: |
             set -euo pipefail

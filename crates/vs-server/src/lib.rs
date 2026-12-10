@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "web")]
+pub mod ux_audit;
+#[cfg(feature = "web")]
 pub mod web;
 
 #[cfg(feature = "3d")]

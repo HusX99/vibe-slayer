@@ -203,7 +203,28 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
         }
     }
 
-    // 1. Token minting first so "mint token for ./hero.glb" routes to `token mint` (Loop 3 MED-15)
+    // 1. Explicit `audit-ux` command takes priority before generic keyword matching
+    let explicit_audit_ux = has_word(&prose_words, &["audit-ux", "audit_ux"]);
+    if explicit_audit_ux {
+        let target = paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ".".to_string());
+        return Ok(NaturalPlan {
+            input: trimmed.into(),
+            intent: "audit-ux".into(),
+            goal: format!(
+                "Audit {target} for silent-UX shield hygiene, cross-page session continuity, clean routes, and WCAG hero contrast"
+            ),
+            argv: vec!["audit-ux".into(), target],
+            reasons: vec![
+                "Catches blocking cursor/tap prompts, missing session cookies, `.html` link leaks, and tablet contrast regressions".into(),
+            ],
+            next_command: None,
+        });
+    }
+
+    // 2. Token minting before generic verbs so "mint token for ./hero.glb" routes to `token mint` (Loop 3 MED-15)
     if has_word(&prose_words, &["token", "grant", "mint"]) {
         let asset_id = paths
             .first()
@@ -234,12 +255,56 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
         });
     }
 
-    // 2. Explicit scan/audit verbs ONLY (never bare nouns "secrets"/"leaks" — Loop 3 MED-15)
+    // 3. Explicit scan/audit verbs ONLY (never bare nouns "secrets"/"leaks" — Loop 3 MED-15)
     if has_word(&prose_words, &["scan", "audit"]) {
         let target = paths
             .first()
             .cloned()
             .unwrap_or_else(|| ".".to_string());
+        let explicit_scan = has_word(&prose_words, &["scan"]) && !has_word(&prose_words, &["audit"]);
+        let asks_secret_scan = explicit_scan
+            || has_word(
+                &prose_words,
+                &[
+                    "secret",
+                    "secrets",
+                    "key",
+                    "keys",
+                    "leak",
+                    "leaks",
+                    "credential",
+                    "credentials",
+                ],
+            );
+        let asks_ux_audit = !asks_secret_scan
+            && has_word(
+                &prose_words,
+                &[
+                    "ux",
+                    "ui",
+                    "contrast",
+                    "cursor",
+                    "interstitial",
+                    "silent",
+                    "viewport",
+                    "tablet",
+                    "mobile",
+                ],
+            );
+        if asks_ux_audit {
+            return Ok(NaturalPlan {
+                input: trimmed.into(),
+                intent: "audit-ux".into(),
+                goal: format!(
+                    "Audit {target} for silent-UX shield hygiene, cross-page session continuity, clean routes, and WCAG hero contrast"
+                ),
+                argv: vec!["audit-ux".into(), target],
+                reasons: vec![
+                    "Catches blocking cursor/tap prompts, missing session cookies, `.html` link leaks, and tablet contrast regressions".into(),
+                ],
+                next_command: None,
+            });
+        }
         return Ok(NaturalPlan {
             input: trimmed.into(),
             intent: "scan".into(),
@@ -455,6 +520,7 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
          - explain \"stream ./hero.glb on port 8790\"\n  \
          - explain \"trace watermark in ./leaked.png\"\n  \
          - explain \"seal ./weights.safetensors\"\n  \
+         - explain \"audit website ux and contrast ./site\"\n  \
          - explain \"scan ./my-repo\"\n  \
          - explain \"run demo\""
     ))
@@ -550,5 +616,18 @@ mod tests {
         assert!(translate("inspect --in=/etc/passwd.vsp3").is_err());
         let p_shell = translate("seal \"./a.bin; id\"").unwrap();
         assert!(p_shell.display_command().contains("'./a.bin; id'"));
+
+        // audit-ux routing & secret-scan precedence
+        let p_ux1 = translate("audit website ux and contrast ./site").unwrap();
+        assert_eq!(p_ux1.intent, "audit-ux");
+        assert_eq!(p_ux1.argv, vec!["audit-ux", "./site"]);
+
+        let p_ux2 = translate("audit-ux ./site").unwrap();
+        assert_eq!(p_ux2.intent, "audit-ux");
+        assert_eq!(p_ux2.argv, vec!["audit-ux", "./site"]);
+
+        let p_scan_mob = translate("scan mobile app for secrets ./mobile-app").unwrap();
+        assert_eq!(p_scan_mob.intent, "scan");
+        assert_eq!(p_scan_mob.argv, vec!["scan", "./mobile-app"]);
     }
 }
