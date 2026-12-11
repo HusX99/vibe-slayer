@@ -2,7 +2,7 @@
 
 [Back to README](README.md)
 
-This page explains how VibeSlayer (`v2.1.6`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
+This page explains how VibeSlayer (`v2.1.7`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
 
 ## How cryptography is built
 

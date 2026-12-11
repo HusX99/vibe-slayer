@@ -130,6 +130,16 @@ Use VibeSlayer on its own, or pair it with ProxySnare and VeilBreak for full web
 | [ProxySnare](https://github.com/HusX99/proxysnare) | Block Burp Suite, Caido Repeater, `curl`, and API tampering | Node.js 20+ (0 deps) |
 | [VeilBreak](https://github.com/HusX99/veilbreak) | Block Playwright, Puppeteer, Firecrawl, and stealth browsers | Node.js 20+ (0 deps) |
 
+## AI Agent Skill
+
+Install the VibeSlayer ecosystem skill (`vibe-slayer`, `proxysnare`, `veilbreak`, and `crushgrid`) for Claude Code, Cursor, Codex, Copilot, or Antigravity:
+
+```bash
+npx skills add HusX99/vibe-slayer
+```
+
+[View on skills.sh](https://skills.sh/husx99/vibe-slayer/vibe-slayer) &nbsp;&bull;&nbsp; [Skill Source](skills/vibe-slayer/SKILL.md)
+
 ## Documentation
 
 Guides, CLI flags, SDK references, benchmarks, and security limits live in `docs/`:

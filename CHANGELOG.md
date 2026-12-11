@@ -3,6 +3,12 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.7] - 2026-12-11
+
+### Changed
+- Added concise `AI Agent Skill` one-command install section (`npx skills add HusX99/vibe-slayer` + `skills.sh` registry link) to `README.md`.
+- Added `agentskills.io` `compatibility` metadata to `skills/vibe-slayer/SKILL.md` and automated Agent Skill contract assertions to `scripts/ci-contracts.test.js`.
+
 ## [2.1.6] - 2026-12-11
 
 ### Changed

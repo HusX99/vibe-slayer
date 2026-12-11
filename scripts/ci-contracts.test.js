@@ -298,3 +298,37 @@ test("Workspace manifests, Dockerfiles, flake.nix, JS SDKs, and CHANGELOG stay i
   assert.ok(read("flake.nix").includes(`version = "${ver}";`), "flake.nix version drift");
   assert.ok(read("CHANGELOG.md").includes(`## [${ver}] - `), "CHANGELOG.md missing version section");
 });
+
+test("Agent Skill conforms to agentskills.io specification and README exposes one-command install", () => {
+  const md = read("skills/vibe-slayer/SKILL.md").replace(/\r\n/g, "\n");
+  const fm = md.match(/^---\n([\s\S]*?)\n---\n/);
+  assert.ok(fm, "skills/vibe-slayer/SKILL.md must have YAML frontmatter");
+  const header = fm[1];
+  assert.match(header, /^name:\s*vibe-slayer$/m);
+  assert.match(header, /^license:\s*Apache-2\.0$/m);
+  const descMatch = header.match(/^description:\s*>-?\n((?:  .+\n?)+)/m);
+  assert.ok(descMatch, "SKILL.md must declare a non-empty description");
+  const descText = descMatch[1].replace(/^  /gm, "").trim();
+  assert.ok(descText.length >= 40 && descText.length <= 1024, `description length ${descText.length} out of bounds`);
+  const compatMatch = header.match(/^compatibility:\s*(.+)$/m);
+  const compatText = compatMatch ? compatMatch[1].trim() : "";
+  assert.ok(compatText.length > 0 && compatText.length <= 500, "compatibility must be 1..500 chars");
+
+  const bashCmds = [...md.matchAll(/```bash\n([\s\S]*?)```/g)]
+    .map((m) => m[1])
+    .join("\n")
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("#"))
+    .join("\n");
+  assert.doesNotMatch(bashCmds, /(?:^|\s)--(?:key|secret|token)(?=$|\s|=)/, "SKILL.md must never pass raw secrets via argv flags");
+  assert.doesNotMatch(bashCmds, /\bALLOW_PLAYWRIGHT\b/, "SKILL.md must never enable ALLOW_PLAYWRIGHT in commands");
+
+  const lic = read("skills/vibe-slayer/LICENSE");
+  assert.ok(lic.includes("Apache License") && lic.includes("Version 2.0"));
+
+  const readme = read("README.md");
+  assert.match(readme, /^## AI Agent Skill$/m);
+  assert.ok(readme.includes("npx skills add HusX99/vibe-slayer"));
+  assert.ok(readme.includes("https://skills.sh/husx99/vibe-slayer/vibe-slayer"));
+  assert.ok(readme.includes("(skills/vibe-slayer/SKILL.md)"));
+});

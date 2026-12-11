@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.6"
+version = "2.1.7"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/HusX99/vibe-slayer"
@@ -48,12 +48,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 base64 = "0.22"
 hex = "0.4"
 
-vs-crypto = { version = "2.1.6", path = "crates/vs-crypto" }
-vs-vault = { version = "2.1.6", path = "crates/vs-vault" }
-vs-watermark = { version = "2.1.6", path = "crates/vs-watermark" }
-vs-3d = { version = "2.1.6", path = "crates/vs-3d" }
-vs-server = { version = "2.1.6", path = "crates/vs-server" }
-vs-nl = { version = "2.1.6", path = "crates/vs-nl" }
+vs-crypto = { version = "2.1.7", path = "crates/vs-crypto" }
+vs-vault = { version = "2.1.7", path = "crates/vs-vault" }
+vs-watermark = { version = "2.1.7", path = "crates/vs-watermark" }
+vs-3d = { version = "2.1.7", path = "crates/vs-3d" }
+vs-server = { version = "2.1.7", path = "crates/vs-server" }
+vs-nl = { version = "2.1.7", path = "crates/vs-nl" }
 
 [profile.release]
 opt-level = 3
