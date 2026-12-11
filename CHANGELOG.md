@@ -3,6 +3,14 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.1.6] - 2026-12-11
+
+### Changed
+- Parallelized Ubuntu CI into three concurrent jobs (`Linux Polyglot Suite`, `WASM & Feature-Split Suite`, and `Node.js, TypeScript & Skill Suite`) with `CARGO_PROFILE_DEV_DEBUG: line-tables-only`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"`, and cached `~/.npm` downloads.
+- Merged `vibeslayer-native-core/Makefile` CLI + `vs-ffi` builds into a single `cargo build --locked --release -p vibeslayer-core -p vs-ffi` pass and parallelized all three `tsc` suites inside `scripts/ci-typecheck.sh` with `--prefer-offline`.
+- Accelerated release and CircleCI verification without reducing coverage or security: upgraded GitHub Actions to Node 24 native pinned releases, parallelized Debian 13 / Fedora 42 / Alpine 3.21 release container smoke tests, shared the Trivy DB cache (`skip-setup-trivy` + `cache: 'false'` on the second OCI arch scan), enabled thin-LTO (`codegen-units=16`) for CircleCI packaging smoke builds (keeping full LTO on shipped GitHub Release binaries), and trimmed redundant apt/dnf metadata overhead.
+- Added automated CI/CD, Makefile, TypeScript script, and SemVer lockstep contract regression tests (`scripts/ci-contracts.test.js`).
+
 ## [2.1.5] - 2026-12-10
 
 ### Changed

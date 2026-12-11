@@ -14,7 +14,7 @@ const path = require("node:path");
 const VALID_TARGETS = new Set(["web", "api", "ai-model", "3d", "binary", "archive"]);
 const VALID_EXPOSURES = new Set(["public", "authenticated", "internal"]);
 const VALID_UX = new Set(["silent", "maximum-friction"]);
-const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".visual-qa", ".planning", "vendor"]);
+const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "vendor"]);
 
 function shellQuote(arg) {
   const s = String(arg);

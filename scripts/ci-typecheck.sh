@@ -10,7 +10,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 TOOLS_DIR="$(mktemp -d)"
+PIDS=()
 cleanup() {
+  if [ "${#PIDS[@]}" -gt 0 ]; then
+    kill "${PIDS[@]}" 2>/dev/null || true
+    wait "${PIDS[@]}" 2>/dev/null || true
+  fi
   rm -rf \
     "$TOOLS_DIR" \
     "${REPO_ROOT}/vibeslayer-suite/.ci_typecheck.mts" \
@@ -20,16 +25,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-npm --prefix "$TOOLS_DIR" install --no-save --no-package-lock --ignore-scripts --silent \
+npm --prefix "$TOOLS_DIR" install --prefer-offline --no-save --no-package-lock --ignore-scripts --silent \
   "typescript@${TS_VERSION}" "@types/node@${NODE_TYPES_VERSION}"
 
 TSC="${TOOLS_DIR}/node_modules/.bin/tsc"
 NODE_TYPES_ROOT="${TOOLS_DIR}/node_modules/@types"
 
-echo "=== Type-checking vibeslayer-suite (Node + subpath exports + DOM clients) ==="
-(
-  cd "${REPO_ROOT}/vibeslayer-suite"
-  cat <<'EOF' > .ci_typecheck.mts
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-suite/.ci_typecheck.mts"
 import {
   CONFIG,
   defineSuitePolicy,
@@ -73,10 +75,8 @@ void createBrowserEphemeralSession; void unsealVspkClient; void unsealToGpuBuffe
 void instantiateSealedWasmClient; void packRandomAccessWeights; void unsealSingleChunkBytesClient;
 void scanTarget;
 EOF
-  "$TSC" --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
-    --typeRoots "$NODE_TYPES_ROOT" --types node .ci_typecheck.mts
 
-  cat <<'EOF' > .ci_dom_typecheck.mts
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-suite/.ci_dom_typecheck.mts"
 import {
   createBrowserEphemeralSession,
   unsealVspkClient,
@@ -90,7 +90,8 @@ void createBrowserEphemeralSession; void unsealVspkClient; void verifyGrantEd255
 void instantiateSealedWasmClient; void unsealToGpuBuffersClient; void unsealSingleChunkBytesClient;
 export type _DomChecks = [IssuedSuiteGrant, SuiteGrant, SuiteGrantClaims];
 EOF
-  cat <<'EOF' > .ci_dom_tsconfig.json
+
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-suite/.ci_dom_tsconfig.json"
 {
   "compilerOptions": {
     "noEmit": true,
@@ -104,13 +105,8 @@ EOF
   "files": [".ci_dom_typecheck.mts"]
 }
 EOF
-  "$TSC" -p .ci_dom_tsconfig.json
-)
 
-echo "=== Type-checking vibeslayer-policy-kit ==="
-(
-  cd "${REPO_ROOT}/vibeslayer-policy-kit"
-  cat <<'EOF' > .ci_typecheck.mts
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-policy-kit/.ci_typecheck.mts"
 import {
   definePolicy,
   createGateway,
@@ -145,8 +141,56 @@ const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att });
 void mw; void fh; void fhNull; void cli; void sv;
 void buildBoundingBoxPreviewGlb; void sealAssetAes256Gcm; void unsealAssetAes256Gcm;
 EOF
+
+echo "=== Type-checking vibeslayer-suite (Node + DOM clients) & vibeslayer-policy-kit in parallel ==="
+(
+  cd "${REPO_ROOT}/vibeslayer-suite"
   "$TSC" --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
     --typeRoots "$NODE_TYPES_ROOT" --types node .ci_typecheck.mts
-)
+) >"${TOOLS_DIR}/suite-node.log" 2>&1 &
+PID_SUITE_NODE=$!
+PIDS+=("$PID_SUITE_NODE")
+
+(
+  cd "${REPO_ROOT}/vibeslayer-suite"
+  "$TSC" -p .ci_dom_tsconfig.json
+) >"${TOOLS_DIR}/suite-dom.log" 2>&1 &
+PID_SUITE_DOM=$!
+PIDS+=("$PID_SUITE_DOM")
+
+(
+  cd "${REPO_ROOT}/vibeslayer-policy-kit"
+  "$TSC" --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
+    --typeRoots "$NODE_TYPES_ROOT" --types node .ci_typecheck.mts
+) >"${TOOLS_DIR}/policy-kit.log" 2>&1 &
+PID_POLICY=$!
+PIDS+=("$PID_POLICY")
+
+FAILED=0
+check_worker() {
+  local label="$1"
+  local pid="$2"
+  local log_file="$3"
+  local rc=0
+  wait "$pid" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "FAILED: ${label} (exit ${rc})" >&2
+    if [ -f "$log_file" ]; then
+      cat "$log_file" >&2
+    fi
+    FAILED=1
+  elif [ -f "$log_file" ] && [ -s "$log_file" ]; then
+    cat "$log_file"
+  fi
+}
+
+check_worker "vibeslayer-suite (Node)" "$PID_SUITE_NODE" "${TOOLS_DIR}/suite-node.log"
+check_worker "vibeslayer-suite (DOM)" "$PID_SUITE_DOM" "${TOOLS_DIR}/suite-dom.log"
+check_worker "vibeslayer-policy-kit (Node)" "$PID_POLICY" "${TOOLS_DIR}/policy-kit.log"
+PIDS=()
+
+if [ "$FAILED" -ne 0 ]; then
+  exit 1
+fi
 
 echo "TypeScript checks passed (typescript@${TS_VERSION}, @types/node@${NODE_TYPES_VERSION})"

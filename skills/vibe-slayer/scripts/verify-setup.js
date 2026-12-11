@@ -15,7 +15,7 @@ const { execFileSync } = require("node:child_process");
 
 const MAX_AUDIT_FILE_BYTES = 4 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 5_000;
-const SKIP_DIRS = new Set([".git", "node_modules", "target", ".visual-qa", ".planning"]);
+const SKIP_DIRS = new Set([".git", "node_modules", "target"]);
 const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "specs", "fixtures", "__fixtures__"]);
 const AUDIT_SELF_STEMS = new Set(["site-check", "verify-setup", "self-test", "ux_audit", "audit-ux"]);
 const FALLBACK_SKIPPED_CHECKS = [

@@ -26,7 +26,7 @@ $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
 $(BIN_DIR)/vibeslayer: $(RUST_SRCS) | $(BIN_DIR)
-	cargo build --locked --release --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) --bin vibe-slayer
+	cargo build --locked --release --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vibeslayer-core -p vs-ffi
 	cp $(CARGO_TARGET_DIR)/release/vibe-slayer $@
 	chmod +x $@
 
@@ -35,14 +35,16 @@ $(BIN_DIR)/vibe-slayer: $(BIN_DIR)/vibeslayer | $(BIN_DIR)
 	chmod +x $@
 
 $(BIN_DIR)/vibeslayer.exe: $(RUST_SRCS) | $(BIN_DIR)
-	cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) --bin vibe-slayer
+	cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vibeslayer-core -p vs-ffi
 	cp $(CARGO_TARGET_DIR)/x86_64-pc-windows-gnu/release/vibe-slayer.exe $@
 
 $(BIN_DIR)/vibe-slayer.exe: $(BIN_DIR)/vibeslayer.exe | $(BIN_DIR)
 	cp $< $@
 
-$(BIN_DIR)/libvibeslayer.so: $(RUST_SRCS) | $(BIN_DIR)
-	cargo build --locked --release --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vs-ffi
+$(BIN_DIR)/libvibeslayer.so: $(BIN_DIR)/vibeslayer | $(BIN_DIR)
+	@if [ ! -f "$(CARGO_TARGET_DIR)/release/libvibeslayer.so" ]; then \
+		cargo build --locked --release --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vs-ffi; \
+	fi
 	cp $(CARGO_TARGET_DIR)/release/libvibeslayer.so $@
 
 $(BIN_DIR)/libvibeslayer.a: $(BIN_DIR)/libvibeslayer.so | $(BIN_DIR)
@@ -51,8 +53,10 @@ $(BIN_DIR)/libvibeslayer.a: $(BIN_DIR)/libvibeslayer.so | $(BIN_DIR)
 	fi
 	cp $(CARGO_TARGET_DIR)/release/libvibeslayer.a $@
 
-$(BIN_DIR)/vibeslayer.dll: $(RUST_SRCS) | $(BIN_DIR)
-	cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vs-ffi
+$(BIN_DIR)/vibeslayer.dll: $(BIN_DIR)/vibeslayer.exe | $(BIN_DIR)
+	@if [ ! -f "$(CARGO_TARGET_DIR)/x86_64-pc-windows-gnu/release/vibeslayer.dll" ]; then \
+		cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path $(REPO_ROOT)/Cargo.toml --target-dir $(CARGO_TARGET_DIR) -p vs-ffi; \
+	fi
 	cp $(CARGO_TARGET_DIR)/x86_64-pc-windows-gnu/release/vibeslayer.dll $@
 
 $(BIN_DIR)/win64/libvibeslayer.a: $(BIN_DIR)/vibeslayer.dll | $(BIN_DIR)

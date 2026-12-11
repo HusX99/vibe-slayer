@@ -18,13 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 const MAX_AUDIT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    ".visual-qa",
-    ".planning",
-];
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
