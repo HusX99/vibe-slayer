@@ -1426,7 +1426,7 @@ fn detect_utf8() -> bool {
     }
     #[cfg(windows)]
     {
-        return env::var_os("WT_SESSION").is_some() || env::var_os("TERM_PROGRAM").is_some();
+        env::var_os("WT_SESSION").is_some() || env::var_os("TERM_PROGRAM").is_some()
     }
     #[cfg(not(windows))]
     {
