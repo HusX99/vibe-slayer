@@ -29,7 +29,7 @@ RUN set -eux; \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-ARG VERSION="2.1.7"
+ARG VERSION="2.2.0"
 ARG REVISION=""
 ARG CREATED=""
 

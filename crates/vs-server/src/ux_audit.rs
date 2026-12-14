@@ -1385,6 +1385,19 @@ fn audit_css_source(
 /// Audit a website or sealed-deployment directory for silent-UX, shield, route, viewport, asset,
 /// symlink, and WCAG contrast issues.
 pub fn audit_site_ux(root: &Path, strict: bool) -> Result<UxAuditReport, String> {
+    audit_site_ux_with_progress(root, strict, |_, _, _| {})
+}
+
+/// Same as [`audit_site_ux`], invoking `on_progress(processed, total, rel_path)` as each
+/// discovered file is inspected.
+pub fn audit_site_ux_with_progress<F>(
+    root: &Path,
+    strict: bool,
+    mut on_progress: F,
+) -> Result<UxAuditReport, String>
+where
+    F: FnMut(usize, usize, &str),
+{
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
@@ -1412,18 +1425,24 @@ pub fn audit_site_ux(root: &Path, strict: bool) -> Result<UxAuditReport, String>
     }
     files.sort();
 
-    let mut visited_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut pending: std::collections::VecDeque<PathBuf> = files.into_iter().collect();
+    let mut queued_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut pending: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    for file in files {
+        let key = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        if queued_canon.insert(key) {
+            pending.push_back(file);
+        }
+    }
+    let mut total_expected = pending.len();
+    let mut processed = 0usize;
     let mut files_scanned = 0usize;
     let mut has_animated_hero_bg = false;
     let mut css_sources: Vec<(String, usize, String)> = Vec::new();
 
     while let Some(path) = pending.pop_front() {
-        let dedup_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !visited_canon.insert(dedup_key) {
-            continue;
-        }
+        processed += 1;
         let rel = rel_display(base_root, &path);
+        on_progress(processed, total_expected, &rel);
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1476,7 +1495,11 @@ pub fn audit_site_ux(root: &Path, strict: bool) -> Result<UxAuditReport, String>
                 &mut findings,
             );
             for extra in extra_refs {
-                pending.push_back(extra);
+                let extra_key = fs::canonicalize(&extra).unwrap_or_else(|_| extra.clone());
+                if queued_canon.insert(extra_key) {
+                    pending.push_back(extra);
+                    total_expected += 1;
+                }
             }
             for (line_offset, style_css) in extract_embedded_style_blocks(&strip_html_comments(&content)) {
                 css_sources.push((rel.clone(), line_offset, style_css));
@@ -1833,5 +1856,27 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
         assert!(!rules2.contains(&"UX_TABLET_HERO_CONTRAST"), "cross-stylesheet tablet guard missed: {rules2:?}");
         assert!(!rules2.contains(&"UX_DEFAULT_KINEMATICS_GATE"), "if (...) /'/ regex broke comment stripping: {rules2:?}");
         assert!(rules2.contains(&"UX_HERO_CONTRAST"), "embedded <style> white-on-light contrast missed: {rules2:?}");
+    }
+
+    #[test]
+    fn audit_progress_deduplicates_already_queued_script_refs() {
+        let dir = mk_temp_dir("prog_dedup");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body><script src=\"app.js\"></script></body></html>",
+        )
+        .unwrap();
+        fs::write(dir.join("app.js"), "console.log('ok');\n").unwrap();
+
+        let mut events = Vec::new();
+        let report = audit_site_ux_with_progress(&dir, true, |done, total, _rel| {
+            events.push((done, total));
+        })
+        .unwrap();
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(report.ok);
+        assert_eq!(events, vec![(1, 2), (2, 2)]);
     }
 }

@@ -215,9 +215,24 @@ impl WebBundle {
         master_key: SecretKey32,
         files: Vec<(String, String, Vec<u8>)>,
     ) -> Result<Self, vs_crypto::CryptoError> {
+        Self::seal_files_with_progress(site_id, master_key, files, |_, _, _| {})
+    }
+
+    /// Seal `(relative_path, content_type, plaintext)` entries into `.vsweb` v2 blobs,
+    /// invoking `on_file(completed, total, normalized_path)` after each asset is sealed.
+    pub fn seal_files_with_progress<F>(
+        site_id: impl Into<String>,
+        master_key: SecretKey32,
+        files: Vec<(String, String, Vec<u8>)>,
+        mut on_file: F,
+    ) -> Result<Self, vs_crypto::CryptoError>
+    where
+        F: FnMut(usize, usize, &str),
+    {
         let site_id = site_id.into();
-        let mut assets = HashMap::with_capacity(files.len());
-        for (rel, ct_type, plain) in files {
+        let total = files.len();
+        let mut assets = HashMap::with_capacity(total);
+        for (idx, (rel, ct_type, plain)) in files.into_iter().enumerate() {
             let norm = rel.trim_start_matches('/').to_string();
             let asset_salt = random_bytes::<32>()?;
             let info = encode_asset_info(&site_id, &norm, &ct_type);
@@ -229,6 +244,7 @@ impl WebBundle {
             blob.extend_from_slice(&ct);
             let digest = sha256(&blob);
             let etag = format!("\"{}\"", hex::encode(&digest[..12]));
+            on_file(idx + 1, total, &norm);
             assets.insert(
                 norm.clone(),
                 SealedAsset {

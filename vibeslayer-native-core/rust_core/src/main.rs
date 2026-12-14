@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod ui;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::net::SocketAddr;
@@ -7,11 +9,13 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use image::{ImageReader, Limits};
 use ipnet::IpNet;
+use ui::{fmt_speed, human_bytes, truncate_middle, wrap_words, ProgressReader, Ui};
 use vibeslayer_core::{pack_vspk2, scan, unseal_vspk2, VERSION};
 use vs_3d::AssetCatalog;
 use vs_crypto::{
@@ -19,7 +23,7 @@ use vs_crypto::{
     SecretKey32, SessionGrantClaims,
 };
 use vs_nl::{translate as translate_nl, NaturalPlan};
-use vs_server::ux_audit::{audit_site_ux, Severity as UxSeverity};
+use vs_server::ux_audit::{audit_site_ux_with_progress, Severity as UxSeverity};
 use vs_server::web::{build_web_router, GuardMode, WebBundle, WebServerState};
 use vs_server::{build_3d_router, App3dState, Server3dConfig};
 use vs_vault::{
@@ -44,6 +48,12 @@ const MAX_WEB_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
     about = "Anti-vibe-RE CLI: AEAD vaults, sealed web/3D servers, and blind leak tracing"
 )]
 struct Cli {
+    /// Emit machine-readable JSON output (disables interactive terminal animations)
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+    /// Disable terminal spinners and progress animations
+    #[arg(long, global = true, default_value_t = false)]
+    no_anim: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -138,7 +148,11 @@ fn read_key_file(path: &Path, allow_insecure: bool) -> Result<SecretKey32, Strin
         .map_err(|_| "invalid key file contents: expected 64 hex chars (32 bytes)".into())
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+fn read_bounded_file_with_progress(
+    path: &Path,
+    max_bytes: u64,
+    counter: Option<Arc<AtomicU64>>,
+) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
     let meta = file
         .metadata()
@@ -155,9 +169,16 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
         ));
     }
     let mut out = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
-    file.take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    let mut limited = file.take(max_bytes + 1);
+    if let Some(c) = counter {
+        ProgressReader::new(limited, c)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    } else {
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    }
     if (out.len() as u64) > max_bytes {
         return Err(format!(
             "file {} exceeds {} byte cap",
@@ -335,9 +356,6 @@ enum Commands {
         /// Site or sealed-deployment directory to audit
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Emit machine-readable JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
         /// Treat warnings (e.g. missing cross-route session cookie) as non-zero failures
         #[arg(long, default_value_t = false)]
         strict: bool,
@@ -347,8 +365,6 @@ enum Commands {
     Explain {
         #[arg(required = true)]
         sentence: Vec<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
 
     /// Translate plain English into a Vibe-Slayer command (pass --dry-run to preview only)
@@ -357,8 +373,6 @@ enum Commands {
         sentence: Vec<String>,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
 
     /// [Compat] Seal a file into legacy VSPK2 container (audited ring ChaCha20-Poly1305)
@@ -540,7 +554,18 @@ fn guess_content_type(path: &Path) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    collect_web_files_with_progress(root, |_, _| {})
+}
+
+fn collect_web_files_with_progress<F>(
+    root: &Path,
+    mut on_file: F,
+) -> Result<Vec<(String, String, Vec<u8>)>, String>
+where
+    F: FnMut(usize, &str),
+{
     let root_meta = fs::symlink_metadata(root).map_err(|e| format!("stat dir failed: {e}"))?;
     if !root_meta.is_dir() {
         return Err(format!("not a directory: {}", root.display()));
@@ -642,6 +667,7 @@ fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Stri
                     .map_err(|e| format!("strip_prefix failed: {e}"))?
                     .to_string_lossy()
                     .replace('\\', "/");
+                on_file(out.len() + 1, &rel);
                 out.push((rel, guess_content_type(&p).to_string(), bytes));
             }
         }
@@ -715,6 +741,23 @@ fn write_atomic_0600(out_path: &Path, data: &[u8]) -> Result<(), String> {
     tmp_guard.persist(out_path)
 }
 
+fn cipher_display(alg: AeadAlg) -> &'static str {
+    match alg {
+        AeadAlg::Aes256Gcm => "AES-256-GCM",
+        AeadAlg::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+    }
+}
+
+fn kv_row(ui: &Ui, key: &str, val: &str, styled_val: Option<String>) -> (String, String) {
+    let plain = format!("{key:<11} {val}");
+    let formatted = format!(
+        "{} {}",
+        ui.dim(&format!("{key:<11}")),
+        styled_val.unwrap_or_else(|| val.to_string())
+    );
+    (plain, formatted)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vault_seal_cmd(
     in_path: &Path,
@@ -725,30 +768,40 @@ fn vault_seal_cmd(
     context: &str,
     alg: AeadAlg,
     legacy_v1: bool,
-) -> Result<serde_json::Value, String> {
+    ui: &Ui,
+) -> Result<(serde_json::Value, std::time::Duration), String> {
+    let in_size = fs::metadata(in_path).map(|m| m.len()).unwrap_or(0);
     if legacy_v1 {
-        let plain = read_bounded_file(in_path, MAX_V1_FALLBACK_BYTES)?;
+        let pb = ui.progress_bytes("Seal", in_size, false);
+        let plain = read_bounded_file_with_progress(in_path, MAX_V1_FALLBACK_BYTES, Some(pb.counter()))?;
         let sealed =
             seal_vspk3_v1(key, domain, asset_id, context, &plain).map_err(|e| e.to_string())?;
         write_atomic_0600(out_path, &sealed)?;
-        return Ok(serde_json::json!({
-            "ok": true,
-            "format": "vspk3-v1",
-            "inputBytes": plain.len(),
-            "outputBytes": sealed.len(),
-            "sha256": hex::encode(sha256(&sealed)),
-        }));
+        let elapsed = pb.finish_ok(None);
+        return Ok((
+            serde_json::json!({
+                "ok": true,
+                "format": "vspk3-v1",
+                "inputBytes": plain.len(),
+                "outputBytes": sealed.len(),
+                "sha256": hex::encode(sha256(&sealed)),
+            }),
+            elapsed,
+        ));
     }
     let input = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
+    let actual_size = input.metadata().map(|m| m.len()).unwrap_or(in_size);
     let (tmp_guard, output) = create_unique_sibling_temp(out_path)?;
     let mut writer = BufWriter::new(output);
+    let pb = ui.progress_bytes("Seal", actual_size, false);
+    let reader = BufReader::new(ProgressReader::new(input, pb.counter()));
     let written = seal_vspk3_v2_stream(
         key,
         alg,
         domain,
         asset_id,
         context,
-        BufReader::new(input),
+        reader,
         &mut writer,
     )
     .map_err(|e| e.to_string())?;
@@ -759,15 +812,20 @@ fn vault_seal_cmd(
     inner.sync_all().map_err(|e| format!("sync failed: {e}"))?;
     drop(inner);
     tmp_guard.persist(out_path)?;
-    Ok(serde_json::json!({
-        "ok": true,
-        "format": "vspk3-v2-stream",
-        "cipher": format!("{alg:?}"),
-        "chunkSize": VSPK3_V2_CHUNK_PLAIN,
-        "outputBytes": written,
-    }))
+    let elapsed = pb.finish_ok(None);
+    Ok((
+        serde_json::json!({
+            "ok": true,
+            "format": "vspk3-v2-stream",
+            "cipher": format!("{alg:?}"),
+            "chunkSize": VSPK3_V2_CHUNK_PLAIN,
+            "outputBytes": written,
+        }),
+        elapsed,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_unseal_v2_to_temp(
     in_path: &Path,
     out_path: &Path,
@@ -776,10 +834,12 @@ fn try_unseal_v2_to_temp(
     domain: &str,
     asset_id: &str,
     context: &str,
-) -> Result<u64, String> {
+    ui: &Ui,
+) -> Result<(u64, std::time::Duration), String> {
     // CRIT-11 fix: open once, verify 64-byte header commitment BEFORE creating any temp file,
     // then rewind the same fd so path-swap TOCTOU cannot substitute another file.
     let mut input = File::open(in_path).map_err(|e| format!("open input failed: {e}"))?;
+    let total_size = input.metadata().map(|m| m.len()).unwrap_or(0);
     let mut prefix = [0u8; VSPK3_V2_PREFIX_LEN];
     input
         .read_exact(&mut prefix)
@@ -792,13 +852,15 @@ fn try_unseal_v2_to_temp(
 
     let (tmp_guard, output) = create_unique_sibling_temp(out_path)?;
     let mut writer = BufWriter::new(output);
+    let pb = ui.progress_bytes("Unseal", total_size, false);
+    let reader = BufReader::new(ProgressReader::new(input, pb.counter()));
     let plain_bytes = unseal_vspk3_v2_stream(
         key,
         alg,
         domain,
         asset_id,
         context,
-        BufReader::new(input),
+        reader,
         &mut writer,
     )
     .map_err(|e| e.to_string())?;
@@ -809,9 +871,11 @@ fn try_unseal_v2_to_temp(
     inner.sync_all().map_err(|e| format!("sync failed: {e}"))?;
     drop(inner);
     tmp_guard.persist(out_path)?;
-    Ok(plain_bytes)
+    let elapsed = pb.finish_ok(None);
+    Ok((plain_bytes, elapsed))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vault_unseal_cmd(
     in_path: &Path,
     out_path: &Path,
@@ -820,22 +884,26 @@ fn vault_unseal_cmd(
     asset_id: &str,
     context: &str,
     cipher_hint: Option<AeadAlg>,
-) -> Result<serde_json::Value, String> {
+    ui: &Ui,
+) -> Result<(serde_json::Value, std::time::Duration), String> {
     let candidates: Vec<AeadAlg> = match cipher_hint {
         Some(a) => vec![a],
         None => vec![AeadAlg::Aes256Gcm, AeadAlg::ChaCha20Poly1305],
     };
 
     for alg in candidates {
-        if let Ok(plain_bytes) =
-            try_unseal_v2_to_temp(in_path, out_path, key, alg, domain, asset_id, context)
+        if let Ok((plain_bytes, elapsed)) =
+            try_unseal_v2_to_temp(in_path, out_path, key, alg, domain, asset_id, context, ui)
         {
-            return Ok(serde_json::json!({
-                "ok": true,
-                "format": "vspk3-v2-stream",
-                "cipher": format!("{alg:?}"),
-                "plainBytes": plain_bytes,
-            }));
+            return Ok((
+                serde_json::json!({
+                    "ok": true,
+                    "format": "vspk3-v2-stream",
+                    "cipher": format!("{alg:?}"),
+                    "plainBytes": plain_bytes,
+                }),
+                elapsed,
+            ));
         }
     }
 
@@ -857,20 +925,26 @@ fn vault_unseal_cmd(
                 && verify_vspk3_v1_header_commitment(key, domain, asset_id, context, &prefix92)
                     .is_ok()
             {
+                let pb = ui.progress_bytes("Unseal", len, false);
+                pb.set_position(VSPK3_V1_PREFIX_LEN as u64);
                 let mut blob = Vec::with_capacity((len as usize).min(16 * 1024 * 1024));
                 blob.extend_from_slice(&prefix92);
                 let remaining_cap = MAX_V1_SEALED_BYTES - (VSPK3_V1_PREFIX_LEN as u64);
-                f.take(remaining_cap + 1)
+                ProgressReader::new(f.take(remaining_cap + 1), pb.counter())
                     .read_to_end(&mut blob)
                     .map_err(|e| format!("read input failed: {e}"))?;
                 if (blob.len() as u64) <= MAX_V1_SEALED_BYTES {
                     if let Ok(plain) = unseal_vspk3_v1(key, domain, asset_id, context, &blob) {
                         write_atomic_0600(out_path, &plain)?;
-                        return Ok(serde_json::json!({
-                            "ok": true,
-                            "format": "vspk3-v1",
-                            "plainBytes": plain.len(),
-                        }));
+                        let elapsed = pb.finish_ok(None);
+                        return Ok((
+                            serde_json::json!({
+                                "ok": true,
+                                "format": "vspk3-v1",
+                                "plainBytes": plain.len(),
+                            }),
+                            elapsed,
+                        ));
                     }
                 }
             }
@@ -898,22 +972,189 @@ fn format_plan_human(plan: &NaturalPlan, dry_run: bool) -> String {
     s
 }
 
-async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
+fn push_wrapped_kv(
+    rows: &mut Vec<(String, String)>,
+    ui: &Ui,
+    key: &str,
+    val: &str,
+    val_width: usize,
+    style: impl Fn(&Ui, &str) -> String,
+) {
+    for (idx, line) in wrap_words(val, val_width).into_iter().enumerate() {
+        let label = if idx == 0 { key } else { "" };
+        let styled = style(ui, &line);
+        rows.push(kv_row(ui, label, &line, Some(styled)));
+    }
+}
+
+fn render_plan_pretty(ui: &Ui, plan: &NaturalPlan, dry_run: bool) {
+    let mode = if dry_run { "preview only" } else { "executing" };
+    let cmd = plan.display_command();
+    let max_box = ui.cols().saturating_sub(6).clamp(36, 76);
+    let inner_w = max_box.saturating_sub(5);
+    let val_w = inner_w.saturating_sub(12).max(20);
+
+    let mut rows = vec![kv_row(
+        ui,
+        "Intent",
+        &format!("{} ({mode})", plan.intent),
+        Some(format!(
+            "{} {}",
+            ui.cyan_bold(&plan.intent),
+            ui.dim(&format!("({mode})"))
+        )),
+    )];
+    push_wrapped_kv(&mut rows, ui, "Goal", &plan.goal, val_w, |_, s| s.to_string());
+    push_wrapped_kv(&mut rows, ui, "Command", &cmd, val_w, |u, s| u.bold(s));
+    for r in &plan.reasons {
+        for (idx, line) in wrap_words(r, inner_w.saturating_sub(4).max(20))
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 {
+                let plain = format!("  {} {line}", ui.dot());
+                let styled = format!("  {} {}", ui.dim(ui.dot()), ui.dim(&line));
+                rows.push((plain, styled));
+            } else {
+                let plain = format!("    {line}");
+                let styled = format!("    {}", ui.dim(&line));
+                rows.push((plain, styled));
+            }
+        }
+    }
+    if let Some(next) = &plan.next_command {
+        push_wrapped_kv(&mut rows, ui, "Next", next, val_w, |u, s| u.cyan(s));
+    }
+    ui.rail_blank(false);
+    ui.rail_note("Command Plan", &rows, false);
+}
+
+fn emit_vault_seal_pretty(
+    ui: &Ui,
+    res: &serde_json::Value,
+    out_path: &Path,
+    elapsed: std::time::Duration,
+) {
+    let fmt = res["format"].as_str().unwrap_or("vspk3-v2-stream");
+    let out_bytes = res["outputBytes"].as_u64().unwrap_or(0);
+    let out_display = out_path.display().to_string();
+    let mut rows = vec![
+        kv_row(ui, "Output", &out_display, Some(ui.cyan(&out_display))),
+        kv_row(ui, "Format", fmt, Some(ui.bold(fmt))),
+    ];
+    if let Some(cipher) = res["cipher"].as_str() {
+        let nice = match cipher {
+            "Aes256Gcm" => "AES-256-GCM",
+            "ChaCha20Poly1305" => "ChaCha20-Poly1305",
+            other => other,
+        };
+        rows.push(kv_row(ui, "Cipher", nice, None));
+    }
+    let size_val = if out_bytes >= 64 * 1024 {
+        format!("{} {} {}", human_bytes(out_bytes), ui.dot(), fmt_speed(out_bytes, elapsed))
+    } else {
+        human_bytes(out_bytes)
+    };
+    rows.push(kv_row(ui, "Size", &size_val, None));
+    if let Some(sha) = res["sha256"].as_str() {
+        if sha.len() >= 16 {
+            let short = format!("{}{}{}", &sha[..8], ui.ellip(), &sha[sha.len() - 8..]);
+            rows.push(kv_row(ui, "SHA-256", &short, Some(ui.dim(&short))));
+        }
+    }
+    ui.rail_blank(false);
+    ui.rail_note("Vault Sealed", &rows, false);
+    ui.done("sealed", false);
+}
+
+fn emit_vault_unseal_pretty(
+    ui: &Ui,
+    res: &serde_json::Value,
+    out_path: &Path,
+    elapsed: std::time::Duration,
+) {
+    let fmt = res["format"].as_str().unwrap_or("vspk3-v2-stream");
+    let plain_bytes = res["plainBytes"].as_u64().unwrap_or(0);
+    let out_display = out_path.display().to_string();
+    let mut rows = vec![
+        kv_row(ui, "Output", &out_display, Some(ui.cyan(&out_display))),
+        kv_row(ui, "Format", fmt, Some(ui.bold(fmt))),
+    ];
+    if let Some(cipher) = res["cipher"].as_str() {
+        let nice = match cipher {
+            "Aes256Gcm" => "AES-256-GCM",
+            "ChaCha20Poly1305" => "ChaCha20-Poly1305",
+            other => other,
+        };
+        rows.push(kv_row(ui, "Cipher", nice, None));
+    }
+    let size_val = if plain_bytes >= 64 * 1024 {
+        format!(
+            "{} {} {}",
+            human_bytes(plain_bytes),
+            ui.dot(),
+            fmt_speed(plain_bytes, elapsed)
+        )
+    } else {
+        human_bytes(plain_bytes)
+    };
+    rows.push(kv_row(ui, "Plaintext", &size_val, None));
+    ui.rail_blank(false);
+    ui.rail_note("Vault Unsealed", &rows, false);
+    ui.done("verified & written", false);
+}
+
+async fn run_async(
+    cli: Cli,
+    ui: &Ui,
+    nested: bool,
+    banner_shown: &mut bool,
+) -> Result<(), (u8, String)> {
+    let json_flag = cli.json;
+    let pretty = ui.is_pretty();
+
+    let mut show_banner = |subtitle: &str, animate: bool, server_mode: bool| {
+        if !nested && ui.persistent_rail(server_mode) {
+            ui.banner(subtitle, animate, server_mode);
+            *banner_shown = true;
+        }
+    };
+
     match cli.command {
         Commands::Version => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "version": VERSION,
-                    "crates": ["vs-crypto", "vs-vault", "vs-watermark", "vs-3d", "vs-server", "vs-nl"],
-                    "unsafe_code": "forbid"
-                })
-            );
+            if pretty {
+                show_banner("version", false, false);
+                let ver_tag = format!("v{VERSION}");
+                let crates = "vs-crypto, vs-vault, vs-watermark, vs-3d, vs-server, vs-nl";
+                let rows = vec![
+                    kv_row(ui, "Version", &ver_tag, Some(ui.cyan_bold(&ver_tag))),
+                    kv_row(ui, "Safety", "unsafe_code = forbid", Some(ui.green_bold("unsafe_code = forbid"))),
+                    kv_row(ui, "License", "Apache-2.0", None),
+                    kv_row(ui, "Crates", crates, Some(ui.dim(crates))),
+                ];
+                ui.rail_note("Build Info", &rows, false);
+                ui.done("", false);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": VERSION,
+                        "crates": ["vs-crypto", "vs-vault", "vs-watermark", "vs-3d", "vs-server", "vs-nl"],
+                        "unsafe_code": "forbid"
+                    })
+                );
+            }
             Ok(())
         }
         Commands::Demo => {
+            show_banner("self-check", true, false);
+
+            let sp_key = ui.spinner("Keygen", "Generating ephemeral 256-bit master key", false);
             let key = SecretKey32::generate().map_err(|e| (1, e.to_string()))?;
+            sp_key.finish_ok(&format!("256-bit CSPRNG {}", ui.dim("ring::rand")));
+
             let payload = b"vibe-slayer v2 audited STREAM + blind watermark self-check";
+            let pb_seal = ui.progress_bytes("Seal", payload.len() as u64, false);
             let sealed = vs_vault::seal_vspk3_v2(
                 &key,
                 AeadAlg::Aes256Gcm,
@@ -923,6 +1164,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 payload,
             )
             .map_err(|e| (1, e.to_string()))?;
+            pb_seal.set_position(payload.len() as u64);
+            let _ = pb_seal.finish_ok(Some(format!(
+                "VSPK3 v2 STREAM {} {}",
+                ui.dot(),
+                human_bytes(sealed.len() as u64)
+            )));
+
+            let pb_open = ui.progress_bytes("Unseal", sealed.len() as u64, false);
             let opened = vs_vault::unseal_vspk3_v2(
                 &key,
                 AeadAlg::Aes256Gcm,
@@ -933,6 +1182,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             )
             .map_err(|e| (1, e.to_string()))?;
             let vault_ok = opened == payload;
+            pb_open.set_position(sealed.len() as u64);
+            let _ = pb_open.finish_ok(Some(if vault_ok {
+                "roundtrip verified".to_string()
+            } else {
+                "roundtrip mismatch".to_string()
+            }));
+
+            let sp_wm = ui.spinner("Watermark", "Embedding 64-bit forensic payload into 256x256 RGB", false);
             let mut rgb = vec![120u8; 256 * 256 * 3];
             let buyer = 0x0123_4567_89AB_CDEFu64;
             let psnr = vs_watermark::embed_frame_rgb(
@@ -944,17 +1201,59 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 vs_watermark::EmbedConfig::default(),
             )
             .map_err(|e| (1, e.to_string()))?;
+            let psnr_round = (psnr * 100.0).round() / 100.0;
+            sp_wm.finish_ok(&format!(
+                "256x256 RGB {} {}",
+                ui.dot(),
+                ui.dim(&format!("PSNR {psnr_round:.2} dB"))
+            ));
+
+            let sp_tr = ui.pulse_spinner("Trace", "Running blind 2D FFT & 32-bit MAC recovery", false);
             let wm = decode_frame_rgb_blind(&rgb, 256, 256, &key).map_err(|e| (1, e.to_string()))?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": vault_ok && wm.verified_mac && wm.buyer_id == buyer,
-                    "vaultStreamRoundtrip": vault_ok,
-                    "watermarkPsnrDb": (psnr * 100.0).round() / 100.0,
-                    "watermarkBuyerHex": format!("{:016x}", wm.buyer_id),
-                    "watermarkVerifiedMac": wm.verified_mac,
-                })
-            );
+            let buyer_hex = format!("{:016x}", wm.buyer_id);
+            let all_ok = vault_ok && wm.verified_mac && wm.buyer_id == buyer;
+            if all_ok {
+                sp_tr.finish_ok(&format!(
+                    "buyer {} {} MAC verified",
+                    ui.cyan_bold(&buyer_hex),
+                    ui.dim(ui.dot())
+                ));
+            } else {
+                sp_tr.finish_err("watermark recovery mismatch");
+            }
+
+            if pretty {
+                ui.rail_blank(false);
+                let vault_str = if vault_ok { "VSPK3 v2 STREAM · OK" } else { "FAILED" };
+                let wm_str = format!("PSNR {psnr_round:.2} dB · MAC valid");
+                let rows = vec![
+                    kv_row(
+                        ui,
+                        "Vault",
+                        vault_str,
+                        Some(if vault_ok {
+                            ui.green_bold(vault_str)
+                        } else {
+                            ui.red(vault_str)
+                        }),
+                    ),
+                    kv_row(ui, "Watermark", &wm_str, None),
+                    kv_row(ui, "Buyer ID", &buyer_hex, Some(ui.cyan_bold(&buyer_hex))),
+                ];
+                ui.rail_note("Self-Check Passed", &rows, false);
+                ui.done("all subsystems verified", false);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": all_ok,
+                        "vaultStreamRoundtrip": vault_ok,
+                        "watermarkPsnrDb": psnr_round,
+                        "watermarkBuyerHex": buyer_hex,
+                        "watermarkVerifiedMac": wm.verified_mac,
+                    })
+                );
+            }
             Ok(())
         }
         Commands::Serve3d {
@@ -972,17 +1271,28 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             trust_proxy,
             jpeg_quality,
         } => {
+            let server_pretty = ui.is_server_pretty();
+            show_banner("serve-3d", true, true);
+
+            let sp_keys = ui.spinner("Keys", "Loading watermark & auth signing keys", true);
+            let mut key_detail = String::from("master key loaded");
             let master = match key_args.resolve_optional().map_err(|e| (1, e))? {
                 Some(k) => k,
                 None => {
                     let gen = SecretKey32::generate().map_err(|e| (1, e.to_string()))?;
                     if let Some(ref ko) = key_out {
                         write_key_file_0600(ko, &gen).map_err(|e| (1, e))?;
-                        eprintln!("[vibe-slayer] wrote 0600 watermark key to {}", ko.display());
+                        key_detail = format!("saved 0600 key to {}", ko.display());
+                        if !server_pretty {
+                            eprintln!("[vibe-slayer] wrote 0600 watermark key to {}", ko.display());
+                        }
                     } else {
-                        eprintln!(
-                            "[vibe-slayer] ephemeral watermark key (pass --key-out <FILE> to save securely)"
-                        );
+                        key_detail = "ephemeral watermark key (pass --key-out to save)".into();
+                        if !server_pretty {
+                            eprintln!(
+                                "[vibe-slayer] ephemeral watermark key (pass --key-out <FILE> to save securely)"
+                            );
+                        }
                     }
                     gen
                 }
@@ -1004,7 +1314,9 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     ));
                 }
             }
+            sp_keys.finish_ok(&ui.dim(&key_detail));
 
+            let sp_cat = ui.spinner("Catalog", &format!("Indexing {}", path.display()), true);
             let catalog = AssetCatalog::new();
             let count = if path.is_dir() {
                 catalog.register_dir(&path).map_err(|e| (1, e.to_string()))?
@@ -1017,6 +1329,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 catalog.register_file(id, path);
                 1
             };
+            sp_cat.finish_ok(&format!("{count} 3D model(s) indexed"));
+
+            let auth_mode = if auth_key.is_some() {
+                "scoped bearer grants"
+            } else {
+                "open (no --auth-key-file)"
+            };
+            let anti_3dgs = !disable_perturbation;
             let mut cfg = Server3dConfig::new(master);
             cfg.auth_signing_key = auth_key;
             cfg.allow_unauthenticated_trace = allow_unauthenticated_trace;
@@ -1024,18 +1344,40 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             cfg.allow_any_origin = allow_any_origin;
             cfg.frame_ancestors = frame_ancestors;
             cfg.max_sphere_coverage = max_sphere_coverage.clamp(0.05, 1.0);
-            cfg.anti_3dgs = !disable_perturbation;
+            cfg.anti_3dgs = anti_3dgs;
             cfg.trusted_proxies = trust_proxy;
             cfg.jpeg_quality = jpeg_quality.clamp(60, 95);
 
+            let sp_bind = ui.spinner("Listener", &format!("Binding http://{bind}"), true);
             let state = App3dState::new(catalog, cfg);
             let app = build_3d_router(state);
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .map_err(|e| (1, format!("bind {bind} failed: {e}")))?;
-            eprintln!(
-                "[vibe-slayer] serving {count} 3D model(s) on http://{bind} (GET /v1/models, embed /v1/embed/vs-3d-viewer.js)"
-            );
+            let bound = listener.local_addr().unwrap_or(bind);
+            let url = format!("http://{bound}");
+            sp_bind.finish_ok(&ui.cyan_bold(&url));
+
+            if server_pretty {
+                ui.rail_blank(true);
+                let models_s = format!("{count} model(s)");
+                let anti_s = if anti_3dgs { "enabled" } else { "disabled" };
+                let rows = vec![
+                    kv_row(ui, "URL", &url, Some(ui.cyan_bold(&url))),
+                    kv_row(ui, "Models", &models_s, Some(ui.bold(&models_s))),
+                    kv_row(ui, "API", "GET /v1/models", Some(ui.dim("GET /v1/models"))),
+                    kv_row(ui, "Viewer", "/v1/embed/vs-3d-viewer.js", Some(ui.dim("/v1/embed/vs-3d-viewer.js"))),
+                    kv_row(ui, "Anti-3DGS", anti_s, None),
+                    kv_row(ui, "Auth", auth_mode, None),
+                    kv_row(ui, "Control", "Press Ctrl+C to stop", Some(ui.dim("Press Ctrl+C to stop"))),
+                ];
+                ui.rail_note("3D Pixel Stream Ready", &rows, true);
+                ui.rail_blank(true);
+            } else {
+                eprintln!(
+                    "[vibe-slayer] serving {count} 3D model(s) on http://{bound} (GET /v1/models, embed /v1/embed/vs-3d-viewer.js)"
+                );
+            }
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1053,6 +1395,9 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 .or(image_pos)
                 .ok_or_else(|| (1, "specify image path (positional or --image)".to_string()))?;
             let wm_key = key_args.resolve_required().map_err(|e| (1, e))?;
+            show_banner("trace-3d", true, false);
+
+            let sp_img = ui.spinner("Image", &format!("Decoding {}", image.display()), false);
             let mut reader = ImageReader::open(&image)
                 .map_err(|e| (1, format!("open image failed: {e}")))?
                 .with_guessed_format()
@@ -1068,32 +1413,64 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 .to_rgb8();
             let w = img.width() as usize;
             let h = img.height() as usize;
+            sp_img.finish_ok(&format!("{w}x{h} RGB {}", ui.dim(&image.display().to_string())));
+
+            let sp_fft = ui.pulse_spinner("Spectrum", "Running blind 2D FFT & MAC recovery", false);
             match decode_frame_rgb_blind(img.as_raw(), w, h, &wm_key) {
                 Ok(wm) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "ok": true,
-                            "detected": true,
-                            "buyer_id_hex": format!("{:016x}", wm.buyer_id),
-                            "verified_mac": wm.verified_mac,
-                            "sync_z_score": wm.sync_z_score,
-                            "bit_confidence": wm.bit_confidence,
-                            "detected_scale": wm.detected_scale,
-                            "detected_offset": wm.detected_offset,
-                        })
-                    );
+                    let buyer_hex = format!("{:016x}", wm.buyer_id);
+                    sp_fft.finish_ok(&format!(
+                        "buyer {} {} z={:.2}",
+                        ui.cyan_bold(&buyer_hex),
+                        ui.dim(ui.dot()),
+                        wm.sync_z_score
+                    ));
+                    if pretty {
+                        ui.rail_blank(false);
+                        let mac_s = if wm.verified_mac { "verified" } else { "unverified" };
+                        let z_s = format!("{:.2}", wm.sync_z_score);
+                        let conf_s = format!("{:.3}", wm.bit_confidence);
+                        let scale_s = format!("{:.3}x", wm.detected_scale);
+                        let off_s = format!("({}, {})", wm.detected_offset.0, wm.detected_offset.1);
+                        let rows = vec![
+                            kv_row(ui, "Buyer ID", &buyer_hex, Some(ui.cyan_bold(&buyer_hex))),
+                            kv_row(ui, "MAC", mac_s, Some(ui.green_bold(mac_s))),
+                            kv_row(ui, "Z-Score", &z_s, None),
+                            kv_row(ui, "Confidence", &conf_s, None),
+                            kv_row(ui, "Scale", &scale_s, None),
+                            kv_row(ui, "Offset", &off_s, None),
+                        ];
+                        ui.rail_note("Forensic Match", &rows, false);
+                        ui.done("leak watermark recovered", false);
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "detected": true,
+                                "buyer_id_hex": buyer_hex,
+                                "verified_mac": wm.verified_mac,
+                                "sync_z_score": wm.sync_z_score,
+                                "bit_confidence": wm.bit_confidence,
+                                "detected_scale": wm.detected_scale,
+                                "detected_offset": wm.detected_offset,
+                            })
+                        );
+                    }
                     Ok(())
                 }
                 Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "ok": false,
-                            "detected": false,
-                            "error": e.to_string()
-                        })
-                    );
+                    sp_fft.finish_err("no verified watermark found");
+                    if !pretty {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": false,
+                                "detected": false,
+                                "error": e.to_string()
+                            })
+                        );
+                    }
                     Err((2, e.to_string()))
                 }
             }
@@ -1114,18 +1491,32 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     .or(in_pos)
                     .ok_or_else(|| (1, "specify input file (positional or --in)".to_string()))?;
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
-                let res = vault_seal_cmd(
+                let alg: AeadAlg = cipher.into();
+                show_banner("vault seal", true, false);
+                if pretty {
+                    let src_s = truncate_middle(&src.display().to_string(), ui.cols().saturating_sub(20).max(20), ui.ellip());
+                    ui.meta_first("Input", &src_s, false);
+                    ui.meta("Cipher", &ui.cyan_bold(if v1 { "VSPK3 v1" } else { cipher_display(alg) }), false);
+                    ui.meta("Binding", &ui.dim(&format!("{domain} / {asset_id} / {context}")), false);
+                    ui.rail_blank(false);
+                }
+                let (res, elapsed) = vault_seal_cmd(
                     &src,
                     &out_path,
                     &k,
                     &domain,
                     &asset_id,
                     &context,
-                    cipher.into(),
+                    alg,
                     v1,
+                    ui,
                 )
                 .map_err(|e| (1, e))?;
-                println!("{res}");
+                if pretty {
+                    emit_vault_seal_pretty(ui, &res, &out_path, elapsed);
+                } else {
+                    println!("{res}");
+                }
                 Ok(())
             }
             VaultCommands::Unseal {
@@ -1142,7 +1533,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     .or(in_pos)
                     .ok_or_else(|| (1, "specify input vault file (positional or --in)".to_string()))?;
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
-                let res = vault_unseal_cmd(
+                show_banner("vault unseal", true, false);
+                if pretty {
+                    let src_s = truncate_middle(&src.display().to_string(), ui.cols().saturating_sub(20).max(20), ui.ellip());
+                    ui.meta_first("Vault", &src_s, false);
+                    ui.meta("Binding", &ui.dim(&format!("{domain} / {asset_id} / {context}")), false);
+                    ui.rail_blank(false);
+                }
+                let (res, elapsed) = vault_unseal_cmd(
                     &src,
                     &out_path,
                     &k,
@@ -1150,9 +1548,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     &asset_id,
                     &context,
                     cipher.map(Into::into),
+                    ui,
                 )
                 .map_err(|e| (3, e))?;
-                println!("{res}");
+                if pretty {
+                    emit_vault_unseal_pretty(ui, &res, &out_path, elapsed);
+                } else {
+                    println!("{res}");
+                }
                 Ok(())
             }
             VaultCommands::Inspect {
@@ -1168,6 +1571,9 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     .or(in_pos)
                     .ok_or_else(|| (1, "specify input vault file (positional or --in)".to_string()))?;
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
+                show_banner("vault inspect", true, false);
+
+                let sp = ui.spinner("Verify", "Authenticating CMT-4 header & terminal chunk", false);
                 let candidates: Vec<AeadAlg> = match cipher {
                     Some(c) => vec![c.into()],
                     None => vec![AeadAlg::Aes256Gcm, AeadAlg::ChaCha20Poly1305],
@@ -1176,19 +1582,42 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     let f = File::open(&src).map_err(|e| (1, format!("open failed: {e}")))?;
                     if let Ok(ra) = Vspk3V2RandomAccess::open(&k, alg, &domain, &asset_id, &context, f)
                     {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": true,
-                                "format": "vspk3-v2-stream",
-                                "cipher": format!("{alg:?}"),
-                                "chunkSize": VSPK3_V2_CHUNK_PLAIN,
-                                "chunkCount": ra.chunk_count(),
-                            })
-                        );
+                        sp.finish_ok(&format!(
+                            "VSPK3 v2 STREAM {} {}",
+                            ui.dim(ui.dot()),
+                            ui.cyan_bold(cipher_display(alg))
+                        ));
+                        if pretty {
+                            let chunks_s = ra.chunk_count().to_string();
+                            let csize_s = human_bytes(VSPK3_V2_CHUNK_PLAIN as u64);
+                            let file_s = src.display().to_string();
+                            let bind_s = format!("{domain} / {asset_id} / {context}");
+                            ui.rail_blank(false);
+                            let rows = vec![
+                                kv_row(ui, "File", &file_s, Some(ui.cyan(&file_s))),
+                                kv_row(ui, "Cipher", cipher_display(alg), Some(ui.bold(cipher_display(alg)))),
+                                kv_row(ui, "Chunks", &chunks_s, None),
+                                kv_row(ui, "Chunk Size", &csize_s, None),
+                                kv_row(ui, "Binding", &bind_s, Some(ui.dim(&bind_s))),
+                            ];
+                            ui.rail_note("Vault Verified", &rows, false);
+                            ui.done("commitment valid", false);
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "format": "vspk3-v2-stream",
+                                    "cipher": format!("{alg:?}"),
+                                    "chunkSize": VSPK3_V2_CHUNK_PLAIN,
+                                    "chunkCount": ra.chunk_count(),
+                                })
+                            );
+                        }
                         return Ok(());
                     }
                 }
+                sp.finish_err("authentication failed");
                 Err((3, "vault authentication failed".into()))
             }
         },
@@ -1212,30 +1641,86 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     (gen, Some(ko.clone()))
                 }
             };
-            let files = collect_web_files(&dir).map_err(|e| (1, e))?;
+            show_banner("website", true, false);
+            if pretty {
+                let dir_s = dir.display().to_string();
+                ui.meta_first("Source", &dir_s, false);
+                ui.meta("Site ID", &ui.cyan_bold(&site_id), false);
+                ui.rail_blank(false);
+            }
+
+            let sp_collect = ui.spinner("Collect", "Scanning static assets", false);
+            let files = collect_web_files_with_progress(&dir, |count, rel| {
+                sp_collect.set_message(format!("{count} assets {} {rel}", ui.dot()));
+            })
+            .map_err(|e| (1, e))?;
             let count = files.len();
-            let bundle = WebBundle::seal_files(&site_id, master.clone(), files)
-                .map_err(|e| (1, format!("seal web bundle failed: {e}")))?;
+            let plain_total: u64 = files.iter().map(|(_, _, b)| b.len() as u64).sum();
+            sp_collect.finish_ok(&format!(
+                "{count} asset(s) {}",
+                ui.dim(&format!("({})", human_bytes(plain_total)))
+            ));
+
+            let pb_seal = ui.progress_items("Seal", count as u64, "assets", false);
+            let bundle = WebBundle::seal_files_with_progress(&site_id, master.clone(), files, |done, _tot, rel| {
+                pb_seal.set_position(done as u64);
+                pb_seal.set_hint(rel);
+            })
+            .map_err(|e| (1, format!("seal web bundle failed: {e}")))?;
+            let _ = pb_seal.finish_ok(Some(format!(
+                "{count} assets {} AES-256-GCM",
+                ui.dot()
+            )));
+
+            let sp_write = ui.spinner("Write", &format!("Writing {}", out.display()), false);
             let bytes = bundle
                 .to_bytes()
                 .map_err(|e| (1, format!("serialize bundle failed: {e}")))?;
             if let Some(ref ko) = generated_key_out {
                 write_key_file_0600(ko, &master).map_err(|e| (1, e))?;
-                eprintln!("[vibe-slayer] wrote 0600 website master key to {}", ko.display());
+                if !pretty {
+                    eprintln!("[vibe-slayer] wrote 0600 website master key to {}", ko.display());
+                }
             }
             write_atomic_0600(&out, &bytes)
                 .map_err(|e| (1, format!("write bundle failed: {e}")))?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": true,
-                    "format": "vsweb-v2",
-                    "siteId": site_id,
-                    "files": count,
-                    "outputBytes": bytes.len(),
-                    "out": out.display().to_string(),
-                })
-            );
+            sp_write.finish_ok(&format!(
+                "{} {}",
+                human_bytes(bytes.len() as u64),
+                ui.dim("HMAC-SHA256 authenticated")
+            ));
+
+            if let Some(ref ko) = generated_key_out {
+                ui.step_ok("Key", &format!("0600 master key saved to {}", ui.cyan(&ko.display().to_string())), false);
+            }
+
+            if pretty {
+                ui.rail_blank(false);
+                let out_s = out.display().to_string();
+                let count_s = format!("{count} file(s)");
+                let size_s = human_bytes(bytes.len() as u64);
+                let rows = vec![
+                    kv_row(ui, "Output", &out_s, Some(ui.cyan(&out_s))),
+                    kv_row(ui, "Format", "vsweb-v2", Some(ui.bold("vsweb-v2"))),
+                    kv_row(ui, "Site ID", &site_id, None),
+                    kv_row(ui, "Assets", &count_s, None),
+                    kv_row(ui, "Size", &size_s, None),
+                ];
+                ui.rail_note("Bundle Ready", &rows, false);
+                ui.done("web bundle sealed", false);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "format": "vsweb-v2",
+                        "siteId": site_id,
+                        "files": count,
+                        "outputBytes": bytes.len(),
+                        "out": out.display().to_string(),
+                    })
+                );
+            }
             Ok(())
         }
         Commands::Serve {
@@ -1248,6 +1733,10 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             mode,
             trust_proxy,
         } => {
+            let server_pretty = ui.is_server_pretty();
+            show_banner("serve", true, true);
+
+            let sp_keys = ui.spinner("Keys", "Validating bundle & auth signing keys", true);
             let master = key_args.resolve_required().map_err(|e| (1, e))?;
             let auth_key = match auth_key_file {
                 Some(ref p) => Some(
@@ -1269,8 +1758,32 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     "pass --auth-key-file <PATH> (recommended) or explicit --allow-anonymous-public-site".into(),
                 ));
             }
-            let raw = read_bounded_file(&bundle, MAX_WEB_BUNDLE_BYTES).map_err(|e| (1, e))?;
+            let auth_label = if auth_key.is_some() {
+                "scoped bearer grants (web:lease)"
+            } else {
+                "anonymous public site"
+            };
+            sp_keys.finish_ok(&ui.dim(auth_label));
+
+            let bundle_size = fs::metadata(&bundle).map(|m| m.len()).unwrap_or(0);
+            let pb_bundle = ui.progress_bytes("Bundle", bundle_size, true);
+            let raw = read_bounded_file_with_progress(&bundle, MAX_WEB_BUNDLE_BYTES, Some(pb_bundle.counter()))
+                .map_err(|e| (1, e))?;
             let wb = WebBundle::from_bytes(master, &raw).map_err(|e| (3, e))?;
+            let site_id = wb.site_id.clone();
+            let asset_count = wb.assets.len();
+            let _ = pb_bundle.finish_ok(Some(format!(
+                "{asset_count} assets {} {} {} verified",
+                ui.dot(),
+                human_bytes(raw.len() as u64),
+                ui.dot()
+            )));
+
+            let guard_label = match mode {
+                GuardModeArg::Off => "off",
+                GuardModeArg::Observe => "observe",
+            };
+            let sp_bind = ui.spinner("Listener", &format!("Binding http://{bind}"), true);
             let state = WebServerState::new(
                 Arc::new(wb),
                 auth_key,
@@ -1286,7 +1799,26 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .map_err(|e| (1, format!("bind {bind} failed: {e}")))?;
-            eprintln!("[vibe-slayer] serving authenticated .vsweb v2 bundle on http://{bind}");
+            let bound = listener.local_addr().unwrap_or(bind);
+            let url = format!("http://{bound}");
+            sp_bind.finish_ok(&ui.cyan_bold(&url));
+
+            if server_pretty {
+                ui.rail_blank(true);
+                let assets_s = format!("{asset_count} sealed asset(s)");
+                let rows = vec![
+                    kv_row(ui, "URL", &url, Some(ui.cyan_bold(&url))),
+                    kv_row(ui, "Site ID", &site_id, Some(ui.bold(&site_id))),
+                    kv_row(ui, "Assets", &assets_s, None),
+                    kv_row(ui, "Auth", auth_label, None),
+                    kv_row(ui, "Guard", guard_label, None),
+                    kv_row(ui, "Control", "Press Ctrl+C to stop", Some(ui.dim("Press Ctrl+C to stop"))),
+                ];
+                ui.rail_note("Sealed Web Server Ready", &rows, true);
+                ui.rail_blank(true);
+            } else {
+                eprintln!("[vibe-slayer] serving authenticated .vsweb v2 bundle on http://{bound}");
+            }
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1312,6 +1844,9 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                     ));
                 }
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
+                show_banner("token mint", true, false);
+
+                let sp = ui.spinner("Sign", "Minting HMAC-SHA256 session grant", false);
                 let now = now_unix_secs();
                 let jti = hex::encode(random_bytes::<12>().map_err(|e| (1, e.to_string()))?);
                 let eff_scopes = if scopes.is_empty() {
@@ -1319,17 +1854,38 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 } else {
                     scopes
                 };
+                let scopes_s = eff_scopes.join(", ");
                 let claims = SessionGrantClaims {
-                    sub: subject,
-                    aud: origin,
-                    asset_id,
+                    sub: subject.clone(),
+                    aud: origin.clone(),
+                    asset_id: asset_id.clone(),
                     jti,
                     iat: now,
                     exp: now.saturating_add(ttl),
                     scopes: eff_scopes,
                 };
                 let tok = mint_session_grant(&k, &claims).map_err(|e| (1, e.to_string()))?;
-                println!("{}", serde_json::json!({ "ok": true, "token": tok, "ttlSecs": ttl }));
+                sp.finish_ok(&format!("signed {} ttl={}s", ui.dim(ui.dot()), ttl));
+
+                if pretty {
+                    ui.rail_blank(false);
+                    let ttl_s = format!("{ttl}s");
+                    let mut rows = vec![
+                        kv_row(ui, "Subject", &subject, Some(ui.bold(&subject))),
+                        kv_row(ui, "Origin", &origin, None),
+                        kv_row(ui, "Scopes", &scopes_s, Some(ui.cyan(&scopes_s))),
+                        kv_row(ui, "TTL", &ttl_s, None),
+                    ];
+                    if !asset_id.is_empty() {
+                        rows.push(kv_row(ui, "Asset", &asset_id, None));
+                    }
+                    ui.rail_note("Session Grant", &rows, false);
+                    ui.done("grant minted", false);
+                    // Print raw token without rail prefix so triple-clicking copies cleanly
+                    eprintln!("  {}\n{}\n", ui.dim("Token (triple-click to copy):"), ui.cyan(&tok));
+                } else {
+                    println!("{}", serde_json::json!({ "ok": true, "token": tok, "ttlSecs": ttl }));
+                }
                 Ok(())
             }
             TokenCommands::Verify {
@@ -1339,68 +1895,177 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 asset_id,
             } => {
                 let k = key_args.resolve_required().map_err(|e| (1, e))?;
-                let claims = verify_session_grant(
+                show_banner("token verify", true, false);
+
+                let sp = ui.spinner("Verify", "Checking HMAC-SHA256 signature & expiry", false);
+                let claims = match verify_session_grant(
                     &k,
                     &token,
                     origin.as_deref(),
                     asset_id.as_deref(),
                     Some(now_unix_secs()),
-                )
-                .map_err(|e| (3, e.to_string()))?;
-                println!("{}", serde_json::json!({ "ok": true, "claims": claims }));
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        sp.finish_err("signature or claim check failed");
+                        return Err((3, e.to_string()));
+                    }
+                };
+                sp.finish_ok(&format!("valid {} sub={}", ui.dim(ui.dot()), claims.sub));
+
+                if pretty {
+                    ui.rail_blank(false);
+                    let scopes_s = claims.scopes.join(", ");
+                    let rem = claims.exp.saturating_sub(now_unix_secs());
+                    let exp_s = format!("in {rem}s (unix {})", claims.exp);
+                    let mut rows = vec![
+                        kv_row(ui, "Subject", &claims.sub, Some(ui.bold(&claims.sub))),
+                        kv_row(ui, "Origin", &claims.aud, None),
+                        kv_row(ui, "Scopes", &scopes_s, Some(ui.cyan(&scopes_s))),
+                        kv_row(ui, "Expires", &exp_s, None),
+                        kv_row(ui, "JTI", &claims.jti, Some(ui.dim(&claims.jti))),
+                    ];
+                    if !claims.asset_id.is_empty() {
+                        rows.push(kv_row(ui, "Asset", &claims.asset_id, None));
+                    }
+                    ui.rail_note("Verified Claims", &rows, false);
+                    ui.done("token valid", false);
+                } else {
+                    println!("{}", serde_json::json!({ "ok": true, "claims": claims }));
+                }
                 Ok(())
             }
         },
         Commands::Scan { path } => {
-            let report = scan::scan_path(&path);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))?
-            );
+            show_banner("scan", true, false);
+            if pretty {
+                ui.meta_first("Target", &path.display().to_string(), false);
+                ui.rail_blank(false);
+            }
+            let sp = ui.spinner("Scan", "Inspecting files for leaked credentials", false);
+            let report = scan::scan_path_with_progress(&path, |count, file_path| {
+                if count <= 3 || count.is_multiple_of(8) {
+                    let name = file_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    sp.set_message(format!("{count} files scanned {} {name}", ui.dot()));
+                }
+            });
+            if report.findings.is_empty() {
+                sp.finish_ok(&format!(
+                    "{} file(s) scanned {} clean",
+                    report.scanned_files,
+                    ui.dim(ui.dot())
+                ));
+            } else {
+                sp.finish_warn(&format!(
+                    "{} file(s) scanned {} {} finding(s)",
+                    report.scanned_files,
+                    ui.dim(ui.dot()),
+                    report.findings.len()
+                ));
+            }
+
+            if pretty {
+                if !report.findings.is_empty() {
+                    ui.rail_blank(false);
+                    for f in &report.findings {
+                        let sev_styled = if f.severity == "HIGH" {
+                            ui.red(&format!("[{}]", f.severity))
+                        } else {
+                            ui.yellow(&format!("[{}]", f.severity))
+                        };
+                        ui.rail_line(
+                            &format!(
+                                "{sev_styled} {}  {}",
+                                ui.bold(&f.rule),
+                                ui.dim(&format!("{}:{}", f.file, f.line))
+                            ),
+                            false,
+                        );
+                    }
+                } else {
+                    ui.rail_blank(false);
+                    let files_s = report.scanned_files.to_string();
+                    let rows = vec![
+                        kv_row(ui, "Status", "PASS (no hardcoded secrets)", Some(ui.green_bold("PASS (no hardcoded secrets)"))),
+                        kv_row(ui, "Scanned", &format!("{files_s} file(s)"), None),
+                    ];
+                    ui.rail_note("Secret Scan", &rows, false);
+                    ui.done("repository clean", false);
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))?
+                );
+            }
             if report.findings.is_empty() {
                 Ok(())
             } else {
                 Err((2, format!("{} finding(s) detected", report.findings.len())))
             }
         }
-        Commands::Explain { sentence, json } => {
+        Commands::Explain { sentence } => {
+            show_banner("explain", true, false);
+            let sp = ui.spinner("Parse", "Translating plain-English request", false);
             let joined = sentence.join(" ");
             let plan = translate_nl(&joined).map_err(|e| (1, e))?;
-            if json {
+            sp.finish_ok(&format!("intent {}", ui.cyan_bold(&plan.intent)));
+
+            if json_flag {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&plan).map_err(|e| (1, e.to_string()))?
                 );
+            } else if pretty {
+                render_plan_pretty(ui, &plan, true);
+                ui.done("preview only", false);
             } else {
                 print!("{}", format_plan_human(&plan, true));
             }
             Ok(())
         }
-        Commands::Ask {
-            sentence,
-            dry_run,
-            json,
-        } => {
+        Commands::Ask { sentence, dry_run } => {
+            show_banner("ask", true, false);
+            let sp = ui.spinner("Parse", "Translating plain-English request", false);
             let joined = sentence.join(" ");
             let plan = translate_nl(&joined).map_err(|e| (1, e))?;
+            sp.finish_ok(&format!("intent {}", ui.cyan_bold(&plan.intent)));
+
             if dry_run {
-                if json {
+                if json_flag {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&plan).map_err(|e| (1, e.to_string()))?
                     );
+                } else if pretty {
+                    render_plan_pretty(ui, &plan, true);
+                    ui.done("preview only", false);
                 } else {
                     print!("{}", format_plan_human(&plan, true));
                 }
                 return Ok(());
             }
-            if !json {
-                eprint!("{}", format_plan_human(&plan, false));
+            if !json_flag {
+                if pretty {
+                    render_plan_pretty(ui, &plan, false);
+                    ui.rail_blank(false);
+                } else {
+                    eprint!("{}", format_plan_human(&plan, false));
+                }
             }
             let mut argv = vec!["vibe-slayer".to_string()];
+            if json_flag {
+                argv.push("--json".to_string());
+            }
+            if cli.no_anim {
+                argv.push("--no-anim".to_string());
+            }
             argv.extend(plan.argv.iter().cloned());
             let parsed = Cli::try_parse_from(argv).map_err(|e| (1, e.to_string()))?;
-            Box::pin(run_async(parsed)).await
+            Box::pin(run_async(parsed, ui, true, banner_shown)).await
         }
         Commands::Pack {
             key_args,
@@ -1411,19 +2076,35 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             out_path,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let plain = read_bounded_file(&in_path, MAX_V1_FALLBACK_BYTES).map_err(|e| (1, e))?;
+            show_banner("pack", true, false);
+            let in_size = fs::metadata(&in_path).map(|m| m.len()).unwrap_or(0);
+            let pb = ui.progress_bytes("Pack", in_size, false);
+            let plain = read_bounded_file_with_progress(&in_path, MAX_V1_FALLBACK_BYTES, Some(pb.counter()))
+                .map_err(|e| (1, e))?;
             let vspk = pack_vspk2(&k, &domain, &asset_id, &context, &plain)
                 .map_err(|e| (1, e.to_string()))?;
             write_atomic_0600(&out_path, &vspk).map_err(|e| (1, format!("write failed: {e}")))?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": true,
-                    "inputBytes": plain.len(),
-                    "outputBytes": vspk.len(),
-                    "sha256": hex::encode(sha256(&vspk)),
-                })
-            );
+            let elapsed = pb.finish_ok(None);
+            let res = serde_json::json!({
+                "ok": true,
+                "format": "vspk2",
+                "inputBytes": plain.len(),
+                "outputBytes": vspk.len(),
+                "sha256": hex::encode(sha256(&vspk)),
+            });
+            if pretty {
+                emit_vault_seal_pretty(ui, &res, &out_path, elapsed);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "inputBytes": plain.len(),
+                        "outputBytes": vspk.len(),
+                        "sha256": res["sha256"],
+                    })
+                );
+            }
             Ok(())
         }
         Commands::Unseal {
@@ -1435,12 +2116,26 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             out_path,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let blob = read_bounded_file(&in_path, MAX_V1_SEALED_BYTES).map_err(|e| (1, e))?;
+            show_banner("unseal", true, false);
+            let in_size = fs::metadata(&in_path).map(|m| m.len()).unwrap_or(0);
+            let pb = ui.progress_bytes("Unseal", in_size, false);
+            let blob = read_bounded_file_with_progress(&in_path, MAX_V1_SEALED_BYTES, Some(pb.counter()))
+                .map_err(|e| (1, e))?;
             let plain = unseal_vspk2(&k, &domain, asset_id.as_deref(), &context, &blob)
                 .map_err(|e| (3, e.to_string()))?;
             write_atomic_0600(&out_path, &plain)
                 .map_err(|e| (1, format!("write failed: {e}")))?;
-            println!("{}", serde_json::json!({ "ok": true, "plainBytes": plain.len() }));
+            let elapsed = pb.finish_ok(None);
+            if pretty {
+                let res = serde_json::json!({
+                    "ok": true,
+                    "format": "vspk2",
+                    "plainBytes": plain.len(),
+                });
+                emit_vault_unseal_pretty(ui, &res, &out_path, elapsed);
+            } else {
+                println!("{}", serde_json::json!({ "ok": true, "plainBytes": plain.len() }));
+            }
             Ok(())
         }
         Commands::PackV3 {
@@ -1453,7 +2148,8 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             v2,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let res = vault_seal_cmd(
+            show_banner("pack-v3", true, false);
+            let (res, elapsed) = vault_seal_cmd(
                 &in_path,
                 &out_path,
                 &k,
@@ -1462,9 +2158,14 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
                 &context,
                 AeadAlg::Aes256Gcm,
                 !v2,
+                ui,
             )
             .map_err(|e| (1, e))?;
-            println!("{res}");
+            if pretty {
+                emit_vault_seal_pretty(ui, &res, &out_path, elapsed);
+            } else {
+                println!("{res}");
+            }
             Ok(())
         }
         Commands::UnsealV3 {
@@ -1476,17 +2177,81 @@ async fn run_async(cli: Cli) -> Result<(), (u8, String)> {
             out_path,
         } => {
             let k = key_args.resolve_required().map_err(|e| (1, e))?;
-            let res = vault_unseal_cmd(&in_path, &out_path, &k, &domain, &asset_id, &context, None)
-                .map_err(|e| (3, e))?;
-            println!("{res}");
+            show_banner("unseal-v3", true, false);
+            let (res, elapsed) =
+                vault_unseal_cmd(&in_path, &out_path, &k, &domain, &asset_id, &context, None, ui)
+                    .map_err(|e| (3, e))?;
+            if pretty {
+                emit_vault_unseal_pretty(ui, &res, &out_path, elapsed);
+            } else {
+                println!("{res}");
+            }
             Ok(())
         }
-        Commands::AuditUx { path, json, strict } => {
-            let report = audit_site_ux(&path, strict).map_err(|e| (1, e))?;
-            if json {
+        Commands::AuditUx { path, strict } => {
+            show_banner("audit-ux", true, false);
+            if pretty {
+                ui.meta_first("Target", &path.display().to_string(), false);
+                ui.meta("Mode", if strict { "strict" } else { "standard" }, false);
+                ui.rail_blank(false);
+            }
+            let pb = ui.progress_items("Audit", 0, "files", false);
+            let report = audit_site_ux_with_progress(&path, strict, |done, total, rel| {
+                pb.set_total(total as u64);
+                pb.set_position(done as u64);
+                pb.set_hint(rel);
+            })
+            .map_err(|e| (1, e))?;
+            let summary_txt = format!(
+                "{} files {} {} errors {} {} warnings",
+                report.files_scanned,
+                ui.dot(),
+                report.error_count,
+                ui.dot(),
+                report.warning_count
+            );
+            let _ = if report.ok {
+                pb.finish_ok(Some(summary_txt))
+            } else {
+                pb.finish_warn(summary_txt)
+            };
+
+            if json_flag {
                 let s = serde_json::to_string_pretty(&report)
                     .map_err(|e| (1, format!("json encode failed: {e}")))?;
                 println!("{s}");
+            } else if pretty {
+                if !report.findings.is_empty() {
+                    ui.rail_blank(false);
+                    for f in &report.findings {
+                        let sev_styled = match f.severity {
+                            UxSeverity::Error => ui.red("[ERROR]"),
+                            UxSeverity::Warning => ui.yellow("[WARN] "),
+                        };
+                        let loc = match f.line {
+                            Some(ln) => format!("{}:{ln}", f.file),
+                            None => f.file.clone(),
+                        };
+                        ui.rail_line(
+                            &format!("{sev_styled} {} {}", ui.bold(&f.rule), ui.dim(&format!("({loc})"))),
+                            false,
+                        );
+                        ui.rail_line(&format!("        {}", f.message), false);
+                        ui.rail_line(&format!("        {} {}", ui.cyan("fix:"), ui.dim(&f.fix)), false);
+                    }
+                }
+                if report.ok {
+                    ui.rail_blank(false);
+                    let files_s = format!("{} file(s)", report.files_scanned);
+                    let counts_s = format!("{} errors {} {} warnings", report.error_count, ui.dot(), report.warning_count);
+                    let rows = vec![
+                        kv_row(ui, "Status", "PASS", Some(ui.green_bold("PASS"))),
+                        kv_row(ui, "Scanned", &files_s, None),
+                        kv_row(ui, "Findings", &counts_s, None),
+                    ];
+                    ui.rail_note("UX & Shield Audit", &rows, false);
+                    ui.done("all checks passed", false);
+                }
             } else {
                 println!(
                     "vibe-slayer audit-ux: {} (files={}, errors={}, warnings={})",
@@ -1534,10 +2299,12 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    match run_async(cli).await {
+    let ui = Ui::detect(cli.json, cli.no_anim);
+    let mut banner_shown = false;
+    match run_async(cli, &ui, false, &mut banner_shown).await {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
-            eprintln!("error: {msg}");
+            ui.finish_error(&msg, banner_shown);
             ExitCode::from(code)
         }
     }

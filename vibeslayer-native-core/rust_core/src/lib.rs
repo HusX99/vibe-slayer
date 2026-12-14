@@ -1,4 +1,4 @@
-//! `vibeslayer-core` (`v2.1.7`) — Modular, `#![forbid(unsafe_code)]` library facade.
+//! `vibeslayer-core` (`v2.2.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
 //!
 //! All core capabilities live in standalone, reusable workspace crates:
 //! - [`vs_crypto`]: Audited `ring` (BoringSSL) P-256 ECDH, AES-256-GCM, ChaCha20-Poly1305, HKDF,
@@ -206,11 +206,21 @@ pub mod scan {
     }
 
     pub fn scan_path(root: &Path) -> ScanReport {
+        scan_path_with_progress(root, |_, _| {})
+    }
+
+    /// Scan a file or directory for hardcoded credentials, invoking
+    /// `on_file(scanned_count, path)` for each file inspected.
+    pub fn scan_path_with_progress<F>(root: &Path, mut on_file: F) -> ScanReport
+    where
+        F: FnMut(usize, &Path),
+    {
         let mut findings = Vec::new();
         let mut scanned_files = 0usize;
         if let Ok(meta) = fs::symlink_metadata(root) {
             if meta.is_file() {
                 scanned_files += scan_file_inner(root, &mut findings);
+                on_file(scanned_files, root);
             } else if meta.is_dir() {
                 let mut stack = vec![root.to_path_buf()];
                 while let Some(dir) = stack.pop() {
@@ -233,6 +243,7 @@ pub mod scan {
                             }
                         } else if ft.is_file() {
                             scanned_files += scan_file_inner(&p, &mut findings);
+                            on_file(scanned_files, &p);
                         }
                     }
                 }

@@ -3,6 +3,14 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.2.0] - 2026-12-14
+
+### Added
+- Zero-dependency, `#![forbid(unsafe_code)]` interactive terminal UI (`ui.rs`) across all `vibe-slayer` CLI commands (`demo`, `vault seal/unseal/inspect`, `website`, `serve`, `serve-3d`, `trace-3d`, `token mint/verify`, `scan`, `audit-ux`, `explain`, `ask`, `version`, and legacy `pack`/`unseal`/`pack-v3`/`unseal-v3`): brief cipher-decrypt header, live Braille spinners, bouncing comet pulse bars, 8-stop truecolor cobalt-to-emerald streaming progress bars with real-time `MiB/s`/`GiB/s` throughput, and aligned summary cards calibrated for both dark and light terminals.
+- Global `--json` and `--no-anim` CLI flags (`VIBESLAYER_NO_ANIM=1`, `NO_COLOR=1`, `TERM=dumb`, and `LC_ALL=C` ASCII fallback), keeping piped stdout and non-TTY/CI output 100% pure JSON with zero ANSI overhead.
+- Additive, backward-compatible progress hooks: `WebBundle::seal_files_with_progress`, `audit_site_ux_with_progress`, and `scan::scan_path_with_progress`.
+- One-line SHA-256-verified Linux, macOS, and Windows install commands alongside source build instructions in `README.md`.
+
 ## [2.1.7] - 2026-12-11
 
 ### Changed

@@ -2,7 +2,18 @@
 
 [Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Native Binaries & SDKs](./native-binaries-and-sdks.md)
 
-`vibe-slayer` (`v2.1.7`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
+`vibe-slayer` (`v2.2.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
+
+## Global output and animation options
+
+Interactive terminals display live spinners, truecolor progress bars, and aligned summary cards automatically. Non-TTY pipes and CI suppress animations and ANSI escape codes (`explain` and `audit-ux` remain plain-text reports unless `--json` is passed). Pass `--json` on any one-shot command for guaranteed machine-readable JSON output on stdout; long-running servers (`serve`, `serve-3d`) log plain startup lines to stderr instead.
+
+| Option / Env | Notes |
+| :--- | :--- |
+| `--json` | Global flag supported on every subcommand. Emits strict JSON to stdout on one-shot commands (and disables animations/cards on `serve` / `serve-3d`). |
+| `--no-anim` | Disables live spinners and progress bars while keeping readable summary output. |
+| `VIBESLAYER_NO_ANIM=1` | Environment equivalent of `--no-anim`. |
+| `NO_COLOR=1` | Disables all ANSI color codes (`LC_ALL=C` switches glyphs to plain ASCII). |
 
 ## Key input options
 

@@ -1,4 +1,4 @@
-# `vibeslayer-policy-kit` (`v2.1.7`)
+# `vibeslayer-policy-kit` (`v2.2.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md)
 

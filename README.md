@@ -34,34 +34,48 @@ Minified JavaScript and raw `.glb` or `.safetensors` files take an AI coding age
 
 ## Quickstart
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/HusX99/vibe-slayer/releases), or build from source:
+Install a SHA-256-verified prebuilt binary in one command:
+
+```bash
+# Linux (x86_64 / arm64)
+curl -fsSL https://vibeslayer.temperature0.org/install | bash
+
+# macOS (Apple Silicon)
+curl -fsSL https://vibeslayer.temperature0.org/install | zsh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://vibeslayer.temperature0.org/install.ps1 | iex
+```
+
+Or build from source (also available as prebuilt archives on [GitHub Releases](https://github.com/HusX99/vibe-slayer/releases)):
 
 ```bash
 git clone https://github.com/HusX99/vibe-slayer.git
 cd vibe-slayer
 cargo build --locked --release --bin vibe-slayer
-./target/release/vibe-slayer demo
+export PATH="$PWD/target/release:$PATH"
+vibe-slayer demo
 # On Linux with gcc, run `make -C vibeslayer-native-core all` to also build the C shared library.
 ```
 
 ```bash
-VS=./target/release/vibe-slayer
-
 # Audit a site for verify-human popups and contrast, then seal and serve it
-"$VS" audit-ux ./dist --strict --json
-"$VS" website ./dist --out ./site.vsweb --key-out ./site.key --site-id my-app
-"$VS" serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --allow-anonymous-public-site
+vibe-slayer audit-ux ./dist --strict --json
+vibe-slayer website ./dist --out ./site.vsweb --key-out ./site.key --site-id my-app
+vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --allow-anonymous-public-site
 # (For private apps, create a 0600 signing key once and swap --allow-anonymous-public-site:)
 # (umask 077; set -C; openssl rand -hex 32 > ./auth.key)
-# "$VS" serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --auth-key-file ./auth.key
+# vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --auth-key-file ./auth.key
 
 # Encrypt a large AI model or binary file (creates 0600 key once; fails if key already exists)
 (umask 077; set -C; openssl rand -hex 32 > ./vault.key)
-"$VS" vault seal ./weights.safetensors -o ./weights.vsp3 --key-file ./vault.key --asset-id model-v1
+vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 --key-file ./vault.key --asset-id model-v1
 ```
 
 > [!TIP]
-> Prefer plain English? Once installed, run `"$VS" explain "protect website ./dist"` or `"$VS" explain "stream ./hero.glb on port 8790"` to preview exact commands without changing files.
+> Prefer plain English? Once installed, run `vibe-slayer explain "protect website ./dist"` or `vibe-slayer explain "stream ./hero.glb on port 8790"` to preview exact commands without changing files. Pass `--json` on any command for machine-readable output (or `--no-anim` / `NO_COLOR=1` to disable terminal animations).
 
 ## How it works
 
