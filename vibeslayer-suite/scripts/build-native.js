@@ -47,6 +47,9 @@ function getPathRemapEntries() {
   add(homeDir, "/b");
   add(cargoHome, "/c");
   add(regSrc, "/c");
+  /* Always include standard crates.io sparse-registry dirs so cold CI builds remap on the first pass. */
+  add(path.join(regSrc, "index.crates.io-1949cf8c6b5b557f"), "/c");
+  add(path.join(regSrc, "index.crates.io-6f17d22bba15001f"), "/c");
   try {
     if (fs.existsSync(regSrc)) {
       for (const name of fs.readdirSync(regSrc)) {
@@ -130,7 +133,7 @@ function canClangLinkMsvcX64() {
     fs.writeFileSync(src, "int main(void){return 0;}\n");
     const r = spawnSync(
       "clang",
-      ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll", src, "-o", exe],
+      ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll", src, "-lkernel32", "-o", exe],
       { stdio: "ignore", timeout: 15000 }
     );
     _clangMsvcLinkable = r.status === 0 && fs.existsSync(exe);
@@ -201,7 +204,7 @@ function getWindowsCompilerConfig(opts = {}) {
         "-c",
       ],
       ldflags,
-      sysLibs: ["ws2_32.lib", "userenv.lib", "bcrypt.lib", "ntdll.lib", "advapi32.lib", "kernel32.lib"],
+      sysLibs: ["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-lkernel32"],
     };
   }
 
