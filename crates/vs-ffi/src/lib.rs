@@ -28,8 +28,8 @@ use std::ptr;
 use std::slice;
 
 use vs_crypto::{
-    aead_open_detached, aead_open_in_place, hkdf_sha256_32, random_bytes, sha256, sha256_parts,
-    AeadAlg, SecretKey32,
+    aead_open_detached, aead_open_in_place, hkdf_sha256_32, random_bytes, sha256, AeadAlg,
+    SecretKey32, Sha256Stream,
 };
 use vs_vault::{
     seal_vspk3_v2_stream, unseal_vspk2_bounded, unseal_vspk3_v1, unseal_vspk3_v2_stream,
@@ -42,7 +42,7 @@ pub const VS_ERR_AUTH_I64: i64 = -1;
 pub const VS_ALG_AES256_GCM: c_int = 0;
 pub const VS_ALG_CHACHA20_POLY1305: c_int = 1;
 
-const MAX_IOVEC_PARTS: usize = 1024;
+const MAX_IOVEC_PARTS: usize = 65536;
 /// Upper bound on single-call in-memory AEAD open to prevent accidental OOM from bogus sizes.
 const MAX_FFI_BUF_LEN: usize = 512 * 1024 * 1024;
 
@@ -951,18 +951,18 @@ pub unsafe extern "C" fn vs_sha256_iovec(
             if ptrs.is_null() || lens.is_null() {
                 return VS_ERR_AUTH;
             }
-            let mut parts: Vec<&[u8]> = Vec::with_capacity(count);
+            let mut hasher = Sha256Stream::new();
             for i in 0..count {
                 // SAFETY: `i < count <= MAX_IOVEC_PARTS`; `read_unaligned` avoids alignment UB on packed C structs.
                 let p = unsafe { ptr::read_unaligned(ptrs.add(i)) };
                 let l = unsafe { ptr::read_unaligned(lens.add(i)) };
-                // SAFETY: Validated non-null / bounds inside helper; all borrows end before writing `out32`.
+                // SAFETY: Validated non-null / bounds inside helper; borrow ends immediately after `update`.
                 let Some(seg) = (unsafe { slice_from_raw(p, l) }) else {
                     return VS_ERR_AUTH;
                 };
-                parts.push(seg);
+                hasher.update(seg);
             }
-            sha256_parts(&parts)
+            hasher.finish()
         };
         // SAFETY: Non-null 32-byte writable output buffer; no input borrows remain alive.
         if !unsafe { write_bytes_to_raw(out32, &digest) } {

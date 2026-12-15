@@ -213,6 +213,18 @@ jobs:
           & "$distWin\test_c_sdk.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Setup Node.js 22 (for native PE64 protection tests)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Native Windows PE64 binary protection & encrypted .text W^X tests (MSVC /GUARD:CF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --test vibeslayer-suite/test/cross-platform-binary.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   macos-check:
     name: macOS ARM64 (macos-15)
     runs-on: macos-15
@@ -254,3 +266,13 @@ jobs:
             -L"$RUNNER_TEMP/dist-lib" -lvibeslayer -Wl,-rpath,"$RUNNER_TEMP/dist-lib" \
             -o "$RUNNER_TEMP/test_c_sdk"
           "$RUNNER_TEMP/test_c_sdk"
+
+      - name: Setup Node.js 22 (for native Mach-O ARM64 protection tests)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Native macOS Mach-O ARM64 binary protection & MAP_JIT W^X tests
+        run: |
+          set -euo pipefail
+          node --test vibeslayer-suite/test/cross-platform-binary.test.js

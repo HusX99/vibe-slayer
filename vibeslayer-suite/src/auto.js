@@ -15,11 +15,78 @@ const {
 } = require("./core/authority.js");
 const nativeProduct = require("./products/native.js");
 const spatial3dProduct = require("./products/spatial3d.js");
+const { getWindowsCompilerConfig } = require("../scripts/build-native.js");
+
+let _hostNativeVaultCapable = null;
+function canBuildNativeVaultOnHost() {
+  if (_hostNativeVaultCapable !== null) return _hostNativeVaultCapable;
+  try {
+    if (process.platform === "linux") {
+      _hostNativeVaultCapable = spawnSync("gcc", ["--version"], { stdio: "ignore", timeout: 5000 }).status === 0;
+    } else if (process.platform === "darwin") {
+      _hostNativeVaultCapable =
+        spawnSync("clang", ["--version"], { stdio: "ignore", timeout: 5000 }).status === 0 &&
+        spawnSync("codesign", ["--help"], { stdio: "ignore", timeout: 5000 }).status !== null;
+    } else if (process.platform === "win32") {
+      getWindowsCompilerConfig();
+      _hostNativeVaultCapable = true;
+    } else {
+      _hostNativeVaultCapable = false;
+    }
+  } catch {
+    _hostNativeVaultCapable = false;
+  }
+  return _hostNativeVaultCapable;
+}
+
+function isSameFilesystemTarget(pathA, pathB) {
+  const absA = path.resolve(pathA);
+  const absB = path.resolve(pathB);
+  if (absA === absB) return true;
+  try {
+    const stA = fs.statSync(absA);
+    const stB = fs.statSync(absB);
+    if (stA.dev === stB.dev && stA.ino === stB.ino && stA.ino !== 0) return true;
+  } catch {
+    // Destination does not exist yet
+  }
+  try {
+    const realA = fs.realpathSync(absA);
+    let realB = absB;
+    try {
+      realB = fs.realpathSync(absB);
+    } catch {
+      realB = path.join(fs.realpathSync(path.dirname(absB)), path.basename(absB));
+    }
+    return realA === realB;
+  } catch {
+    return false;
+  }
+}
+
+function isDirectoryCaseInsensitive(dirPath) {
+  const token = `vs_case_probe_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+  const lower = path.join(dirPath, `${token}_a`);
+  const upper = path.join(dirPath, `${token}_A`);
+  try {
+    fs.writeFileSync(lower, "", { flag: "wx", mode: 0o600 });
+    return fs.existsSync(upper);
+  } catch {
+    return process.platform === "win32";
+  } finally {
+    try {
+      fs.unlinkSync(lower);
+    } catch {}
+  }
+}
 
 const SUITE_ROOT = path.resolve(__dirname, "..");
 const WORKSPACE_ROOT = path.resolve(SUITE_ROOT, "..");
 const NATIVE_CORE_DIR = path.resolve(WORKSPACE_ROOT, "vibeslayer-native-core");
-const NATIVE_BIN = path.resolve(NATIVE_CORE_DIR, "bin/vibe-slayer");
+const NATIVE_BIN = path.resolve(
+  NATIVE_CORE_DIR,
+  process.platform === "win32" ? "bin/vibe-slayer.exe" : "bin/vibe-slayer"
+);
 
 const VSPK3_V2_PREFIX_LEN = 64;
 const VSPK3_V2_CHUNK_PLAIN = 65536;
@@ -53,6 +120,12 @@ const SKIP_PROTECTED_EXTS = new Set([
   ".vsra",
   ".protected",
   ".sealed.elf",
+  ".sealed.exe",
+  ".sealed.macho",
+  ".sealed.bin",
+  ".vault.elf",
+  ".vault.exe",
+  ".vault.macho",
 ]);
 
 const AI_WEIGHT_EXTS = new Set([
@@ -425,7 +498,8 @@ function resolveRegistryPath(opts = {}) {
 
 function ensureNativeBinary() {
   if (fs.existsSync(NATIVE_BIN)) return NATIVE_BIN;
-  const releaseBin = path.resolve(WORKSPACE_ROOT, "target/release/vibe-slayer");
+  const exe = process.platform === "win32" ? "vibe-slayer.exe" : "vibe-slayer";
+  const releaseBin = path.resolve(WORKSPACE_ROOT, "target/release", exe);
   if (fs.existsSync(releaseBin)) return releaseBin;
   return null;
 }
@@ -802,6 +876,19 @@ function isRunnableElf64(buf, fileName) {
   return true;
 }
 
+function isNativeBinaryCandidate(buf, fileName) {
+  if (!buf || buf.length < 64) return null;
+  if (/(\.so(\.[0-9]+)*|\.dll|\.sys|\.dylib|\.bundle|\.node|\.o|\.obj|\.a|\.lib)$/i.test(fileName)) {
+    return null;
+  }
+  if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return "elf64";
+  if (buf[0] === 0x4d && buf[1] === 0x5a) return "pe64";
+  const m32 = buf.readUInt32LE(0);
+  if (m32 === 0xfeedfacf) return "macho64";
+  if (nativeProduct.isFatMachOBuffer(buf)) return "macho-fat";
+  return null;
+}
+
 function isValidGlbHeader(buf) {
   return buf.length >= 28 && buf.subarray(0, 4).toString("ascii") === "glTF";
 }
@@ -818,23 +905,50 @@ function classifyFile(filePath, relPath, buf, opts = {}) {
   const lowerBase = baseName.toLowerCase();
   const ext = path.extname(lowerBase);
   const secrets = scanSecretsInBuffer(buf, relPath);
+  const wantNativeBin = Boolean(opts.nativeElf || opts.nativeBin);
 
   if (opts.forceVault || VAULT_EXTS.has(ext)) {
-    if (process.platform === "linux" && buf.length >= 1 && buf.length <= 4096) {
+    if (
+      (process.platform === "linux" || process.platform === "win32" || process.platform === "darwin") &&
+      buf.length >= 1 &&
+      buf.length <= 4096 &&
+      (opts.forceVault || canBuildNativeVaultOnHost())
+    ) {
       return { engine: "native-vault", domain: "vault", secrets };
     }
     return { engine: "vspk3", domain: "secrets", secrets };
   }
 
-  if (isRunnableElf64(buf, lowerBase)) {
-    const elfCheck = nativeProduct.inspectRunnableElf64(buf, {
+  const binKind = isNativeBinaryCandidate(buf, lowerBase);
+  if (binKind !== null) {
+    if (binKind === "macho-fat") {
+      return { engine: "vspk3-exec", domain: "native", secrets };
+    }
+    const binCheck = nativeProduct.inspectRunnableBinary(buf, {
       checkHostArch: false,
       allowOriginRpath: true,
+      allowRelativeDylibs: false,
       checkSize: false,
     });
-    if (elfCheck.runnable) {
-      if (opts.nativeElf && process.platform === "linux" && nativeProduct.inspectRunnableElf64(buf).runnable) {
+    if (binCheck.runnable) {
+      if (
+        wantNativeBin &&
+        binCheck.format === "elf64" &&
+        process.platform === "linux" &&
+        nativeProduct.inspectRunnableElf64(buf).runnable
+      ) {
         return { engine: "native-elf", domain: "native", secrets };
+      }
+      if (
+        wantNativeBin &&
+        ((binCheck.format === "pe64" &&
+          process.platform === "win32" &&
+          nativeProduct.inspectRunnablePe64(buf, { checkHostArch: false, expectedMachine: 0x8664 }).runnable) ||
+          (binCheck.format === "macho64" &&
+            process.platform === "darwin" &&
+            nativeProduct.inspectRunnableMachO64(buf, { allowRelativeDylibs: false }).runnable))
+      ) {
+        return { engine: "native-bin", domain: "native", secrets };
       }
       return { engine: "vspk3-exec", domain: "native", secrets };
     }
@@ -932,6 +1046,7 @@ function scanTarget(inputPath, opts = {}) {
       sealAll: Boolean(opts.sealAll),
       forceVault: Boolean(opts.forceVault),
       nativeElf: Boolean(opts.nativeElf),
+      nativeBin: Boolean(opts.nativeBin),
     });
     items.push({
       relPath: ent.relPath,
@@ -968,8 +1083,16 @@ function deriveNativeAssetId(relPath) {
 function defaultSingleFileOutPath(absIn, engine) {
   if (engine === "vspk3-exec") return `${absIn}.protected`;
   if (engine === "native-elf") return `${absIn}.sealed.elf`;
+  if (engine === "native-bin") {
+    if (process.platform === "win32") return `${absIn}.sealed.exe`;
+    if (process.platform === "darwin") return `${absIn}.sealed.macho`;
+    return `${absIn}.sealed.bin`;
+  }
   if (engine === "native-vault") {
-    return absIn.toLowerCase().endsWith(".vault") ? `${absIn}.elf` : `${absIn}.vault.elf`;
+    const isVaultExt = absIn.toLowerCase().endsWith(".vault");
+    if (process.platform === "win32") return isVaultExt ? `${absIn}.exe` : `${absIn}.vault.exe`;
+    if (process.platform === "darwin") return isVaultExt ? `${absIn}.macho` : `${absIn}.vault.macho`;
+    return isVaultExt ? `${absIn}.elf` : `${absIn}.vault.elf`;
   }
   return `${absIn}.vspk3`;
 }
@@ -988,8 +1111,9 @@ function protectOneFile({
   context,
   standalone,
   hardening,
+  snapshotBuf,
 }) {
-  const plainBuf = fs.readFileSync(inFile);
+  const plainBuf = Buffer.isBuffer(snapshotBuf) ? snapshotBuf : fs.readFileSync(inFile);
   const originalSha = sha256Buf(plainBuf);
   const assetId = deriveAssetId(relPath);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -1006,7 +1130,7 @@ function protectOneFile({
   };
 
   if (cls.engine === "copy-public") {
-    fs.copyFileSync(inFile, outPath);
+    writeAtomicPrivate(outPath, plainBuf, 0o644);
     return {
       ...common,
       engine: "copy-public",
@@ -1022,14 +1146,37 @@ function protectOneFile({
     const outDir = path.dirname(outPath);
     const binName = path.basename(outPath);
     const nativeAssetId = deriveNativeAssetId(relPath);
-    const built = nativeProduct.buildProtectedElf({
-      authority,
-      outDir,
-      binaryName: binName,
-      assetId: nativeAssetId,
-      plainPayload: plainBuf,
-      hardening,
-    });
+    const safeBinName =
+      /^[a-zA-Z0-9._-]+$/.test(binName) && binName !== "." && binName !== ".."
+        ? binName
+        : `vs_vault_${process.pid}_${crypto.randomBytes(4).toString("hex")}${path.extname(binName).replace(/[^a-zA-Z0-9.]/g, "")}`;
+    const needsRename = safeBinName !== binName;
+    const buildDir = needsRename ? fs.mkdtempSync(path.join(os.tmpdir(), "vs-vault-stage-")) : outDir;
+    let built;
+    let outBinPath;
+    try {
+      built = nativeProduct.buildProtectedBinary({
+        authority,
+        outDir: buildDir,
+        binaryName: safeBinName,
+        assetId: nativeAssetId,
+        plainPayload: plainBuf,
+        hardening,
+      });
+      const builtPath = built.binaryPath || built.elfPath;
+      if (needsRename) {
+        fs.mkdirSync(outDir, { recursive: true });
+        const stagedBytes = fs.readFileSync(builtPath);
+        writeAtomicPrivate(outPath, stagedBytes, 0o755);
+        outBinPath = path.resolve(outPath);
+      } else {
+        outBinPath = builtPath;
+      }
+    } finally {
+      if (needsRename) {
+        fs.rmSync(buildDir, { recursive: true, force: true });
+      }
+    }
     const leaseKeyHex = nativeProduct.issueNativeLease({
       authority,
       action: "auto.native",
@@ -1039,22 +1186,24 @@ function protectOneFile({
       assetId: nativeAssetId,
       textSectionSha256Hex: built.textSectionSha256Hex,
     });
-    const outBuf = fs.readFileSync(built.elfPath);
+    const outBuf = fs.readFileSync(outBinPath);
     const outputSha = sha256Buf(outBuf);
     const meta = {
       ...common,
       assetId: nativeAssetId,
       engine: "native-vault",
+      binaryFormat: built.format || "elf64",
       standalone: false,
       leaseKeyHex,
       rxSha256Hex: built.textSectionSha256Hex,
       rodataSha256Hex: built.rodataSha256Hex,
       hardeningLevel: built.hardening.level,
       bindRodata: built.hardening.bindRodata,
+      antiPreload: built.hardening.antiPreload,
       encryptText: built.hardening.encryptText,
       patchableTextFileOffset: built.patchableTextFileOffset,
       patchableRodataFileOffset: built.patchableRodataFileOffset,
-      absOutPath: path.resolve(built.elfPath),
+      absOutPath: path.resolve(outBinPath),
       outputBytes: outBuf.length,
       outputSha256: outputSha,
       entropyBitsPerByte: shannonEntropy(outBuf),
@@ -1063,11 +1212,11 @@ function protectOneFile({
     return meta;
   }
 
-  if (cls.engine === "native-elf") {
+  if (cls.engine === "native-elf" || cls.engine === "native-bin") {
     const nativeAssetId = deriveNativeAssetId(relPath);
-    const sealed = nativeProduct.protectElfBinary({
+    const sealed = nativeProduct.protectBinary({
       authority,
-      inputElfBytes: plainBuf,
+      inputBytes: plainBuf,
       outPath,
       assetId: nativeAssetId,
       hardening,
@@ -1081,21 +1230,25 @@ function protectOneFile({
       assetId: nativeAssetId,
       textSectionSha256Hex: sealed.textSectionSha256Hex,
     });
-    const outBuf = fs.readFileSync(sealed.elfPath);
+    const outBinPath = sealed.binaryPath || sealed.elfPath;
+    const outBuf = fs.readFileSync(outBinPath);
     const outputSha = sha256Buf(outBuf);
     const meta = {
       ...common,
       assetId: nativeAssetId,
-      engine: "native-elf",
+      engine: cls.engine,
+      binaryFormat: sealed.format || "elf64",
       standalone: false,
       leaseKeyHex,
       rxSha256Hex: sealed.textSectionSha256Hex,
       rodataSha256Hex: sealed.rodataSha256Hex,
       hardeningLevel: sealed.hardening.level,
       bindRodata: sealed.hardening.bindRodata,
+      antiPreload: sealed.hardening.antiPreload,
       patchableTextFileOffset: sealed.patchableTextFileOffset,
       patchableRodataFileOffset: sealed.patchableRodataFileOffset,
-      absOutPath: path.resolve(sealed.elfPath),
+      patchableCiphertextFileOffset: sealed.patchableCiphertextFileOffset,
+      absOutPath: path.resolve(outBinPath),
       outputBytes: outBuf.length,
       outputSha256: outputSha,
       entropyBitsPerByte: shannonEntropy(outBuf),
@@ -1223,11 +1376,12 @@ async function protectTarget(inputPath, opts = {}) {
       sealAll: true,
       forceVault: Boolean(opts.forceVault),
       nativeElf: Boolean(opts.nativeElf),
+      nativeBin: Boolean(opts.nativeBin),
     });
     const outPath = opts.outPath
       ? path.resolve(opts.outPath)
       : defaultSingleFileOutPath(absIn, cls.engine);
-    if (path.resolve(outPath) === absIn) {
+    if (isSameFilesystemTarget(absIn, outPath)) {
       throw new Error("Refusing to overwrite input file in-place; choose a different --out path.");
     }
     const res = protectOneFile({
@@ -1287,11 +1441,19 @@ async function protectTarget(inputPath, opts = {}) {
     vspk3: 0,
     vspk3Exec: 0,
     nativeElf: 0,
+    nativeBin: 0,
     nativeVault: 0,
     vs3d: 0,
     publicCopied: 0,
   };
 
+  /* Plan all directory outputs and verify zero destination or file-vs-directory conflicts BEFORE writing. */
+  const foldCase = isDirectoryCaseInsensitive(outDir);
+  const normDestKey = (p) => (foldCase ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const rootOutKey = normDestKey(outDir);
+  const planned = [];
+  const fileDestKeys = new Set();
+  const dirPrefixKeys = new Set();
   for (const ent of entries) {
     const buf = fs.readFileSync(ent.fullPath);
     const cls = classifyFile(ent.fullPath, ent.relPath, buf, {
@@ -1299,15 +1461,41 @@ async function protectTarget(inputPath, opts = {}) {
       sealAll: Boolean(opts.sealAll),
       forceVault: false,
       nativeElf: Boolean(opts.nativeElf),
+      nativeBin: Boolean(opts.nativeBin),
     });
     allSecretWarnings.push(...cls.secrets);
 
     let destPath = path.join(outDir, ent.relPath);
     if (cls.engine === "vspk3" || cls.engine === "glb-dual") destPath = `${destPath}.vspk3`;
-    else if (cls.engine === "vspk3-exec") destPath = `${destPath}.protected`;
-    else if (cls.engine === "native-elf") destPath = `${destPath}.sealed.elf`;
-    else if (cls.engine === "native-vault") destPath = `${destPath}.elf`;
+    else if (cls.engine !== "copy-public") destPath = defaultSingleFileOutPath(destPath, cls.engine);
 
+    const reserveOutputPath = (targetOut) => {
+      const destKey = normDestKey(targetOut);
+      if (fileDestKeys.has(destKey) || dirPrefixKeys.has(destKey)) {
+        throw new Error(`DUPLICATE_OUTPUT_PATH: multiple inputs map to or collide with ${targetOut}`);
+      }
+      let cur = path.dirname(path.resolve(targetOut));
+      while (cur && cur !== path.dirname(cur)) {
+        const k = normDestKey(cur);
+        if (k === rootOutKey) break;
+        if (fileDestKeys.has(k)) {
+          throw new Error(`DUPLICATE_OUTPUT_PATH: output directory prefix collides with file ${cur}`);
+        }
+        dirPrefixKeys.add(k);
+        cur = path.dirname(cur);
+      }
+      fileDestKeys.add(destKey);
+    };
+
+    reserveOutputPath(destPath);
+    if (cls.engine === "glb-dual") {
+      const vs3dDest = destPath.endsWith(".vspk3") ? `${destPath.slice(0, -6)}.vs3d` : `${destPath}.vs3d`;
+      reserveOutputPath(vs3dDest);
+    }
+    planned.push({ ent, buf, cls, destPath });
+  }
+
+  for (const { ent, buf, cls, destPath } of planned) {
     const res = protectOneFile({
       inFile: ent.fullPath,
       relPath: ent.relPath,
@@ -1320,12 +1508,14 @@ async function protectTarget(inputPath, opts = {}) {
       context,
       standalone,
       hardening: opts.hardening,
+      snapshotBuf: buf,
     });
 
     counts.total++;
     if (res.engine === "copy-public") counts.publicCopied++;
     else if (res.engine === "vspk3-exec") counts.vspk3Exec++;
     else if (res.engine === "native-elf") counts.nativeElf++;
+    else if (res.engine === "native-bin") counts.nativeBin++;
     else if (res.engine === "native-vault") counts.nativeVault++;
     else counts.vspk3++;
 
@@ -1400,6 +1590,49 @@ async function protectTarget(inputPath, opts = {}) {
   };
 }
 
+function applyAuditChecks(checks, audit, entry) {
+  checks.hardeningScore = audit.hardeningScore;
+  if (audit.format === "elf64") {
+    checks.pieEnabled = audit.isPie;
+    checks.nxStackAndWx = audit.hasNxStack && !audit.hasRwxSegment;
+    checks.relroFull = audit.hasRelro && audit.hasBindNow;
+  } else if (audit.format === "pe64") {
+    checks.aslrEnabled = audit.hasAslr && audit.hasHighEntropyVa;
+    checks.nxAndWx = audit.hasNxCompat && !audit.hasRwxSection;
+  } else if (audit.format === "macho64") {
+    checks.pieEnabled = audit.isPie;
+    checks.wxClean = !audit.hasRwxSegment;
+    checks.codeSigned = audit.hasCodeSignature;
+    const expectRestrict =
+      typeof entry?.antiPreload === "boolean"
+        ? entry.antiPreload
+        : entry?.hardeningLevel !== "standard";
+    if (expectRestrict) {
+      checks.restrictSegment = audit.hasRestrictSegment;
+    }
+  }
+}
+
+function resignMacosProbeBinary(filePath, allowJit, runDir, binaryFormat) {
+  if (process.platform !== "darwin" || binaryFormat !== "macho64") return;
+  const args = ["--force", "--sign", "-", "--options", "runtime"];
+  if (allowJit) {
+    const entPath = path.join(runDir, "vs_probe_ent.plist");
+    if (!fs.existsSync(entPath)) {
+      fs.writeFileSync(
+        entPath,
+        `<?xml version="1.0" encoding="UTF-8"?>\n` +
+          `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` +
+          `<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>\n`,
+        { mode: 0o600 }
+      );
+    }
+    args.push("--entitlements", entPath);
+  }
+  args.push(filePath);
+  execFileSync("codesign", args, { stdio: "pipe" });
+}
+
 function testNativeVaultElf({ buf, entry }) {
   const checks = {
     entropyBitsPerByte: shannonEntropy(buf),
@@ -1415,9 +1648,11 @@ function testNativeVaultElf({ buf, entry }) {
 
   const probeEnv = sanitizeRuntimeEnv(process.env);
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-nv-verify-"));
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  const expectEncryptedText = entry?.encryptText !== false;
   try {
     fs.chmodSync(runDir, 0o700);
-    const verifiedBin = path.join(runDir, "verified_vault");
+    const verifiedBin = path.join(runDir, `verified_vault${exeSuffix}`);
     fs.writeFileSync(verifiedBin, buf, { mode: 0o700 });
 
     const rNoKey = spawnSync(verifiedBin, [], { encoding: "utf8", env: probeEnv });
@@ -1432,24 +1667,21 @@ function testNativeVaultElf({ buf, entry }) {
       checks.dumpableZero = parsed.dumpable === 0;
       checks.payloadSha256Match = !entry.originalSha256 || parsed.payloadSha256 === entry.originalSha256;
       if (parsed.textProtected !== undefined) {
-        const expectEncryptedText = entry?.encryptText !== false;
         checks.textProtected = parsed.textProtected === (expectEncryptedText ? 1 : 0);
       }
     } else {
       checks.vaultExecOk = false;
     }
 
-    const elfAudit = nativeProduct.auditProtectedElf(buf);
-    checks.pieEnabled = elfAudit.isPie;
-    checks.nxStackAndWx = elfAudit.hasNxStack && !elfAudit.hasRwxSegment;
-    checks.relroFull = elfAudit.hasRelro && elfAudit.hasBindNow;
-    checks.hardeningScore = elfAudit.hardeningScore;
+    const binAudit = nativeProduct.auditProtectedBinary(buf);
+    applyAuditChecks(checks, binAudit, entry);
 
     if (typeof entry?.patchableTextFileOffset === "number" && entry.patchableTextFileOffset >= 0) {
       const mod = Buffer.from(buf);
       mod[entry.patchableTextFileOffset] ^= 0x01;
-      const patched = path.join(runDir, "patched_vault");
+      const patched = path.join(runDir, `patched_vault${exeSuffix}`);
       fs.writeFileSync(patched, mod, { mode: 0o700 });
+      resignMacosProbeBinary(patched, expectEncryptedText, runDir, binAudit.format);
       const rPatch = spawnSync(patched, ["--stdin"], { input: `${leaseKeyHex}\n`, encoding: "utf8", env: probeEnv });
       checks.tamperTextRejected = rPatch.status === 3;
     }
@@ -1462,8 +1694,9 @@ function testNativeVaultElf({ buf, entry }) {
     ) {
       const modRo = Buffer.from(buf);
       modRo[entry.patchableRodataFileOffset] ^= 0x01;
-      const patchedRo = path.join(runDir, "patched_ro_vault");
+      const patchedRo = path.join(runDir, `patched_ro_vault${exeSuffix}`);
       fs.writeFileSync(patchedRo, modRo, { mode: 0o700 });
+      resignMacosProbeBinary(patchedRo, expectEncryptedText, runDir, binAudit.format);
       const rRo = spawnSync(patchedRo, ["--stdin"], { input: `${leaseKeyHex}\n`, encoding: "utf8", env: probeEnv });
       checks.tamperRodataRejected = rRo.status === 3;
     }
@@ -1478,6 +1711,7 @@ function testNativeVaultElf({ buf, entry }) {
 }
 
 function testNativeElf({ buf, entry }) {
+  const reportType = entry?.engine === "native-bin" ? "native-bin" : "native-elf";
   const checks = {
     entropyBitsPerByte: shannonEntropy(buf),
     entropyOk: shannonEntropy(buf) >= 5.0,
@@ -1486,21 +1720,19 @@ function testNativeElf({ buf, entry }) {
   const leaseKeyHex = entry?.leaseKeyHex || null;
   if (!leaseKeyHex || typeof entry?.outputSha256 !== "string" || entry.outputSha256 !== actualSha) {
     checks.digestAuthenticated = false;
-    return { ok: false, type: "native-elf", checks };
+    return { ok: false, type: reportType, checks };
   }
   checks.digestAuthenticated = true;
 
-  const elfAudit = nativeProduct.auditProtectedElf(buf);
-  checks.pieEnabled = elfAudit.isPie;
-  checks.nxStackAndWx = elfAudit.hasNxStack && !elfAudit.hasRwxSegment;
-  checks.relroFull = elfAudit.hasRelro && elfAudit.hasBindNow;
-  checks.hardeningScore = elfAudit.hardeningScore;
+  const binAudit = nativeProduct.auditProtectedBinary(buf);
+  applyAuditChecks(checks, binAudit, entry);
 
   const probeEnv = sanitizeRuntimeEnv(process.env);
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-nelf-verify-"));
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
   try {
     fs.chmodSync(runDir, 0o700);
-    const verifiedBin = path.join(runDir, "verified_elf");
+    const verifiedBin = path.join(runDir, `verified_bin${exeSuffix}`);
     fs.writeFileSync(verifiedBin, buf, { mode: 0o700 });
 
     const rNoKey = spawnSync(verifiedBin, [], { encoding: "utf8", env: probeEnv });
@@ -1513,7 +1745,7 @@ function testNativeElf({ buf, entry }) {
     });
     checks.wrongKeyRejected = rWrongKey.status === 3;
 
-    /* Positive authentication probe: decrypts & validates intact ELF without executing wrapped binary. */
+    /* Positive authentication probe: decrypts & validates intact binary without executing wrapped payload. */
     const rVerify = spawnSync(verifiedBin, ["--vs-verify-only", "--stdin"], {
       input: `${leaseKeyHex}\n`,
       encoding: "utf8",
@@ -1524,8 +1756,9 @@ function testNativeElf({ buf, entry }) {
     if (typeof entry?.patchableTextFileOffset === "number" && entry.patchableTextFileOffset >= 0) {
       const mod = Buffer.from(buf);
       mod[entry.patchableTextFileOffset] ^= 0x01;
-      const patched = path.join(runDir, "patched_elf");
+      const patched = path.join(runDir, `patched_bin${exeSuffix}`);
       fs.writeFileSync(patched, mod, { mode: 0o700 });
+      resignMacosProbeBinary(patched, false, runDir, binAudit.format);
       const rPatch = spawnSync(patched, ["--vs-verify-only", "--stdin"], {
         input: `${leaseKeyHex}\n`,
         encoding: "utf8",
@@ -1543,8 +1776,9 @@ function testNativeElf({ buf, entry }) {
     ) {
       const modRo = Buffer.from(buf);
       modRo[entry.patchableRodataFileOffset] ^= 0x01;
-      const patchedRo = path.join(runDir, "patched_ro_elf");
+      const patchedRo = path.join(runDir, `patched_ro_bin${exeSuffix}`);
       fs.writeFileSync(patchedRo, modRo, { mode: 0o700 });
+      resignMacosProbeBinary(patchedRo, false, runDir, binAudit.format);
       const rRo = spawnSync(patchedRo, ["--vs-verify-only", "--stdin"], {
         input: `${leaseKeyHex}\n`,
         encoding: "utf8",
@@ -1553,11 +1787,18 @@ function testNativeElf({ buf, entry }) {
       checks.tamperRodataRejected = rRo.status === 3;
     }
 
-    if (buf.length > 160) {
+    const ctOff =
+      typeof entry?.patchableCiphertextFileOffset === "number" && entry.patchableCiphertextFileOffset >= 0
+        ? entry.patchableCiphertextFileOffset
+        : buf.length > 160
+          ? buf.length - 140
+          : -1;
+    if (ctOff >= 0 && ctOff < buf.length) {
       const modCt = Buffer.from(buf);
-      modCt[modCt.length - 140] ^= 0x01;
-      const patchedCt = path.join(runDir, "patched_ct_elf");
+      modCt[ctOff] ^= 0x01;
+      const patchedCt = path.join(runDir, `patched_ct_bin${exeSuffix}`);
       fs.writeFileSync(patchedCt, modCt, { mode: 0o700 });
+      resignMacosProbeBinary(patchedCt, false, runDir, binAudit.format);
       const rCt = spawnSync(patchedCt, ["--vs-verify-only", "--stdin"], {
         input: `${leaseKeyHex}\n`,
         encoding: "utf8",
@@ -1572,7 +1813,7 @@ function testNativeElf({ buf, entry }) {
   const ok = Object.entries(checks)
     .filter(([, v]) => typeof v === "boolean")
     .every(([, v]) => v === true);
-  return { ok, type: "native-elf", checks };
+  return { ok, type: reportType, checks };
 }
 
 function testVspk3File({ buf, entry, vault }) {
@@ -1746,13 +1987,21 @@ async function testProtectedTarget(targetPath, opts = {}) {
 
   if (!st.isDirectory()) {
     const buf = fs.readFileSync(absTarget);
+    const regEngine = ctx.entry?.engine || null;
     let report;
-    if (ctx.entry?.engine === "native-elf") {
+    if (regEngine === "native-elf" || regEngine === "native-bin") {
       report = testNativeElf({ filePath: absTarget, buf, entry: ctx.entry });
-    } else if (ctx.entry?.engine === "native-vault" || isRunnableElf64(buf, path.basename(absTarget))) {
+    } else if (regEngine === "native-vault") {
       report = testNativeVaultElf({ filePath: absTarget, buf, entry: ctx.entry });
-    } else if (absTarget.endsWith(".vs3d") || ctx.entry?.engine === "cook-glb-vs3d") {
+    } else if (regEngine === "cook-glb-vs3d" || (!regEngine && absTarget.endsWith(".vs3d"))) {
       report = testVs3dFile({ buf, entry: ctx.entry, vault: ctx.vault });
+    } else if (regEngine === "vspk3" || regEngine === "vspk3-exec") {
+      report = testVspk3File({ buf, entry: ctx.entry, vault: ctx.vault });
+    } else if (
+      isRunnableElf64(buf, path.basename(absTarget)) ||
+      isNativeBinaryCandidate(buf, path.basename(absTarget)) !== null
+    ) {
+      report = testNativeVaultElf({ filePath: absTarget, buf, entry: ctx.entry });
     } else {
       report = testVspk3File({ buf, entry: ctx.entry, vault: ctx.vault });
     }
@@ -1785,7 +2034,7 @@ async function testProtectedTarget(targetPath, opts = {}) {
     const fCtx = resolveKnownMetadata(fPath, opts);
     const buf = fs.readFileSync(fPath);
     let rep;
-    if (mf.engine === "native-elf") {
+    if (mf.engine === "native-elf" || mf.engine === "native-bin") {
       rep = testNativeElf({ filePath: fPath, buf, entry: fCtx.entry });
     } else if (mf.engine === "native-vault") {
       rep = testNativeVaultElf({ filePath: fPath, buf, entry: fCtx.entry });
@@ -1809,22 +2058,34 @@ async function testProtectedTarget(targetPath, opts = {}) {
 function sanitizeRuntimeEnv(rawEnv) {
   const clean = {};
   for (const [k, v] of Object.entries(rawEnv || {})) {
+    const up = k.toUpperCase();
     if (
-      k.startsWith("LD_") ||
-      k.startsWith("DYLD_") ||
-      k === "VS_LEASE_FD" ||
-      k === "GCONV_PATH" ||
-      k === "GLIBC_TUNABLES" ||
-      k === "LOCPATH" ||
-      k === "HOSTALIASES" ||
-      k === "NODE_OPTIONS" ||
-      k === "BASH_ENV" ||
-      k === "ENV" ||
-      k === "IFS" ||
-      k === "CDPATH" ||
-      k === "PYTHONPATH" ||
-      k === "PERL5OPT" ||
-      k === "RUBYOPT"
+      up.startsWith("LD_") ||
+      up.startsWith("DYLD_") ||
+      up === "VS_LEASE_FD" ||
+      up === "GCONV_PATH" ||
+      up === "GLIBC_TUNABLES" ||
+      up === "LOCPATH" ||
+      up === "HOSTALIASES" ||
+      up === "NODE_OPTIONS" ||
+      up === "BASH_ENV" ||
+      up === "ENV" ||
+      up === "IFS" ||
+      up === "CDPATH" ||
+      up === "PYTHONPATH" ||
+      up === "PERL5OPT" ||
+      up === "RUBYOPT" ||
+      up === "COR_ENABLE_PROFILING" ||
+      up === "CORECLR_ENABLE_PROFILING" ||
+      up === "DOTNET_STARTUP_HOOKS" ||
+      up === "COMPLUS_ENABLEDIAGNOSTICS" ||
+      up === "NLSPATH" ||
+      up === "RESOLV_HOST_CONF" ||
+      up === "GETCONF_DIR" ||
+      up === "PYTHONSTARTUP" ||
+      up === "JAVA_TOOL_OPTIONS" ||
+      up === "_JAVA_OPTIONS" ||
+      up.startsWith("MALLOC")
     ) {
       continue;
     }
@@ -1877,23 +2138,28 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
     };
     try {
       fs.chmodSync(runDir, 0o700);
-      const rawBase = path.basename(execName || "run.bin");
-      const safeBase = !rawBase || rawBase === "." || rawBase === ".." || !/^[a-zA-Z0-9._-]+$/.test(rawBase)
-        ? "run.bin"
+      const rawBase = path.basename(execName || (process.platform === "win32" ? "run.exe" : "run.bin"));
+      let safeBase = !rawBase || rawBase === "." || rawBase === ".." || !/^[a-zA-Z0-9._-]+$/.test(rawBase)
+        ? (process.platform === "win32" ? "run.exe" : "run.bin")
         : rawBase;
+      if (process.platform === "win32" && !safeBase.toLowerCase().endsWith(".exe")) {
+        safeBase = `${safeBase}.exe`;
+      }
       const binPath = path.join(runDir, safeBase);
       fs.writeFileSync(binPath, execBytes, { mode: 0o700 });
       execBytes.fill(0);
 
+      const hasExtraStdin = opts.stdinInput !== undefined && opts.stdinInput !== null;
+      const pipeParentStdin = stdinText !== null && !hasExtraStdin && !opts.capture;
       let stdioCfg;
       if (leaseFdText !== null) {
         stdioCfg = [
-          opts.capture ? "ignore" : "inherit",
+          hasExtraStdin ? "pipe" : opts.capture ? "ignore" : "inherit",
           opts.capture ? "pipe" : "inherit",
           opts.capture ? "pipe" : "inherit",
           "pipe",
         ];
-      } else if (stdinText !== null) {
+      } else if (stdinText !== null || hasExtraStdin) {
         stdioCfg = ["pipe", opts.capture ? "pipe" : "inherit", opts.capture ? "pipe" : "inherit"];
       } else {
         stdioCfg = opts.capture ? ["ignore", "pipe", "pipe"] : "inherit";
@@ -1906,23 +2172,46 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
       if (leaseFdText !== null && child.stdio[3]) {
         child.stdio[3].on("error", () => {});
         child.stdio[3].end(leaseFdText, "utf8");
+        if (hasExtraStdin && child.stdin) {
+          child.stdin.on("error", () => {});
+          child.stdin.end(opts.stdinInput);
+        }
       } else if (stdinText !== null && child.stdin) {
         child.stdin.on("error", () => {});
-        child.stdin.end(stdinText, "utf8");
+        child.stdin.write(stdinText, "utf8");
+        if (hasExtraStdin) {
+          child.stdin.end(opts.stdinInput);
+        } else if (pipeParentStdin) {
+          process.stdin.pipe(child.stdin);
+        } else {
+          child.stdin.end();
+        }
+      } else if (hasExtraStdin && child.stdin) {
+        child.stdin.on("error", () => {});
+        child.stdin.end(opts.stdinInput);
       }
       handedOff = true;
       return new Promise((resolve, reject) => {
         let stdout = "";
         let stderr = "";
+        const unpipeStdin = () => {
+          if (pipeParentStdin && child.stdin) {
+            try {
+              process.stdin.unpipe(child.stdin);
+            } catch {}
+          }
+        };
         if (opts.capture) {
           child.stdout.on("data", (d) => (stdout += d));
           child.stderr.on("data", (d) => (stderr += d));
         }
         child.on("error", (err) => {
+          unpipeStdin();
           cleanup();
           reject(err);
         });
         child.on("close", (code, signal) => {
+          unpipeStdin();
           cleanup();
           resolve({ status: code ?? 1, signal, stdout, stderr });
         });
@@ -1937,9 +2226,17 @@ function spawnProtectedAsync(targetPath, passArgs = [], opts = {}) {
     }
   };
 
-  if (ctx.entry.engine === "native-elf") {
+  if (ctx.entry.engine === "native-elf" || ctx.entry.engine === "native-bin") {
     if (!ctx.entry.leaseKeyHex) {
       return Promise.reject(new Error(`No lease key found for ${absFile}`));
+    }
+    if (process.platform === "win32") {
+      return spawnVerifiedBufferInPrivateDir(
+        Buffer.from(fileBuf),
+        ctx.entry.originalName || "sealed.exe",
+        ["--stdin", "--", ...passArgs],
+        `${ctx.entry.leaseKeyHex}\n`
+      );
     }
     return spawnVerifiedBufferInPrivateDir(
       Buffer.from(fileBuf),
@@ -2005,7 +2302,7 @@ function unsealTarget(targetPath, opts = {}) {
     if (!ctx.vault?.masterKeyHex || !ctx.entry) {
       throw new Error(`No keys/metadata found for ${absTarget}. Pass --keys <path/to/.vibeslayer/keys.json>.`);
     }
-    if (ctx.entry.engine === "native-vault" || ctx.entry.engine === "native-elf") {
+    if (ctx.entry.engine === "native-vault" || ctx.entry.engine === "native-elf" || ctx.entry.engine === "native-bin") {
       throw new Error(
         `${absTarget} is a hardened native binary (${ctx.entry.engine}). Run it with 'vs run' instead of unsealing to disk.`
       );
@@ -2070,7 +2367,7 @@ function unsealTarget(targetPath, opts = {}) {
       restored.push({ relPath: mf.relPath, status: "copied", sha256Match: true });
       continue;
     }
-    if (mf.engine === "native-vault" || mf.engine === "native-elf") {
+    if (mf.engine === "native-vault" || mf.engine === "native-elf" || mf.engine === "native-bin") {
       skippedExecutables.push({
         relPath: mf.relPath,
         outRelPath: mf.outRelPath,
@@ -2404,12 +2701,19 @@ async function runBeginnerDemo(opts = {}) {
   fs.writeFileSync(path.join(demoDir, "models/weights.safetensors"), weights);
 
   const srcC = path.join(demoDir, "bin/license_tool.c");
-  const binExe = path.join(demoDir, "bin/license_tool");
+  const binName = process.platform === "win32" ? "license_tool.exe" : "license_tool";
+  const binExe = path.join(demoDir, "bin", binName);
   fs.writeFileSync(
     srcC,
     '#include <stdio.h>\nint main(int argc, char **argv){ printf("DEMO_ELF_OK seats=%s\\n", argc>1?argv[1]:"1"); return 0; }\n'
   );
-  execFileSync("gcc", ["-O2", "-fPIE", "-pie", srcC, "-o", binExe]);
+  if (process.platform === "win32") {
+    execFileSync("clang", ["--target=x86_64-pc-windows-msvc", "-O2", "-D_CRT_SECURE_NO_WARNINGS", srcC, "-o", binExe]);
+  } else if (process.platform === "darwin") {
+    execFileSync("clang", ["-O2", "-fPIE", "-Wl,-pie", srcC, "-o", binExe]);
+  } else {
+    execFileSync("gcc", ["-O2", "-fPIE", "-pie", srcC, "-o", binExe]);
+  }
   fs.unlinkSync(srcC);
 
   const protectedRes = await protectTarget(demoDir, {
@@ -2419,7 +2723,7 @@ async function runBeginnerDemo(opts = {}) {
     json: opts.json,
   });
 
-  const runRes = await spawnProtectedAsync(path.join(outDir, "bin/license_tool.protected"), ["42"], {
+  const runRes = await spawnProtectedAsync(path.join(outDir, "bin", `${binName}.protected`), ["42"], {
     keysFile: protectedRes.keysFile,
     registryPath: opts.registryPath,
     capture: true,

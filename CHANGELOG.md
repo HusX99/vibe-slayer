@@ -3,6 +3,22 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.5.0] - 2026-12-15
+
+### Added
+- **Cross-Platform Binary & Encrypted `.text` W^X Protection (Linux ELF64, Windows PE32+ x64, macOS Mach-O 64-bit ARM64/x86_64):**
+  - Added unified cross-platform APIs in `vibeslayer-suite/native` (`buildProtectedBinary`, `protectBinary`, `auditProtectedBinary`, `inspectRunnableBinary`) plus platform-specific modules (`buildProtectedPe`, `protectPeBinary`, `auditProtectedPe`, `inspectRunnablePe64`, `buildProtectedMachO`, `protectMachOBinary`, `auditProtectedMachO`, `inspectRunnableMachO64`) and CLI commands (`vs audit-bin`, `--native-bin`), sharing the exact four hardening presets (`standard`, `hardened`, `paranoid`, `fortress`) and 15 granular overrides across all three OSes.
+  - **Windows PE32+ x64 (`vs_win_guards.h`, `vs_win_native_template.c`, `vs_win_loader_template.c`, `native-pe.js`):**
+    - Pre-`main` TLS callback (`.CRT$XLB`, fail-closed if stripped) + `SetProcessMitigationPolicy` (`ProcessExtensionPointDisablePolicy` + `ProcessImageLoadPolicy`) + `GetEnvironmentStringsW` hostile env scan + `PEB->Ldr` strict System32 DLL allowlist + own-IAT pointer range validation.
+    - Fail-closed anti-debug (`PEB->BeingDebugged`/`NtGlobalFlag`, `NtQueryInformationProcess` `DebugPort`/`DebugFlags`/`DebugObjectHandle` `STATUS_PORT_NOT_SET`, `NtSetInformationThread(ThreadHideFromDebugger)`, `DR0..DR3`) and anti-instrumentation (`VirtualQuery` RWX/WCX scan, `ntdll` syscall stub `4C 8B D1 B8` check, PEB module marker scan).
+    - ASLR & `/GUARD:CF`-compatible live PE64 self-hashing covering immutable PE headers, `.reloc` table, `.text`, and `.rdata` (excluding `.reloc` slots, walked `FirstThunk` IAT arrays, DelayImport, and LoadConfig CFG/XFG pointer slots), plus W^X encrypted PIC `.text` execution (`VirtualAlloc` -> `VirtualProtect(RX)` -> `FlushInstructionCache` -> `SetProcessValidCallTargets` -> wipe) and sealed PE64 `.exe` loader (owner-SID DACL private staging under `GetTempPath2W`, scrubbed UTF-16 `CreateProcessW` environment, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object + Ctrl+C cleanup, Rich/Debug metadata stripping, and static `libssp` linkage).
+  - **macOS Mach-O 64-bit ARM64 & x86_64 (`vs_macos_guards.h`, `vs_macos_native_template.c`, `vs_macos_loader_template.c`, `native-macho.js`):**
+    - `__RESTRICT,__restrict` segment + early constructor (`RLIMIT_CORE=0`, `_NSGetEnviron` `DYLD_*`/`Malloc*` scan, `sysctl` `P_TRACED`, `PT_DENY_ATTACH`) + `_dyld_image_count` strict OS/Cryptex allowlist + task & thread Mach breakpoint exception port checks + submap-aware `mach_vm_region_recurse` leaf RWX scan.
+    - `codesign`-invariant live self-hashing across `__TEXT` (`__text`, `__stubs`, `__stub_helper`, `__init_offsets`, `__const`, `__cstring`) plus `LC_MAIN.entryoff`, `__RESTRICT,__restrict`, `LC_LOAD_DYLIB` paths, and `LC_DYLD_CHAINED_FIXUPS` / `LC_DYLD_INFO_ONLY` bind tables.
+    - Apple Silicon hardware APRR W^X encrypted PIC `.text` execution (`MAP_JIT` + Hardened Runtime `codesign --options runtime --entitlements` `com.apple.security.cs.allow-jit` + `pthread_jit_write_protect_np` before `sys_icache_invalidate`), plus sealed Mach-O loader embedding ciphertext inside a per-build randomized `__DATA,<sec>` section (zero trailing bytes after `__LINKEDIT`), staging via `fstat`-verified `0700` `openat(O_NOFOLLOW)` with immediate post-`posix_spawn` unlink and scrubbed child env.
+  - **Zero-Allocation Streaming `vs_sha256_iovec` (`crates/vs-crypto`, `crates/vs-ffi`):** Added `vs_crypto::Sha256Stream` and upgraded `vs_sha256_iovec` to stream directly into `ring::digest::Context` with zero heap allocation and up to `65536` scatter-gather slices.
+  - **Live Cross-Platform CI Coverage (`.github/workflows/ci.yml`, `vibeslayer-suite/test/cross-platform-binary.test.js`):** Added native cross-platform binary protection, tamper-rejection, and CLI test execution on `ubuntu-latest`, `windows-2025` (MSVC `/GUARD:CF`), and `macos-15` (Apple Silicon ARM64 `MAP_JIT`).
+
 ## [2.4.0] - 2026-12-15
 
 ### Added

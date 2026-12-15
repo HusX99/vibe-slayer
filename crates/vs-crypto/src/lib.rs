@@ -115,16 +115,39 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Streaming SHA-256 hasher backed by `ring` (zero heap allocation for large scatter-gather inputs).
+pub struct Sha256Stream(digest::Context);
+
+impl Sha256Stream {
+    pub fn new() -> Self {
+        Self(digest::Context::new(&digest::SHA256))
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        let d = self.0.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+}
+
+impl Default for Sha256Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Streaming multi-part SHA-256 digest.
 pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
-    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut ctx = Sha256Stream::new();
     for p in parts {
         ctx.update(p);
     }
-    let d = ctx.finish();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(d.as_ref());
-    out
+    ctx.finish()
 }
 
 /// HMAC-SHA256 over a single message.

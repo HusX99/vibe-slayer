@@ -360,7 +360,10 @@ export interface NativeHardeningResolved {
   readonly policyFlags: number;
 }
 
+export type NativeBinaryFormat = "elf64" | "pe64" | "macho64";
+
 export interface NativeElfAuditReport {
+  format: "elf64";
   isElf64: boolean;
   bytes: number;
   loadSegmentCount: number;
@@ -384,6 +387,114 @@ export interface NativeElfAuditReport {
   hardeningScore: number;
 }
 
+export interface NativePeAuditReport {
+  format: "pe64";
+  isPe64: boolean;
+  bytes: number;
+  sectionCount: number;
+  isPie: boolean;
+  hasAslr: boolean;
+  hasHighEntropyVa: boolean;
+  hasNxStack: boolean;
+  hasNxCompat: boolean;
+  hasGuardCf: boolean;
+  hasRwxSegment: boolean;
+  hasRwxSection: boolean;
+  hasRichHeader: boolean;
+  hasDebugDir: boolean;
+  hasSymtab: boolean;
+  hasCoffSymbols: boolean;
+  hasUnwindTables: boolean;
+  importedDlls: string[];
+  leakedRuntimeDlls: string[];
+  leakedBuildPaths: string[];
+  leakedProtocolStrings: string[];
+  entropyBitsPerByte: number;
+  hardeningScore: number;
+}
+
+export interface NativeMachOAuditReport {
+  format: "macho64";
+  isMachO64: boolean;
+  bytes: number;
+  sectionCount: number;
+  isPie: boolean;
+  hasNxStack: boolean;
+  hasNoHeapExec: boolean;
+  hasRwxSegment: boolean;
+  hasRestrictSegment: boolean;
+  hasCodeSignature: boolean;
+  hasLocalSymbols: boolean;
+  hasUnwindTables: boolean;
+  leakedBuildPaths: string[];
+  leakedProtocolStrings: string[];
+  entropyBitsPerByte: number;
+  hardeningScore: number;
+}
+
+export type NativeBinaryAuditReport =
+  | NativeElfAuditReport
+  | NativePeAuditReport
+  | NativeMachOAuditReport;
+
+export interface BuildProtectedBinaryOptions {
+  authority: LeaseAuthority;
+  outDir: string;
+  binaryName?: string;
+  assetId: string;
+  plainPayload: Buffer | Uint8Array | string;
+  hardening?: NativeHardeningLevel | NativeHardeningOptions;
+  kernelSource?: string;
+  kernelCodeBytes?: Buffer | Uint8Array;
+  targetPlatform?: "linux" | "win32" | "darwin";
+}
+
+export interface BuildProtectedBinaryResult {
+  format: NativeBinaryFormat;
+  elfPath: string;
+  binaryPath: string;
+  bytes: number;
+  textSectionSha256Hex: string;
+  rodataSha256Hex: string;
+  guardDigestHex: string;
+  patchableTextFileOffset: number;
+  patchableRodataFileOffset: number;
+  blobFileOffset: number;
+  encryptedCodeBytes: number;
+  hardening: NativeHardeningResolved;
+}
+
+export interface ProtectBinaryOptions {
+  authority: LeaseAuthority;
+  inputPath?: string;
+  inputBytes?: Buffer | Uint8Array;
+  inputElfPath?: string;
+  inputElfBytes?: Buffer | Uint8Array;
+  outPath?: string;
+  outDir?: string;
+  binaryName?: string;
+  assetId: string;
+  hardening?: NativeHardeningLevel | NativeHardeningOptions;
+  targetPlatform?: "linux" | "win32" | "darwin";
+}
+
+export interface ProtectBinaryResult {
+  format: NativeBinaryFormat;
+  elfPath: string;
+  binaryPath: string;
+  bytes: number;
+  targetBytes: number;
+  stubBytes: number;
+  textSectionSha256Hex: string;
+  rodataSha256Hex: string;
+  guardDigestHex: string;
+  patchableTextFileOffset: number;
+  patchableRodataFileOffset: number;
+  patchableCiphertextFileOffset: number;
+  payloadSectionFileOffset?: number;
+  hardening: NativeHardeningResolved;
+}
+
 export interface NativeProductModule {
   readonly NATIVE_HARDENING_PROFILES: Readonly<
     Record<NativeHardeningLevel, Readonly<Omit<NativeHardeningResolved, "policyFlags">>>
@@ -391,54 +502,48 @@ export interface NativeProductModule {
   resolveNativeHardening(
     input?: NativeHardeningLevel | NativeHardeningOptions | null
   ): NativeHardeningResolved;
+  isFatMachOBuffer(buf: Buffer): boolean;
   inspectRunnableElf64(
     elfBuf: Buffer,
-    opts?: { checkHostArch?: boolean; allowOriginRpath?: boolean; checkSize?: boolean }
+    opts?: { checkHostArch?: boolean; allowOriginRpath?: boolean; checkSize?: boolean; maxBytes?: number }
   ):
     | { runnable: true; hdr: Record<string, number> }
     | { runnable: false; code: string; reason: string };
-  buildProtectedElf(opts: {
-    authority: LeaseAuthority;
-    outDir: string;
-    binaryName?: string;
-    assetId: string;
-    plainPayload: Buffer | Uint8Array | string;
-    hardening?: NativeHardeningLevel | NativeHardeningOptions;
-    kernelSource?: string;
-    kernelCodeBytes?: Buffer | Uint8Array;
-  }): {
-    elfPath: string;
-    bytes: number;
-    textSectionSha256Hex: string;
-    rodataSha256Hex: string;
-    guardDigestHex: string;
-    patchableTextFileOffset: number;
-    patchableRodataFileOffset: number;
-    blobFileOffset: number;
-    encryptedCodeBytes: number;
-    hardening: NativeHardeningResolved;
-  };
-  protectElfBinary(opts: {
-    authority: LeaseAuthority;
-    inputElfPath?: string;
-    inputElfBytes?: Buffer | Uint8Array;
-    outPath?: string;
-    outDir?: string;
-    binaryName?: string;
-    assetId: string;
-    hardening?: NativeHardeningLevel | NativeHardeningOptions;
-  }): {
-    elfPath: string;
-    bytes: number;
-    targetBytes: number;
-    stubBytes: number;
-    textSectionSha256Hex: string;
-    rodataSha256Hex: string;
-    guardDigestHex: string;
-    patchableTextFileOffset: number;
-    patchableRodataFileOffset: number;
-    hardening: NativeHardeningResolved;
-  };
+  inspectRunnablePe64(
+    peBuf: Buffer,
+    opts?: { checkHostArch?: boolean; expectedMachine?: number; checkSize?: boolean; maxBytes?: number }
+  ):
+    | { runnable: true; pe: Record<string, unknown> }
+    | { runnable: false; code: string; reason: string };
+  inspectRunnableMachO64(
+    machoBuf: Buffer,
+    opts?: { checkHostArch?: boolean; allowRelativeDylibs?: boolean; checkSize?: boolean; maxBytes?: number }
+  ):
+    | { runnable: true; mo: Record<string, unknown> }
+    | { runnable: false; code: string; reason: string };
+  inspectRunnableBinary(
+    buf: Buffer,
+    opts?: {
+      checkHostArch?: boolean;
+      expectedMachine?: number;
+      allowOriginRpath?: boolean;
+      allowRelativeDylibs?: boolean;
+      checkSize?: boolean;
+      maxBytes?: number;
+    }
+  ):
+    | { runnable: true; format: "elf64"; hdr: Record<string, number> }
+    | { runnable: true; format: "pe64"; pe: Record<string, unknown> }
+    | { runnable: true; format: "macho64"; mo: Record<string, unknown> }
+    | { runnable: false; format: NativeBinaryFormat | "macho-fat" | null; code: string; reason: string };
+  buildProtectedElf(opts: BuildProtectedBinaryOptions): Omit<BuildProtectedBinaryResult, "format" | "binaryPath">;
+  buildProtectedPe(opts: BuildProtectedBinaryOptions): BuildProtectedBinaryResult;
+  buildProtectedMachO(opts: BuildProtectedBinaryOptions): BuildProtectedBinaryResult;
+  buildProtectedBinary(opts: BuildProtectedBinaryOptions): BuildProtectedBinaryResult;
+  protectElfBinary(opts: ProtectBinaryOptions): Omit<ProtectBinaryResult, "format" | "binaryPath">;
+  protectPeBinary(opts: ProtectBinaryOptions): ProtectBinaryResult;
+  protectMachOBinary(opts: ProtectBinaryOptions): ProtectBinaryResult;
+  protectBinary(opts: ProtectBinaryOptions): ProtectBinaryResult;
   issueNativeLease(opts: {
     authority: LeaseAuthority;
     action: string;
@@ -449,6 +554,9 @@ export interface NativeProductModule {
     textSectionSha256Hex: string;
   }): string;
   auditProtectedElf(elfPathOrBuf: string | Buffer): NativeElfAuditReport;
+  auditProtectedPe(pePathOrBuf: string | Buffer): NativePeAuditReport;
+  auditProtectedMachO(machoPathOrBuf: string | Buffer): NativeMachOAuditReport;
+  auditProtectedBinary(binPathOrBuf: string | Buffer): NativeBinaryAuditReport;
 }
 
 export interface DesktopEnclaveHandle {

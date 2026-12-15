@@ -119,6 +119,320 @@ function getLinuxCompilerFlags(opts = {}) {
   return { cetCflags, hardeningLdflags, extraCflags, extraLdflags };
 }
 
+let _clangMsvcLinkable = null;
+
+function canClangLinkMsvcX64() {
+  if (_clangMsvcLinkable !== null) return _clangMsvcLinkable;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-clang-probe-"));
+  try {
+    const src = path.join(tmpDir, "p.c");
+    const exe = path.join(tmpDir, "p.exe");
+    fs.writeFileSync(src, "int main(void){return 0;}\n");
+    const r = spawnSync(
+      "clang",
+      ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll", src, "-o", exe],
+      { stdio: "ignore", timeout: 15000 }
+    );
+    _clangMsvcLinkable = r.status === 0 && fs.existsSync(exe);
+  } catch {
+    _clangMsvcLinkable = false;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  return _clangMsvcLinkable;
+}
+
+function getWindowsCompilerConfig(opts = {}) {
+  const stripMetadata = opts.stripMetadata !== false;
+  const stripUnwindTables = opts.stripUnwindTables === true;
+  const isCrossFromPosix = process.platform !== "win32";
+
+  const hasTool = (cmd, arg = "--version") => {
+    try {
+      return spawnSync(cmd, [arg], { stdio: "ignore" }).status === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  /* On native Windows prefer clang targeting MSVC ABI only if it can actually link MSVC CRT executables. */
+  if (!isCrossFromPosix && hasTool("clang") && canClangLinkMsvcX64()) {
+    const cflags = [
+      "--target=x86_64-pc-windows-msvc",
+      "-O2",
+      "-std=c99",
+      "-fms-extensions",
+      "-fms-runtime-lib=dll",
+      "-D_CRT_SECURE_NO_WARNINGS",
+      "-fstack-protector-strong",
+      "-mguard=cf",
+      "-Wall",
+      "-Wextra",
+    ];
+    const ldflags = [
+      "-Wl,/DYNAMICBASE",
+      "-Wl,/HIGHENTROPYVA",
+      "-Wl,/NXCOMPAT",
+      "-Wl,/GUARD:CF",
+    ];
+    if (stripMetadata) {
+      cflags.push("-fno-ident");
+      for (const [from, to] of getPathRemapEntries()) {
+        cflags.push(`-ffile-prefix-map=${from}=${to}`);
+      }
+      ldflags.push("-Wl,/DEBUG:NONE", "-Wl,/NOCOFFGRPINFO");
+    }
+    return {
+      kind: "clang-msvc",
+      cc: "clang",
+      strip: null,
+      cargoTarget: "x86_64-pc-windows-msvc",
+      cflags,
+      kernelCflags: [
+        "--target=x86_64-pc-windows-msvc",
+        "-O2",
+        "-std=c99",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
+        "-fno-stack-protector",
+        "-fno-jump-tables",
+        "-fno-ident",
+        "-ffreestanding",
+        "-c",
+      ],
+      ldflags,
+      sysLibs: ["ws2_32.lib", "userenv.lib", "bcrypt.lib", "ntdll.lib", "advapi32.lib", "kernel32.lib"],
+    };
+  }
+
+  /* Cross-compile from Linux or MinGW on Windows via x86_64-w64-mingw32-gcc. */
+  const isX64MingwGcc = (cmd) => {
+    try {
+      const r = spawnSync(cmd, ["-dumpmachine"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      return r.status === 0 && /x86_64/i.test(r.stdout || "") && /mingw/i.test(r.stdout || "");
+    } catch {
+      return false;
+    }
+  };
+  const mingwCc = hasTool("x86_64-w64-mingw32-gcc")
+    ? "x86_64-w64-mingw32-gcc"
+    : (!isCrossFromPosix && isX64MingwGcc("gcc") ? "gcc" : null);
+  if (!mingwCc) {
+    throw new Error("WIN_COMPILER_MISSING: install clang (MSVC) or x86_64-w64-mingw32-gcc to build hardened Windows PE64 binaries");
+  }
+  const mingwStrip = hasTool("x86_64-w64-mingw32-strip") ? "x86_64-w64-mingw32-strip" : (hasTool("strip") && !isCrossFromPosix ? "strip" : null);
+  const cflags = [
+    "-O2",
+    "-std=c99",
+    "-fstack-protector-strong",
+    "-Wall",
+    "-Wextra",
+  ];
+  const ldflags = [
+    "-static-libgcc",
+    "-Wl,--dynamicbase",
+    "-Wl,--high-entropy-va",
+    "-Wl,--nxcompat",
+    "-Wl,--gc-sections",
+    "-Wl,-u,_tls_used",
+  ];
+  if (stripMetadata) {
+    cflags.push("-fno-ident");
+    for (const [from, to] of getPathRemapEntries()) {
+      cflags.push(`-ffile-prefix-map=${from}=${to}`);
+    }
+  }
+  if (stripUnwindTables) {
+    cflags.push("-fno-asynchronous-unwind-tables", "-fno-unwind-tables");
+  }
+  return {
+    kind: "mingw",
+    cc: mingwCc,
+    strip: mingwStrip,
+    cargoTarget: "x86_64-pc-windows-gnu",
+    cflags,
+    kernelCflags: [
+      "-O2",
+      "-std=c99",
+      "-fno-asynchronous-unwind-tables",
+      "-fno-unwind-tables",
+      "-fno-stack-protector",
+      "-fno-jump-tables",
+      "-fno-ident",
+      "-ffreestanding",
+      "-c",
+    ],
+    ldflags,
+    sysLibs: ["-l:libssp_nonshared.a", "-l:libssp.a", "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"],
+  };
+}
+
+function getMacosCompilerConfig(opts = {}) {
+  const stripMetadata = opts.stripMetadata !== false;
+  const stripUnwindTables = opts.stripUnwindTables === true;
+  const antiPreload = opts.antiPreload === true;
+
+  const arch = process.arch === "x64" ? "x86_64" : "arm64";
+  const cflags = [
+    "-arch",
+    arch,
+    "-O2",
+    "-std=c99",
+    "-D_DARWIN_C_SOURCE",
+    "-fPIE",
+    "-fvisibility=hidden",
+    "-fstack-protector-strong",
+    "-Wall",
+    "-Wextra",
+  ];
+  const ldflags = [
+    "-Wl,-pie",
+    "-Wl,-dead_strip",
+    "-Wl,-exported_symbol,_main",
+  ];
+  if (stripMetadata) {
+    cflags.push("-fno-ident");
+    for (const [from, to] of getPathRemapEntries()) {
+      cflags.push(`-ffile-prefix-map=${from}=${to}`);
+    }
+  }
+  if (stripUnwindTables) {
+    cflags.push("-fno-asynchronous-unwind-tables", "-fno-unwind-tables");
+  }
+  return {
+    cc: "clang",
+    arch,
+    antiPreload,
+    cflags,
+    kernelCflags: [
+      "-arch",
+      arch,
+      "-O2",
+      "-std=c99",
+      "-fPIC",
+      "-fno-asynchronous-unwind-tables",
+      "-fno-unwind-tables",
+      "-fno-stack-protector",
+      "-fno-jump-tables",
+      "-fno-ident",
+      "-ffreestanding",
+      "-c",
+    ],
+    ldflags,
+    sysLibs: ["-lm"],
+  };
+}
+
+/*
+ * Strip PE32+ compiler fingerprinting metadata (Rich header between DOS stub and PE signature,
+ * TimeDateStamp, and Debug Directory entries) via atomic temp-file rename.
+ */
+function stripPeMetadata(filePath) {
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 128 || buf[0] !== 0x4d || buf[1] !== 0x5a) return;
+    const lfanew = buf.readUInt32LE(60);
+    if (lfanew < 64 || lfanew + 24 > buf.length) return;
+    if (buf[lfanew] !== 0x50 || buf[lfanew + 1] !== 0x45 || buf[lfanew + 2] !== 0 || buf[lfanew + 3] !== 0) return;
+
+    let modified = false;
+    /* Zero validated Microsoft linker Rich header (`DanS`..`Rich` + 4-byte XOR key) only when DanS matches. */
+    if (lfanew > 0x48) {
+      const richRel = buf.subarray(0x40, lfanew).indexOf(Buffer.from("Rich", "ascii"));
+      if (richRel >= 0) {
+        const richPos = 0x40 + richRel;
+        if (richPos + 8 <= lfanew) {
+          const xorKey = buf.readUInt32LE(richPos + 4);
+          const targetDans = (0x536e6144 ^ xorKey) >>> 0;
+          let wipeStart = -1;
+          for (let p = richPos - 4; p >= 0x40; p -= 4) {
+            if (buf.readUInt32LE(p) === targetDans) {
+              wipeStart = p;
+              break;
+            }
+          }
+          if (wipeStart >= 0) {
+            buf.fill(0, wipeStart, richPos + 8);
+            modified = true;
+          }
+        }
+      }
+    }
+    /* Zero build TimeDateStamp in COFF header (+8). */
+    if (buf.readUInt32LE(lfanew + 8) !== 0) {
+      buf.writeUInt32LE(0, lfanew + 8);
+      modified = true;
+    }
+    /* Zero PE32+ Debug Directory (DataDirectory[6]) and its raw debug directory records if present. */
+    const optOff = lfanew + 24;
+    const optSize = buf.readUInt16LE(lfanew + 20);
+    const numSecs = buf.readUInt16LE(lfanew + 6);
+    if (optSize >= 112 + 7 * 8 && optOff + optSize <= buf.length && buf.readUInt16LE(optOff) === 0x20b) {
+      const numDirs = buf.readUInt32LE(optOff + 108);
+      if (numDirs > 6) {
+        const dbgDirOff = optOff + 112 + 6 * 8;
+        const dbgRva = buf.readUInt32LE(dbgDirOff);
+        const dbgSize = buf.readUInt32LE(dbgDirOff + 4);
+        if (dbgRva !== 0 || dbgSize !== 0) {
+          const secOff = optOff + optSize;
+          if (dbgRva > 0 && dbgSize > 0 && secOff + numSecs * 40 <= buf.length) {
+            const rawSecRanges = [];
+            for (let i = 0; i < numSecs; i++) {
+              const so = secOff + i * 40;
+              const sRawSz = buf.readUInt32LE(so + 16);
+              const sRawPtr = buf.readUInt32LE(so + 20);
+              if (sRawSz > 0 && sRawPtr + sRawSz <= buf.length) {
+                rawSecRanges.push([sRawPtr, sRawPtr + sRawSz]);
+              }
+            }
+            for (let i = 0; i < numSecs; i++) {
+              const so = secOff + i * 40;
+              const sVa = buf.readUInt32LE(so + 12);
+              const sRawSz = buf.readUInt32LE(so + 16);
+              const sRawPtr = buf.readUInt32LE(so + 20);
+              if (dbgRva >= sVa && dbgRva + dbgSize <= sVa + sRawSz && sRawPtr + sRawSz <= buf.length) {
+                const fileOff = sRawPtr + (dbgRva - sVa);
+                /* Zero every validated IMAGE_DEBUG_DIRECTORY target payload (e.g. CodeView RSDS PDB path) first. */
+                for (let eo = 0; eo + 28 <= dbgSize; eo += 28) {
+                  const dataSz = buf.readUInt32LE(fileOff + eo + 16);
+                  const rawPtr = buf.readUInt32LE(fileOff + eo + 24);
+                  if (dataSz > 0 && rawPtr > 0 && rawPtr + dataSz <= buf.length) {
+                    const inSection = rawSecRanges.some(([lo, hi]) => rawPtr >= lo && rawPtr + dataSz <= hi);
+                    if (inSection) {
+                      buf.fill(0, rawPtr, rawPtr + dataSz);
+                    }
+                  }
+                }
+                buf.fill(0, fileOff, fileOff + dbgSize);
+                break;
+              }
+            }
+          }
+          buf.writeUInt32LE(0, dbgDirOff);
+          buf.writeUInt32LE(0, dbgDirOff + 4);
+          modified = true;
+        }
+      }
+    }
+    if (modified) {
+      const origMode = fs.statSync(filePath).mode & 0o777;
+      const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      try {
+        fs.writeFileSync(tmpPath, buf, { flag: "wx", mode: origMode || 0o755 });
+        fs.renameSync(tmpPath, filePath);
+      } catch {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+  } catch {
+    // best-effort
+  }
+}
+
 function stripElfComments(filePath) {
   if (process.platform !== "linux") return;
   try {
@@ -270,7 +584,7 @@ function inspectCargoRustflagsConfig(startDir, env, explicitTarget) {
     candidates.push(path.join(cargoHome, "config"), path.join(cargoHome, "config.toml"));
   }
 
-  let configBuildTarget = env.CARGO_BUILD_TARGET || explicitTarget || "";
+  let configBuildTarget = explicitTarget || env.CARGO_BUILD_TARGET || "";
   const parsedFiles = [];
   for (const cfgPath of candidates) {
     try {
@@ -383,9 +697,13 @@ function buildCargoRustflagsInvocation(baseEnv, generatedFlags, startDir = REPO_
  * `panic=abort` + `force-unwind-tables=no` when `opts.noUnwind` is enabled) inside the Cargo workspace.
  */
 function ensureVibeslayerFfi(opts = {}) {
-  const noUnwind = opts.noUnwind === true && process.platform === "linux";
+  const targetPlatform = opts.targetPlatform || process.platform;
+  const cargoTarget = opts.cargoTarget || null;
+  /* Windows x64 ABI (MSVC & GNU) mandates SEH unwind tables; Linux and macOS support -C force-unwind-tables=no. */
+  const noUnwindTables = opts.noUnwind === true && (targetPlatform === "linux" || targetPlatform === "darwin");
+  const panicAbort = opts.noUnwind === true;
   const baseTargetDir = process.env.CARGO_TARGET_DIR || path.join(REPO_ROOT, "target");
-  const targetDir = noUnwind ? path.join(baseTargetDir, "vs-ffi-nounwind") : baseTargetDir;
+  const targetDir = panicAbort ? path.join(baseTargetDir, "vs-ffi-nounwind") : baseTargetDir;
 
   const includeCandidates = [
     process.env.VIBESLAYER_FFI_INCLUDE,
@@ -400,11 +718,20 @@ function ensureVibeslayerFfi(opts = {}) {
     );
   }
 
-  let staticLib = process.env.VIBESLAYER_FFI_LIB && fs.existsSync(process.env.VIBESLAYER_FFI_LIB)
-    ? process.env.VIBESLAYER_FFI_LIB
-    : null;
-
   const manifest = path.join(REPO_ROOT, "Cargo.toml");
+  const targetEnvKey = cargoTarget ? `VIBESLAYER_FFI_LIB_${normalizeCargoTargetEnvKey(cargoTarget)}` : "";
+  const targetEnvLib = targetEnvKey ? process.env[targetEnvKey] : null;
+  const allowGenericEnvLib =
+    !cargoTarget ||
+    (targetPlatform === process.platform && (!fs.existsSync(manifest) || cargoTarget === getRustHostTriple())) ||
+    !fs.existsSync(manifest);
+  let staticLib = null;
+  if (targetEnvLib && fs.existsSync(targetEnvLib)) {
+    staticLib = targetEnvLib;
+  } else if (allowGenericEnvLib && process.env.VIBESLAYER_FFI_LIB && fs.existsSync(process.env.VIBESLAYER_FFI_LIB)) {
+    staticLib = process.env.VIBESLAYER_FFI_LIB;
+  }
+
   if (!staticLib && fs.existsSync(manifest)) {
     const cargoArgs = [
       "build",
@@ -417,6 +744,9 @@ function ensureVibeslayerFfi(opts = {}) {
       "vs-ffi",
       "--message-format=json-render-diagnostics",
     ];
+    if (cargoTarget) {
+      cargoArgs.push("--target", cargoTarget);
+    }
     if (fs.existsSync(path.join(REPO_ROOT, "Cargo.lock"))) {
       cargoArgs.splice(1, 0, "--locked");
     }
@@ -426,22 +756,33 @@ function ensureVibeslayerFfi(opts = {}) {
      * build.rustflags including string-valued entries) with cwd pinned to REPO_ROOT.
      */
     const generatedFlags = [];
-    if (noUnwind) {
-      generatedFlags.push("-C", "panic=abort", "-C", "force-unwind-tables=no");
+    if (panicAbort) {
+      generatedFlags.push("-C", "panic=abort");
+    }
+    if (noUnwindTables) {
+      generatedFlags.push("-C", "force-unwind-tables=no");
     }
     for (const [from, to] of getPathRemapEntries()) {
       generatedFlags.push(`--remap-path-prefix=${from}=${to}`);
     }
-    const { cargoEnv, extraCargoArgs } = buildCargoRustflagsInvocation(process.env, generatedFlags, REPO_ROOT);
+    const { cargoEnv, extraCargoArgs } = buildCargoRustflagsInvocation(
+      process.env,
+      generatedFlags,
+      REPO_ROOT,
+      cargoTarget || ""
+    );
     cargoArgs.push(...extraCargoArgs);
-    if (noUnwind) {
+    if (panicAbort) {
       cargoEnv.CARGO_PROFILE_RELEASE_PANIC = "abort";
       cargoEnv.CARGO_PROFILE_RELEASE_LTO = "thin";
     }
-    if (process.platform === "linux" && gccSupportsFlag("-ffile-prefix-map=/a=/b")) {
+    const canRemapCflags =
+      (targetPlatform === "linux" && process.platform === "linux" && gccSupportsFlag("-ffile-prefix-map=/a=/b")) ||
+      (targetPlatform === "darwin" && process.platform === "darwin");
+    if (canRemapCflags) {
       const cflagParts = [];
       if (process.env.CFLAGS) cflagParts.push(process.env.CFLAGS);
-      if (noUnwind) cflagParts.push("-fno-asynchronous-unwind-tables", "-fno-unwind-tables");
+      if (noUnwindTables) cflagParts.push("-fno-asynchronous-unwind-tables", "-fno-unwind-tables");
       for (const [from, to] of getPathRemapEntries()) {
         if (!from.includes(" ") && !to.includes(" ")) {
           cflagParts.push(`-ffile-prefix-map=${from}=${to}`);
@@ -461,7 +802,9 @@ function ensureVibeslayerFfi(opts = {}) {
       try {
         const msg = JSON.parse(line);
         if (msg.reason === "compiler-artifact" && msg.target && msg.target.name === "vibeslayer" && Array.isArray(msg.filenames)) {
-          const libPath = msg.filenames.find((f) => typeof f === "string" && (f.endsWith("libvibeslayer.a") || f.endsWith("vibeslayer.lib")));
+          const libPath = msg.filenames.find(
+            (f) => typeof f === "string" && (f.endsWith("libvibeslayer.a") || (f.endsWith("vibeslayer.lib") && !f.endsWith(".dll.lib")))
+          );
           if (libPath && fs.existsSync(libPath)) {
             staticLib = libPath;
           }
@@ -471,18 +814,27 @@ function ensureVibeslayerFfi(opts = {}) {
       }
     }
     if (!staticLib) {
-      const built = path.join(targetDir, "release", "libvibeslayer.a");
-      if (fs.existsSync(built)) staticLib = built;
+      const relBase = cargoTarget ? path.join(targetDir, cargoTarget, "release") : path.join(targetDir, "release");
+      for (const name of ["libvibeslayer.a", "vibeslayer.lib"]) {
+        const built = path.join(relBase, name);
+        if (fs.existsSync(built)) {
+          staticLib = built;
+          break;
+        }
+      }
     }
   }
-  if (!staticLib && !noUnwind) {
+  if (!staticLib && !panicAbort && !cargoTarget) {
     const staticCandidates = [
       path.join(REPO_ROOT, "vibeslayer-native-core", "bin", "libvibeslayer.a"),
       path.join(targetDir, "release", "libvibeslayer.a"),
+      path.join(targetDir, "release", "vibeslayer.lib"),
       path.join(baseTargetDir, "release", "libvibeslayer.a"),
+      path.join(baseTargetDir, "release", "vibeslayer.lib"),
       path.join(baseTargetDir, "debug", "libvibeslayer.a"),
+      path.join(baseTargetDir, "debug", "vibeslayer.lib"),
       path.join(REPO_ROOT, "target", "release", "libvibeslayer.a"),
-      path.join(REPO_ROOT, "target", "debug", "libvibeslayer.a"),
+      path.join(REPO_ROOT, "target", "release", "vibeslayer.lib"),
     ].filter(Boolean);
     staticLib = staticCandidates.find((p) => fs.existsSync(p));
   }
@@ -492,11 +844,16 @@ function ensureVibeslayerFfi(opts = {}) {
     );
   }
 
-  const sysLibs = process.platform === "linux" ? ["-lpthread", "-ldl", "-lm"] : ["-lm"];
+  const sysLibs =
+    targetPlatform === "linux"
+      ? ["-lpthread", "-ldl", "-lm"]
+      : targetPlatform === "darwin"
+        ? ["-lm"]
+        : ["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"];
   return {
     includeDir,
     staticLib,
-    gcFlags: process.platform === "linux" ? ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"] : [],
+    gcFlags: targetPlatform === "linux" ? ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"] : [],
     sysLibs,
   };
 }
@@ -604,7 +961,10 @@ module.exports = {
   ensureVibeslayerFfi,
   gccSupportsFlag,
   getLinuxCompilerFlags,
+  getMacosCompilerConfig,
   getPathRemapEntries,
+  getWindowsCompilerConfig,
   stripElfComments,
   stripElfUnwindSections,
+  stripPeMetadata,
 };

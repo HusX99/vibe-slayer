@@ -24,6 +24,7 @@ const KNOWN_COMMANDS = new Set([
   "test",
   "verify-auto",
   "audit-elf",
+  "audit-bin",
   "run",
   "unseal",
   "watermark",
@@ -53,6 +54,7 @@ function parseAutoFlags(args) {
     sealAll: false,
     forceVault: false,
     nativeElf: false,
+    nativeBin: false,
     hardening: undefined,
     noGitignore: false,
     json: false,
@@ -68,7 +70,7 @@ function parseAutoFlags(args) {
     "--level", "--timing-budget-ms",
   ]);
   const PRESENCE_AUTO_FLAGS = new Set([
-    "--native-elf", "--encrypt-text", "--no-encrypt-text",
+    "--native-elf", "--native-bin", "--encrypt-text", "--no-encrypt-text",
     "--obfuscate-strings", "--no-obfuscate-strings", "--bind-rodata", "--no-bind-rodata",
     "--anti-debug", "--no-anti-debug", "--anti-preload", "--no-anti-preload",
     "--anti-frida", "--no-anti-frida", "--anti-instrumentation", "--no-anti-instrumentation",
@@ -85,7 +87,8 @@ function parseAutoFlags(args) {
   const positionals = [];
   const nextVal = (flag, idx) => {
     if (idx + 1 >= args.length || parseKnownOptionName(args[idx + 1]) !== null) {
-      throw new Error(`Missing value for flag ${flag}`);
+      const longFlag = flag === "-o" ? "--out" : flag;
+      throw new Error(`Missing value for flag ${flag} (use ${longFlag}=<value> if the value matches a flag name)`);
     }
     return args[idx + 1];
   };
@@ -142,6 +145,9 @@ function parseAutoFlags(args) {
       }
       setHardening("timingBudgetMs", ms);
     } else if (a === "--native-elf") {
+      opts.nativeElf = true;
+    } else if (a === "--native-bin") {
+      opts.nativeBin = true;
       opts.nativeElf = true;
     } else if (a === "--encrypt-text") {
       setHardening("encryptText", true);
@@ -236,6 +242,7 @@ Everyday commands:
   vs <dir>                      Protect repo into <dir>-protected + auto-verify every output
   vs <file>                     Auto-protect file (.protected, .vspk3, .vs3d, or .vault.elf)
   vs test <protected>           Verify encryption, tamper rejection, ptrace rejection & CET
+  vs audit-bin <bin-path>       Deterministic ELF64 / PE64 (.exe) / Mach-O64 hardening & leak audit
   vs audit-elf <elf-path>       Deterministic ELF64 hardening, W^X, section & leak audit
   vs run <protected-bin> [-- args...]   Run a protected executable safely (authenticated runtime)
   vs unseal <protected> [-o <dest>]     Restore original files and check every SHA-256
@@ -244,8 +251,9 @@ Everyday commands:
 
 Common options:
   --seal-all         In repo mode, encrypt public files (README, CSS, etc.) too
-  --vault            Force small secrets (<=4096B) into encrypted-.text ELF vault
-  --native-elf       Seal Linux ELF64 executables into self-verifying zero-disk memfd loaders
+  --vault            Force small secrets (<=4096B) into encrypted-.text native vault (Linux/Windows/macOS)
+  --native-bin       Seal Linux ELF64, Windows PE64 (.exe), or macOS Mach-O64 executables with self-verifying loaders
+  --native-elf       Alias for Linux ELF64 native binary sealing
   --level <preset>   Native hardening preset: standard | hardened (default) | paranoid | fortress
   --anti-debug / --no-anti-debug, --anti-preload, --anti-frida, --timing-guard, --strip-sections, --stdin-only
   --keys <file>      Use a custom keys.json instead of auto .vibeslayer/keys.json
@@ -337,13 +345,14 @@ async function main() {
     const plain = unpackVspk({ vspkBytes: vspk, key32, expectedDomain: domain, expectedOrigin: origin });
     key32.fill(0);
     const plainSha256 = crypto.createHash("sha256").update(plain).digest("hex");
+    const plainBytes = plain.length;
     plain.fill(0);
     console.log(
       JSON.stringify({
         ok: true,
         aeadVerified: true,
         header: hdr.header,
-        decryptedBytes: vspk.length,
+        decryptedBytes: plainBytes,
         plainSha256,
       })
     );
@@ -386,7 +395,12 @@ async function main() {
       printWarnings(res.secretWarnings);
       console.log("\nNext commands you can run:");
       console.log(`  vs test ${JSON.stringify(res.outputPath)}`);
-      if (res.engine === "native-vault" || res.engine === "native-elf" || res.engine === "vspk3-exec") {
+      if (
+        res.engine === "native-vault" ||
+        res.engine === "native-elf" ||
+        res.engine === "native-bin" ||
+        res.engine === "vspk3-exec"
+      ) {
         console.log(`  vs run ${JSON.stringify(res.outputPath)}`);
       } else {
         console.log(`  vs unseal ${JSON.stringify(res.outputPath)}`);
@@ -397,7 +411,7 @@ async function main() {
     } else {
       console.log(`[+] Protected repo (${res.counts.total} files): ${res.outputDir}`);
       console.log(
-        `    Engines: vspk3=${res.counts.vspk3}, vspk3-exec=${res.counts.vspk3Exec}, native-elf=${res.counts.nativeElf || 0}, vault-elf=${res.counts.nativeVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
+        `    Engines: vspk3=${res.counts.vspk3}, vspk3-exec=${res.counts.vspk3Exec}, native-elf=${res.counts.nativeElf || 0}, native-bin=${res.counts.nativeBin || 0}, vault=${res.counts.nativeVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
       );
       console.log(`[+] Manifest (no secrets): ${res.manifestPath}`);
       console.log(`[+] Keys saved (0600, gitignored): ${res.keysFile}`);
@@ -426,11 +440,34 @@ async function main() {
     return;
   }
 
-  if (cmd === "audit-elf") {
-    if (!target) throw new Error("Usage: vs audit-elf <elf-path> [--json]");
-    const rep = nativeProduct.auditProtectedElf(target);
+  if (cmd === "audit-elf" || cmd === "audit-bin") {
+    if (!target) throw new Error(`Usage: vs ${cmd} <binary-path> [--json]`);
+    const rep =
+      cmd === "audit-elf"
+        ? nativeProduct.auditProtectedElf(target)
+        : nativeProduct.auditProtectedBinary(target);
     if (opts.json) {
       console.log(JSON.stringify(rep, null, 2));
+      return;
+    }
+    if (rep.format === "pe64") {
+      console.log(`[+] PE32+ Audit: ${path.resolve(target)} (score ${rep.hardeningScore}/100)`);
+      console.log(
+        `    ASLR=${rep.hasAslr} HighEntropyVA=${rep.hasHighEntropyVa} NX=${rep.hasNxCompat} CFG=${rep.hasGuardCf} W^X=${!rep.hasRwxSection} DebugDir=${rep.hasDebugDir} RichHdr=${rep.hasRichHeader}`
+      );
+      console.log(
+        `    PathLeaks=${rep.leakedBuildPaths.length} ProtocolStringLeaks=${rep.leakedProtocolStrings.length} Entropy=${rep.entropyBitsPerByte} bits/B`
+      );
+      return;
+    }
+    if (rep.format === "macho64") {
+      console.log(`[+] Mach-O 64 Audit: ${path.resolve(target)} (score ${rep.hardeningScore}/100)`);
+      console.log(
+        `    PIE=${rep.isPie} NX=${rep.hasNxStack} W^X=${!rep.hasRwxSegment} Restrict=${rep.hasRestrictSegment} CodeSigned=${rep.hasCodeSignature} LocalSyms=${rep.hasLocalSymbols}`
+      );
+      console.log(
+        `    PathLeaks=${rep.leakedBuildPaths.length} ProtocolStringLeaks=${rep.leakedProtocolStrings.length} Entropy=${rep.entropyBitsPerByte} bits/B`
+      );
       return;
     }
     const wxLabel = rep.loadSegmentCount > 0 ? String(!rep.hasRwxSegment) : "N/A";

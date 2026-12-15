@@ -12,6 +12,8 @@ const {
   stripElfComments,
   stripElfUnwindSections,
 } = require("../../scripts/build-native.js");
+const { createPeNativeModule } = require("./native-pe.js");
+const { createMacosNativeModule, isFatMachOBuffer } = require("./native-macho.js");
 
 const NATIVE_SRC_DIR = path.resolve(__dirname, "../../native_src");
 const TEMPLATE_C = path.join(NATIVE_SRC_DIR, "vs_native_template.c");
@@ -287,6 +289,48 @@ const BUILD_STRINGS = Object.freeze({
   JSON_PART_3: ",\"textProtected\":",
   JSON_PART_4: ",\"payloadSha256\":\"",
   JSON_PART_5: "\"}\n",
+  WIN_ENV_COR_PROF: "COR_ENABLE_PROFILING=",
+  WIN_ENV_CORECLR_PROF: "CORECLR_ENABLE_PROFILING=",
+  WIN_ENV_DOTNET_HOOKS: "DOTNET_STARTUP_HOOKS=",
+  WIN_ENV_NODE_OPTIONS: "NODE_OPTIONS=",
+  WIN_DLL_KERNEL32: "kernel32.dll",
+  WIN_DLL_KERNELBASE: "kernelbase.dll",
+  WIN_DLL_NTDLL: "ntdll.dll",
+  WIN_API_SET_MITIGATION: "SetProcessMitigationPolicy",
+  WIN_API_SET_CFG_TARGETS: "SetProcessValidCallTargets",
+  WIN_API_GET_TEMP_PATH2: "GetTempPath2W",
+  WIN_API_NT_QUERY_PROC: "NtQueryInformationProcess",
+  WIN_API_NT_SET_THREAD: "NtSetInformationThread",
+  WIN_API_NT_PROTECT_VM: "NtProtectVirtualMemory",
+  WIN_API_VIRTUAL_PROTECT: "VirtualProtect",
+  WIN_INST_X64DBG: "x64dbg",
+  WIN_INST_SCYLLA: "scylla",
+  WIN_INST_DETOURS: "detours",
+  WIN_INST_MINHOOK: "minhook",
+  CENV_MALLOC_MIXED: "Malloc",
+  CENV_PYTHON: "PYTHON",
+  CENV_JAVA_TOOL: "JAVA_TOOL_OPTIONS=",
+  CENV_JAVA_OPT: "_JAVA_OPTIONS=",
+  CENV_RUBYOPT: "RUBYOPT=",
+  CENV_PERL5OPT: "PERL5OPT=",
+  CENV_COR_: "COR_",
+  CENV_CORECLR_: "CORECLR_",
+  CENV_COMPLUS_: "COMPLUS_",
+  CENV_DOTNET_: "DOTNET_",
+  CENV_ELECTRON_: "ELECTRON_",
+  CENV_OPENSSL_: "OPENSSL_",
+  CENV_SSLKEYLOG: "SSLKEYLOGFILE=",
+  MAC_ENV_DYLD_INSERT: "DYLD_INSERT_LIBRARIES=",
+  MAC_ENV_DYLD_LIB_PATH: "DYLD_LIBRARY_PATH=",
+  MAC_ENV_DYLD_FW_PATH: "DYLD_FRAMEWORK_PATH=",
+  MAC_ENV_DYLD_FALLBACK: "DYLD_FALLBACK_LIBRARY_PATH=",
+  MAC_ENV_DYLD_FLAT: "DYLD_FORCE_FLAT_NAMESPACE=",
+  MAC_ENV_DYLD_PRINT: "DYLD_PRINT_TO_FILE=",
+  MAC_ENV_DYLD_SHARED: "DYLD_SHARED_REGION=",
+  MAC_ENV_MALLOC_LOG: "MallocStackLogging=",
+  MAC_INST_SUBSTRATE: "substrate",
+  MAC_INST_CYCRIPT: "cycript",
+  MAC_INST_SUBSTITUTE: "substitute",
 });
 
 function formatCByteArray(buf) {
@@ -301,6 +345,8 @@ function generateBuildConfigHeader(hardening) {
   for (let i = 0; i < 8; i++) blobMagicEnc[i] = blobMagic[i] ^ blobMagicMask[i];
 
   const blobSectionName = obf ? `.rodata.c${crypto.randomBytes(3).toString("hex")}` : ".vsblob";
+  const blobPlaceholderSentinel = crypto.randomBytes(16);
+  const macPayloadSecName = obf ? `__c${crypto.randomBytes(5).toString("hex")}` : "__vs_payload";
 
   /* Per-build randomized guard tokens, metadata XOR masks, and anchors (zero static VibeSlayer fingerprints). */
   const tokens = {
@@ -335,6 +381,8 @@ function generateBuildConfigHeader(hardening) {
     `#define VS_DIRECT_SYSCALLS (${hardening.directSyscalls ? 1 : 0})`,
     `#define VS_TIMING_BUDGET_MS (${hardening.timingBudgetMs >>> 0}U)`,
     `#define VS_BLOB_SECTION_NAME "${blobSectionName}"`,
+    `#define VS_MAC_PAYLOAD_SEC_NAME "${macPayloadSecName}"`,
+    `#define VS_BLOB_PLACEHOLDER_INIT { ${formatCByteArray(blobPlaceholderSentinel)} }`,
     `#define VS_BLOB_MAGIC_INIT { ${formatCByteArray(blobMagic)} }`,
     `#define VS_BLOB_MAGIC_ENC { ${formatCByteArray(blobMagicEnc)} }`,
     `#define VS_BLOB_MAGIC_MASK { ${formatCByteArray(blobMagicMask)} }`,
@@ -374,7 +422,11 @@ function generateBuildConfigHeader(hardening) {
   return {
     headerText: lines.join("\n"),
     blobMagic,
+    blobPlaceholderSentinel,
     blobSectionName,
+    macPayloadSecName,
+    rodataAnchor,
+    textAnchorC1,
     tokens,
     metaMask32,
     metaMask64,
@@ -1065,11 +1117,15 @@ function inspectRunnableElf64(elfBuf, opts = {}) {
   const checkHostArch = opts.checkHostArch !== false;
   const allowOriginRpath = opts.allowOriginRpath === true;
   const checkSize = opts.checkSize !== false;
-  if (checkSize && (!Buffer.isBuffer(elfBuf) || elfBuf.length < 64 || elfBuf.length > MAX_PROTECTED_ELF_BYTES)) {
+  const maxBytes = opts.maxBytes !== undefined ? opts.maxBytes : MAX_PROTECTED_ELF_BYTES;
+  if (
+    checkSize &&
+    (!Number.isFinite(maxBytes) || maxBytes < 0 || !Buffer.isBuffer(elfBuf) || elfBuf.length < 64 || elfBuf.length > maxBytes)
+  ) {
     return {
       runnable: false,
       code: "TARGET_ELF_BOUNDS",
-      reason: `Target ELF64 size must be 64..${MAX_PROTECTED_ELF_BYTES} bytes`,
+      reason: `Target ELF64 size must be 64..${maxBytes} bytes`,
     };
   }
   let hdr;
@@ -1110,6 +1166,8 @@ function inspectRunnableElf64(elfBuf, opts = {}) {
 
 function protectElfBinary({
   authority,
+  inputPath,
+  inputBytes,
   inputElfPath,
   inputElfBytes,
   outPath,
@@ -1119,15 +1177,17 @@ function protectElfBinary({
   hardening: hardeningInput,
 }) {
   validateAssetId(assetId);
+  const srcPath = inputElfPath || inputPath;
+  const srcBytes = inputElfBytes !== undefined ? inputElfBytes : inputBytes;
   let targetBuf;
-  if (inputElfBytes !== undefined && inputElfBytes !== null) {
-    const byteLen = inputElfBytes.byteLength ?? inputElfBytes.length;
+  if (srcBytes !== undefined && srcBytes !== null) {
+    const byteLen = srcBytes.byteLength ?? srcBytes.length;
     if (typeof byteLen !== "number" || byteLen < 64 || byteLen > MAX_PROTECTED_ELF_BYTES) {
       throw vsError("TARGET_ELF_BOUNDS", `Target ELF64 size must be 64..${MAX_PROTECTED_ELF_BYTES} bytes`);
     }
-    targetBuf = Buffer.isBuffer(inputElfBytes) ? Buffer.from(inputElfBytes) : Buffer.from(inputElfBytes);
-  } else if (typeof inputElfPath === "string" && inputElfPath.length > 0) {
-    targetBuf = readFileBounded(inputElfPath, MAX_PROTECTED_ELF_BYTES, 64);
+    targetBuf = Buffer.isBuffer(srcBytes) ? Buffer.from(srcBytes) : Buffer.from(srcBytes);
+  } else if (typeof srcPath === "string" && srcPath.length > 0) {
+    targetBuf = readFileBounded(srcPath, MAX_PROTECTED_ELF_BYTES, 64);
   } else {
     throw vsError("MISSING_TARGET_ELF", "Provide inputElfPath or inputElfBytes");
   }
@@ -1142,7 +1202,7 @@ function protectElfBinary({
     finalElfPath = path.resolve(outPath);
     fs.mkdirSync(path.dirname(finalElfPath), { recursive: true });
   } else if (typeof outDir === "string" && outDir.length > 0) {
-    const safeName = binaryName || (inputElfPath ? `${path.basename(inputElfPath)}.protected` : "vs_sealed_elf");
+    const safeName = binaryName || (srcPath ? `${path.basename(srcPath)}.protected` : "vs_sealed_elf");
     validateSafeBinaryName(safeName);
     fs.mkdirSync(outDir, { recursive: true });
     finalElfPath = path.join(outDir, safeName);
@@ -1150,8 +1210,8 @@ function protectElfBinary({
     throw vsError("MISSING_OUTPUT_PATH", "Provide outPath or outDir");
   }
 
-  if (typeof inputElfPath === "string" && inputElfPath.length > 0) {
-    let realIn = path.resolve(inputElfPath);
+  if (typeof srcPath === "string" && srcPath.length > 0) {
+    let realIn = path.resolve(srcPath);
     try {
       realIn = fs.realpathSync(realIn);
     } catch {
@@ -1295,6 +1355,7 @@ function protectElfBinary({
       guardDigestHex,
       patchableTextFileOffset: preInfo.patchableTextFileOffset,
       patchableRodataFileOffset: preInfo.patchableRodataFileOffset,
+      patchableCiphertextFileOffset: stubBuf.length,
       hardening,
     };
   } finally {
@@ -1535,6 +1596,7 @@ function auditProtectedElf(elfPathOrBuf) {
   if (!hasSectionHeaders) score += 10;
 
   return {
+    format: "elf64",
     isElf64: true,
     bytes: buf.length,
     loadSegmentCount,
@@ -1559,12 +1621,135 @@ function auditProtectedElf(elfPathOrBuf) {
   };
 }
 
+const _sharedNativeHelpers = {
+  MAX_PROTECTED_ELF_BYTES,
+  MAX_AUDIT_ELF_BYTES,
+  VS_BLOB_SIZE,
+  VS_TRAILER_SIZE,
+  resolveNativeHardening,
+  generateBuildConfigHeader,
+  computeExpectedGuardDigestHex,
+  aeadSealChaCha20Poly1305,
+  encodeObfBytesEx,
+  readFileBounded,
+  computeBufferEntropy,
+  validateAssetId,
+  validateSafeBinaryName,
+};
+
+const peNative = createPeNativeModule(_sharedNativeHelpers);
+const macNative = createMacosNativeModule(_sharedNativeHelpers);
+
+function inspectRunnableBinary(buf, opts = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length < 64) {
+    return { runnable: false, format: null, code: "UNSUPPORTED_BINARY", reason: "Buffer too small for ELF64/PE64/Mach-O64" };
+  }
+  if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+    return { format: "elf64", ...inspectRunnableElf64(buf, opts) };
+  }
+  if (buf[0] === 0x4d && buf[1] === 0x5a) {
+    return { format: "pe64", ...peNative.inspectRunnablePe64(buf, opts) };
+  }
+  const magicLe = buf.readUInt32LE(0);
+  if (magicLe === 0xfeedfacf) {
+    return { format: "macho64", ...macNative.inspectRunnableMachO64(buf, opts) };
+  }
+  if (isFatMachOBuffer(buf)) {
+    return {
+      runnable: false,
+      format: "macho-fat",
+      code: "FAT_MACHO_UNSUPPORTED",
+      reason: "Universal/Fat Mach-O binary detected; extract the host architecture slice with `lipo -thin` before native Mach-O sealing",
+    };
+  }
+  return { runnable: false, format: null, code: "UNSUPPORTED_BINARY", reason: "Unrecognized binary magic (expected ELF64, PE32+, or Mach-O 64-bit)" };
+}
+
+function buildProtectedBinary(opts = {}) {
+  const target = opts.targetPlatform || process.platform;
+  if (target === "linux") {
+    if (process.platform !== "linux") {
+      throw vsError("LINUX_ONLY", "buildProtectedElf requires a Linux host toolchain");
+    }
+    const res = buildProtectedElf(opts);
+    return { format: "elf64", binaryPath: res.elfPath, ...res };
+  }
+  if (target === "win32") {
+    return peNative.buildProtectedPe(opts);
+  }
+  if (target === "darwin") {
+    return macNative.buildProtectedMachO(opts);
+  }
+  throw vsError("UNSUPPORTED_PLATFORM", `Unsupported native binary target platform '${target}'`);
+}
+
+function protectBinary(opts = {}) {
+  const target = opts.targetPlatform || process.platform;
+  if (target === "linux") {
+    if (process.platform !== "linux") {
+      throw vsError("LINUX_ONLY", "protectElfBinary requires a Linux host toolchain");
+    }
+    const res = protectElfBinary({
+      ...opts,
+      inputElfPath: opts.inputPath || opts.inputElfPath,
+      inputElfBytes: opts.inputBytes !== undefined ? opts.inputBytes : opts.inputElfBytes,
+    });
+    return { format: "elf64", binaryPath: res.elfPath, ...res };
+  }
+  if (target === "win32") {
+    return peNative.protectPeBinary(opts);
+  }
+  if (target === "darwin") {
+    return macNative.protectMachOBinary(opts);
+  }
+  throw vsError("UNSUPPORTED_PLATFORM", `Unsupported native binary target platform '${target}'`);
+}
+
+function auditProtectedBinary(binPathOrBuf) {
+  const buf = Buffer.isBuffer(binPathOrBuf)
+    ? binPathOrBuf
+    : readFileBounded(binPathOrBuf, MAX_AUDIT_ELF_BYTES, 64);
+  if (!Buffer.isBuffer(buf) || buf.length < 64) {
+    throw vsError("UNSUPPORTED_BINARY", "Expected ELF64, PE32+ (.exe), or Mach-O 64-bit binary (>= 64 bytes)");
+  }
+  if (buf.length > MAX_AUDIT_ELF_BYTES) {
+    throw vsError("AUDIT_BINARY_BOUNDS", `Binary exceeds maximum audit size (${MAX_AUDIT_ELF_BYTES} bytes)`);
+  }
+  if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+    return auditProtectedElf(buf);
+  }
+  if (buf[0] === 0x4d && buf[1] === 0x5a) {
+    return peNative.auditProtectedPe(buf);
+  }
+  const magicLe = buf.readUInt32LE(0);
+  if (magicLe === 0xfeedfacf) {
+    return macNative.auditProtectedMachO(buf);
+  }
+  if (isFatMachOBuffer(buf)) {
+    throw vsError("FAT_MACHO_UNSUPPORTED", "Universal/Fat Mach-O binary; pass a thin 64-bit Mach-O slice to auditProtectedBinary");
+  }
+  throw vsError("UNSUPPORTED_BINARY", "Expected ELF64, PE32+ (.exe), or Mach-O 64-bit binary");
+}
+
 module.exports = {
   NATIVE_HARDENING_PROFILES,
   resolveNativeHardening,
+  isFatMachOBuffer,
   inspectRunnableElf64,
+  inspectRunnablePe64: peNative.inspectRunnablePe64,
+  inspectRunnableMachO64: macNative.inspectRunnableMachO64,
+  inspectRunnableBinary,
   buildProtectedElf,
+  buildProtectedPe: peNative.buildProtectedPe,
+  buildProtectedMachO: macNative.buildProtectedMachO,
+  buildProtectedBinary,
   protectElfBinary,
+  protectPeBinary: peNative.protectPeBinary,
+  protectMachOBinary: macNative.protectMachOBinary,
+  protectBinary,
   issueNativeLease,
   auditProtectedElf,
+  auditProtectedPe: peNative.auditProtectedPe,
+  auditProtectedMachO: macNative.auditProtectedMachO,
+  auditProtectedBinary,
 };

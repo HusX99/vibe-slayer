@@ -192,11 +192,13 @@ test("ci.yml avoids tag trigger storms and preserves parallel cross-platform + n
   const win = extractJob(ci, "windows-check");
   assert.match(win, /windows-2025/);
   assert.match(win, /CARGO_PROFILE_DEV_DEBUG:\s*line-tables-only/);
+  assert.match(win, /cross-platform-binary\.test\.js/);
 
   const mac = extractJob(ci, "macos-check");
   assert.match(mac, /macos-15/);
   assert.match(mac, /CARGO_PROFILE_DEV_DEBUG:\s*line-tables-only/);
   assert.match(mac, /cargo test --locked --workspace/);
+  assert.match(mac, /cross-platform-binary\.test\.js/);
 });
 
 test("release.yml enforces preflight, full-LTO shipped binaries, ordered dual-arch Trivy scans, and pre-promotion SLSA attestation", () => {

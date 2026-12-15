@@ -180,32 +180,49 @@ int64_t load_model(const uint8_t master_key[32]) {
 
 Legacy in-memory functions (`vs_unseal_vspk3`, `vs_unseal_vspk2`, `vs_unseal_vspk2_for_asset`) and zero-allocation in-place decryption (`vs_chacha20_poly1305_open_in_place`) are also exported. Every function returns `VS_ERR_AUTH` (`-1`) on any authentication or bounds error.
 
-## 4. Hardened Linux ELF64 Binary & `.text` Protection (`v2.4.0`)
+## 4. Cross-Platform Binary & `.text` Protection (`v2.5.0`)
 
-`vibeslayer-suite/native` provides two Linux ELF64 hardening workflows built on the same audited `ring` cryptography (`vs-ffi` `vs_chacha20_poly1305_open_in_place`):
+`vibeslayer-suite/native` provides unified cross-platform hardening across **Linux (ELF64)**, **Windows (PE32+ x64)**, and **macOS (Mach-O 64-bit ARM64 & x86_64)** backed by the same audited `ring` cryptography (`vs-ffi` `vs_chacha20_poly1305_open_in_place` + zero-alloc streaming `vs_sha256_iovec`):
 
-- **`buildProtectedElf()` (Encrypted PIC `.text` Vault):** Compiles a relocation-free PIC kernel (`vs_protected_kernel` or custom `kernelSource`), encrypts both the secret payload and the `.text` machine code on disk with RFC 8439 ChaCha20-Poly1305, and decrypts strictly under W^X (`RW` -> `RX` -> execute -> `RW` -> zeroize -> `munmap`) inside anonymous memory hardened with best-effort `mlock`, `MADV_DONTDUMP`, and `MADV_WIPEONFORK`.
-- **`protectElfBinary()` (Full Arbitrary ELF64 Anonymous-RAM Loader):** Encrypts 100% of any self-contained host-architecture Linux ELF64 executable (`.text`, `.rodata`, `.data`, symbols, strings) inside a self-verifying loader that decrypts strictly in-place in RAM (with best-effort `mlock`, `MADV_DONTDUMP`, and `MADV_WIPEONFORK`), writes no plaintext executable file to disk (no `/tmp` staging), applies `fchmod(mfd, 0100)` + `F_ADD_SEALS`, and runs via direct-syscall `execveat(..., AT_EMPTY_PATH)` — causing unprivileged executions under `fs.suid_dumpable=0` (without `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`) to run with `PR_SET_DUMPABLE=0` across `execveat`. *(Notes: plaintext resides in both the anonymous decryption mapping if `mlock` fails and the `memfd` pages — disable swap to prevent swap writes, or encrypt swap to protect swapped contents at rest without preventing writes; `protectElfBinary()` rejects executables with mismatched CPU `e_machine` or `$ORIGIN`-relative `DT_NEEDED`/`DT_RPATH`/`DT_RUNPATH` because anonymous `memfd` `/proc/self/exe` has no application directory, and wrapped executables cannot reopen `/proc/self/exe` for reading because the `memfd` is execute-only `0100`.)*
+- **`buildProtectedBinary()` (Encrypted PIC `.text` Vault — Zero-Disk on All 3 OSes):** Compiles a relocation-free PIC kernel (`vs_protected_kernel` or custom `kernelSource`), encrypts both the secret payload and `.text` machine code on disk with RFC 8439 ChaCha20-Poly1305, and decrypts strictly under W^X in locked memory:
+  - **Linux (`buildProtectedElf`):** `mmap(RW)` -> decrypt -> `mprotect(RX)` -> execute -> `mprotect(RW)` -> zeroize -> `munmap` (best-effort `mlock`, `MADV_DONTDUMP`, `MADV_WIPEONFORK`).
+  - **Windows (`buildProtectedPe`):** `VirtualAlloc(RW)` + `VirtualLock` -> decrypt -> `VirtualProtect(RX)` + `FlushInstructionCache` + `SetProcessValidCallTargets` (`/GUARD:CF` CFG-compatible) -> execute -> `VirtualProtect(RW)` -> zeroize -> `VirtualUnlock` -> `VirtualFree`.
+  - **macOS (`buildProtectedMachO`):** On Apple Silicon (`arm64`), hardware APRR W^X via `MAP_JIT` (`com.apple.security.cs.allow-jit` + `--options runtime` Hardened Runtime `codesign`) toggling `pthread_jit_write_protect_np(0/1)` before `sys_icache_invalidate`; on Intel (`x86_64`), `mmap(RW)` -> `mprotect(RX)` -> `mprotect(RW)` -> zeroize -> `munmap`.
+- **`protectBinary()` (Full Self-Contained Executable Protection):** Encrypts 100% of any self-contained runnable host-architecture ELF64, PE32+ `.exe`, or thin Mach-O 64-bit executable on disk (zero plaintext target code, imports, or strings statically), authenticating live stub integrity + platform guards before execution (plus `--vs-verify-only` strictly in RAM). Because execution launches from an isolated `memfd` or private temp directory, binaries that rely on sibling application-local DLLs or `@executable_path`/`@loader_path` relative dylibs should be statically linked or placed beside their shared libraries rather than wrapped directly:
+  - **Linux (`protectElfBinary`):** Zero-disk execute-only `0100` sealed `memfd` + direct-syscall `execveat(..., AT_EMPTY_PATH)` (keeping unprivileged children `PR_SET_DUMPABLE=0` under `fs.suid_dumpable=0`). Rejects `$ORIGIN`-relative `DT_RPATH`/`DT_RUNPATH` and mismatched `e_machine`.
+  - **Windows (`protectPeBinary`):** Stages decrypted `.exe` into an owner-SID-only DACL private directory under `GetTempPath2W` (rejecting reparse points), spawns via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (inheriting only standard streams) + a scrubbed UTF-16 environment (`CREATE_UNICODE_ENVIRONMENT`), binds a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object + `SetConsoleCtrlHandler`, and zero-overwrites + deletes on exit (failing closed if cleanup cannot complete).
+  - **macOS (`protectMachOBinary`):** Embeds sealed ciphertext + trailer inside a per-build randomized `__DATA,<sec>` section (zero trailing bytes after `__LINKEDIT` so `codesign --verify --deep --strict` and AMFI pass cleanly), masks `SIGINT`/`SIGTERM`/`SIGHUP` across staging, writes into a `fstat`-verified `0700` directory under `_CS_DARWIN_USER_TEMP_DIR` via `openat(O_NOFOLLOW)`, spawns with `posix_spawn` (restoring the child's signal mask and scrubbing env), and confirms immediate unlink + rmdir right after `posix_spawn` returns `0`.
+
+### Platform Security Matrix & Self-Hashing
+
+| Layer | Linux (ELF64) | Windows (PE32+ x64) | macOS (Mach-O 64-bit) |
+| :--- | :--- | :--- | :--- |
+| **Pre-`main` Lockdown** | `.preinit_array` (glibc) / `constructor(101)` | Pre-`main` TLS callback (`.CRT$XLB`, fail-closed) + `SetProcessMitigationPolicy` | `__RESTRICT,__restrict` + `constructor` + `RLIMIT_CORE=0` |
+| **Live Self-Hash** | `PT_LOAD` `PF_X` + `RO` | Immutable PE headers + `.reloc` + `.text` + `.rdata` (excluding `.reloc` slots, walked `FirstThunk` IATs, CFG/XFG LoadConfig ptrs) | `__TEXT` (`__text`, `__stubs`, `__stub_helper`, `__init_offsets`, `__const`, `__cstring`) + `LC_MAIN` + `__RESTRICT` + `LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS` |
+| **Anti-Preload / DLL** | `/proc/self/environ` + `/proc/self/maps` DSO allowlist + `PT_DYNAMIC` check | `GetEnvironmentStringsW` + `PEB->Ldr` System32 allowlist + own-IAT pointer range check | `_NSGetEnviron` (`DYLD_*`/`Malloc*`) + `_dyld_image_count` allowlist |
+| **Anti-Debug** | `TracerPid` + `PR_SET_DUMPABLE=0` | `PEB->BeingDebugged`/`NtGlobalFlag` + `NtQueryInformationProcess` (`DebugPort`/`DebugFlags`/`STATUS_PORT_NOT_SET`) + `ThreadHideFromDebugger` + `DR0..DR3` | `sysctl` `P_TRACED` + `PT_DENY_ATTACH` + task & thread `EXC_MASK_BREAKPOINT` port checks |
+| **Anti-Instrumentation** | `/proc/self/maps` RWX & Frida/GumJS scan | `VirtualQuery` RWX/WCX scan + `ntdll` syscall stub (`4C 8B D1 B8`) check + PEB module markers | `mach_vm_region_recurse` leaf RWX scan (submap-aware) + Frida/Substrate/Substitute scan |
+| **Deterministic Audit** | `auditProtectedElf` / `vs audit-bin` | `auditProtectedPe` / `vs audit-bin` (ASLR, HighEntropyVA, NX, CFG, 0 RWX, 0 Debug/Rich, 0 non-OS DLLs) | `auditProtectedMachO` / `vs audit-bin` (PIE, NX, 0 RWX, `__RESTRICT`, `LC_CODE_SIGNATURE`, 0 local symbols) |
 
 ### Configurable Hardening Levels & Parameters
 
 Choose a preset via `hardening: "standard" | "hardened" | "paranoid" | "fortress"` (CLI `--level <preset>`) or override any individual layer (`encryptText`, `obfuscateStrings`, `bindRodata`, `antiDebug`, `antiPreload`, `antiInstrumentation`, `timingGuard`, `timingBudgetMs`, `requireStdinLease`, `stripMetadata`, `stripUnwindTables`, `stripSectionHeaders`, `zeroCallUsedRegs`, `directSyscalls`, `wipeAfterExec`):
 
-| Preset | Protected `.text` (W^X / memfd) | `.rodata` + `RX` Self-Hash | `.preinit_array` Anti-Preload + DSO Allowlist | Anti-Debug (`TracerPid`) | Anti-Frida / RWX + Timing Guard | Stdin/FD-Only Lease | Sectionless ELF64 (`e_shnum=0`) |
+| Preset | Protected `.text` (W^X) | `RO` + `RX` Self-Hash | Pre-`main` Anti-Preload + Allowlist | Anti-Debug | Anti-Instrumentation + Timing Guard | Stdin/FD-Only Lease | Metadata / Section Hardening |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `standard` | Yes | `RX` only | No | No | No | No | No |
-| `hardened` *(default)* | Yes | `RX` + `RO` | Yes | Yes | No | No | No |
-| `paranoid` | Yes | `RX` + `RO` | Yes | Yes | Yes (`2500 ms`) | Yes | No |
-| `fortress` | Yes | `RX` + `RO` | Yes | Yes | Yes (`1000 ms`) | Yes | Yes (`0` sections, `0` `PT_GNU_EH_FRAME`) |
+| `standard` | Yes | `RX` only | No | No | No | No | Minimal |
+| `hardened` *(default)* | Yes | `RX` + `RO` | Yes | Yes | No | No | Path remap + metadata strip |
+| `paranoid` | Yes | `RX` + `RO` | Yes | Yes | Yes (`2500 ms`) | Yes | Path remap + metadata strip |
+| `fortress` | Yes | `RX` + `RO` | Yes | Yes | Yes (`1000 ms`) | Yes | Sectionless ELF64 / 0 Debug+Rich PE64 / Hardened Runtime Mach-O |
 
 ```bash
-# Seal a Linux ELF64 executable at fortress level and audit it deterministically
-node vibeslayer-suite/cli/vs.js ./my_binary --native-elf --level fortress
-node vibeslayer-suite/cli/vs.js audit-elf ./my_binary.sealed.elf --json
-node vibeslayer-suite/cli/vs.js run ./my_binary.sealed.elf -- --arg1
+# Seal a native Linux ELF64, Windows PE64 (.exe), or macOS Mach-O64 executable at fortress level
+node vibeslayer-suite/cli/vs.js ./my_binary --native-bin --level fortress
+node vibeslayer-suite/cli/vs.js audit-bin ./my_binary.sealed.* --json
+node vibeslayer-suite/cli/vs.js run ./my_binary.sealed.* -- --arg1
 ```
 
-**Threat model boundary:** Across all presets, static `.text`/payload bytes are encrypted on disk and live `RX` self-hashing prevents byte-patching (`bindRodata` adds read-only segment hashing on `hardened`/`paranoid`/`fortress`). When enabled (`hardened`/`paranoid`/`fortress` or `--anti-preload` / `--anti-debug`), hardening blocks `LD_PRELOAD` (including `unsetenv()` constructors, killed in `.preinit_array` on glibc before library constructors run, with a `constructor(101)` fallback on musl), `ld.so --preload`, `GLIBC_TUNABLES`, and userland `gdb`/`ptrace` attachment; on `paranoid`/`fortress` (or `--anti-frida` / `--timing-guard`), it additionally blocks Frida/RWX injection and single-step timing stalls, folding every active guard cryptographically into HKDF-SHA256. Note that on dynamically linked stubs, `LD_AUDIT` dynamic-linker hooks execute inside `ld.so` prior to `.preinit_array` (though `.preinit_array` still aborts with exit `4` before `main()` or any lease key is read). Once a valid 256-bit lease key is delivered to a machine controlled by a ring-0 kernel debugger, root user (`CAP_SYS_PTRACE`), or hypervisor, local physical memory inspection remains the fundamental limit — keep secrets that must never leave your trust boundary behind server-only actions.
+**Threat model boundary:** Across all three OSes, static `.text`/payload bytes are encrypted on disk, live self-hashing prevents byte-patching, and every active runtime guard folds cryptographically into HKDF-SHA256. For `protectBinary()`, Linux executes wrapped ELF64 binaries without writing a plaintext file to disk (`memfd`+`execveat`), whereas Windows and macOS kernels require a filesystem path for `CreateProcessW`/`posix_spawn` — VibeSlayer minimizes exposure via owner-only ACLs/modes, reparse-point checks, immediate post-`posix_spawn` unlink (macOS), and Job Object + Ctrl+C zero-overwrite cleanup (Windows). Once a valid 256-bit lease key is delivered to a machine controlled by a ring-0 kernel debugger, root/Administrator, or hypervisor, local memory inspection remains the fundamental limit — keep secrets that must never leave your trust boundary behind server-only actions.
 
 ## 5. Build and verification commands
 

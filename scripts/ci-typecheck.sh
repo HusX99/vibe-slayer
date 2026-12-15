@@ -53,9 +53,19 @@ import { unsealSingleChunkBytesClient } from "vibeslayer-suite/data-ai-client";
 import {
   NATIVE_HARDENING_PROFILES,
   resolveNativeHardening,
+  inspectRunnableBinary,
   buildProtectedElf,
+  buildProtectedPe,
+  buildProtectedMachO,
+  buildProtectedBinary,
   protectElfBinary,
+  protectPeBinary,
+  protectMachOBinary,
+  protectBinary,
   auditProtectedElf,
+  auditProtectedPe,
+  auditProtectedMachO,
+  auditProtectedBinary,
 } from "vibeslayer-suite/native";
 import { scanTarget } from "vibeslayer-suite/auto";
 
@@ -80,8 +90,10 @@ void _exp; void CONFIG; void auth; void webProduct; void wasmProduct; void spati
 void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
 void createBrowserEphemeralSession; void unsealVspkClient; void unsealToGpuBuffersClient;
 void instantiateSealedWasmClient; void packRandomAccessWeights; void unsealSingleChunkBytesClient;
-void NATIVE_HARDENING_PROFILES; void resolveNativeHardening; void buildProtectedElf;
-void protectElfBinary; void auditProtectedElf;
+void NATIVE_HARDENING_PROFILES; void resolveNativeHardening; void inspectRunnableBinary;
+void buildProtectedElf; void buildProtectedPe; void buildProtectedMachO; void buildProtectedBinary;
+void protectElfBinary; void protectPeBinary; void protectMachOBinary; void protectBinary;
+void auditProtectedElf; void auditProtectedPe; void auditProtectedMachO; void auditProtectedBinary;
 void scanTarget;
 EOF
 
