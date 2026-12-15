@@ -1889,7 +1889,8 @@ test("16. v2.3.0 12-Bit Anti-Stealth Matrix: All 8 Stealth Browser Families, Les
     ["Spoofed own navigator.brave with canvas noise", { fakeOwnBrave: true, canvasNoise: true }],
     ["$wdc_ ChromeDriver artifact", { extraWin: { $wdc_abcdef123456: 1 } }],
     ["Hex-patched ChromeDriver global", { extraWin: { $xyz_ABCDEFGHIJKLMNOPQR_Array: [] } }],
-    ["Worker deviceMemory/language contradiction", {
+    ["Worker deviceMemory/language contradiction (even with window.trustedTypes present)", {
+      extraWin: { trustedTypes: { defaultPolicy: null } },
       workerReply: {
         ua: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
         pl: "Linux x86_64", hw: 8, dm: 16, lg: "zh-CN", tz: "", up: "Linux", es: 1, wd: false, wr: "",

@@ -183,7 +183,7 @@ const RUNTIME_ARTIFACT_RE =
   /^(\$?cdc_|__playwright|__pw_manual|__pwInitScripts|__pw_utility|__puppeteer|__webdriver|_selenium|_Selenium|__fxdriver|__driver_|domAutomation|callPhantom|_phantom|__nightmare|__lastWatir|__rebrowser_|__camoufox|__juggler|__rod_|__chromedp|__drission|__botasaurus|__pydoll|__uc_|\$wdc_|__lightpanda|__cypress|Cypress|__taiko|__cdp_binding__|\$?[a-z]{3}_[A-Za-z0-9]{18,}_(?:Array|Promise|Symbol|Object|Proxy|JSON)$)/i;
 
 const EVAL_STACK_LEAK_RE =
-  /__puppeteer_evaluation_script__|__playwright_evaluation_script__|__cdp_evaluate__|__rebrowser_|__drission|pptr:evaluate|playwright:evaluate|evaluateOnNewDocument/i;
+  /__puppeteer_evaluation_script__|__playwright_evaluation_script__|__cdp_evaluate__|__rebrowser_|__drission|pptr:evaluate|playwright:evaluate|(?:^|[\s(@])evaluateOnNewDocument(?![/.\w-])/i;
 
 function minScoreForAttestFlags(f) {
   let min = 0;
@@ -251,8 +251,7 @@ function probeWorkerRealm(timeoutMs = 500) {
     typeof Worker !== "function" ||
     typeof Blob !== "function" ||
     typeof URL !== "function" ||
-    typeof URL.createObjectURL !== "function" ||
-    (globalThis.trustedTypes && !globalThis.trustedTypes.defaultPolicy)
+    typeof URL.createObjectURL !== "function"
   ) {
     return Promise.resolve(null);
   }
@@ -377,7 +376,16 @@ async function runBrowserStaticProbes() {
       }
     }
     const docEl = document.documentElement;
-    if (!rtHit && docEl && typeof docEl.hasAttribute === "function" && (docEl.hasAttribute("webdriver") || docEl.hasAttribute("selenium") || docEl.hasAttribute("driver"))) rtHit = true;
+    if (!rtHit && docEl && typeof docEl.getAttribute === "function") {
+      const da = docEl.getAttribute("driver");
+      if (
+        docEl.getAttribute("webdriver") !== null ||
+        docEl.getAttribute("selenium") !== null ||
+        (da !== null && /^(?:true|1|selenium|chromedriver|geckodriver|edgedriver)$/i.test(String(da).trim()))
+      ) {
+        rtHit = true;
+      }
+    }
     if (!rtHit && EVAL_STACK_LEAK_RE.test(errStack)) rtHit = true;
     if (!rtHit) {
       for (const obj of [win, document]) {
