@@ -140,6 +140,8 @@ function canClangLinkMsvcX64() {
         "-cfguard",
         src,
         "-Wl,/GUARD:CF",
+        "-lbcryptprimitives",
+        "-lsynchronization",
         "-lkernel32",
         "-o",
         exe,
@@ -216,7 +218,16 @@ function getWindowsCompilerConfig(opts = {}) {
         "-c",
       ],
       ldflags,
-      sysLibs: ["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-lkernel32"],
+      sysLibs: [
+        "-lws2_32",
+        "-luserenv",
+        "-lbcrypt",
+        "-lbcryptprimitives",
+        "-lsynchronization",
+        "-lntdll",
+        "-ladvapi32",
+        "-lkernel32",
+      ],
     };
   }
 

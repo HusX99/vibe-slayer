@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const { vsError } = require("../core/authority.js");
 const {
   ensureVibeslayerFfi,
@@ -419,12 +419,28 @@ function findPatchablePeOffsets(pe, peBuf, excl, rodataAnchor, textAnchorC1) {
  * Compile a relocation-free PIC C kernel to COFF `.obj` and extract `.text` bytes + entry offset
  * strictly in JS, rejecting any external relocations (`KERNEL_NOT_PIC`) or extra code sections.
  */
+function execCompiler(cmd, args) {
+  const res = spawnSync(cmd, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    const out = (res.stdout || "").trim();
+    const se = (res.stderr || "").trim();
+    const detail = [out, se].filter(Boolean).join("\n");
+    const err = new Error(`Command failed (exit ${res.status}): ${cmd} ${args.join(" ")}${detail ? `\n${detail}` : ""}`);
+    err.status = res.status;
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    throw err;
+  }
+  if (res.stderr) process.stderr.write(res.stderr);
+}
+
 function compilePicKernelWin(kernelSource, winCcCfg, tmpDir) {
   const srcPath = path.join(tmpDir, "vs_kernel.c");
   const objPath = path.join(tmpDir, "vs_kernel.obj");
   fs.writeFileSync(srcPath, kernelSource, { mode: 0o600 });
 
-  execFileSync(winCcCfg.cc, [...winCcCfg.kernelCflags, srcPath, "-o", objPath]);
+  execCompiler(winCcCfg.cc, [...winCcCfg.kernelCflags, srcPath, "-o", objPath]);
 
   const obj = fs.readFileSync(objPath);
   if (obj.length < 20) throw vsError("MALFORMED_COFF", "COFF kernel object truncated");
@@ -649,7 +665,7 @@ function createPeNativeModule(shared) {
       }
 
       const stagedPath = path.join(tmpDir, "vs_staged.exe");
-      execFileSync(winCc.cc, [
+      execCompiler(winCc.cc, [
         ...winCc.cflags,
         `-I${tmpDir}`,
         `-I${NATIVE_SRC_DIR}`,
@@ -904,7 +920,7 @@ function createPeNativeModule(shared) {
       fs.writeFileSync(path.join(tmpDir, "vs_build_cfg.h"), buildCfg.headerText, { mode: 0o600 });
 
       const stubPath = path.join(tmpDir, "vs_loader_stub.exe");
-      execFileSync(winCc.cc, [
+      execCompiler(winCc.cc, [
         ...winCc.cflags,
         `-I${tmpDir}`,
         `-I${NATIVE_SRC_DIR}`,
