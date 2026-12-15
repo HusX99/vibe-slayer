@@ -65,9 +65,15 @@ function compileSampleElf(destBin) {
     [
       "#include <stdio.h>",
       "#include <stdlib.h>",
+      "#include <string.h>",
       "int main(int argc, char **argv) {",
+      "  char inbuf[64] = {0};",
+      "  if (fgets(inbuf, sizeof(inbuf), stdin)) {",
+      "    size_t n = strlen(inbuf);",
+      "    while (n > 0 && (inbuf[n - 1] == '\\n' || inbuf[n - 1] == '\\r')) inbuf[--n] = '\\0';",
+      "  }",
       '  const char *p = getenv("LD_PRELOAD");',
-      '  printf("ARGS:%s PRELOAD:%s\\n", argc > 1 ? argv[1] : "NONE", p ? p : "NONE");',
+      '  printf("ARGS:%s PRELOAD:%s STDIN:%s\\n", argc > 1 ? argv[1] : "NONE", p ? p : "NONE", inbuf[0] ? inbuf : "EMPTY");',
       "  return 42;",
       "}",
       "",
@@ -367,5 +373,124 @@ test("auto: hardening invariants (key/HKDF bounds, standalone rejection, externa
   } finally {
     fs.rmSync(tmpIn, { recursive: true, force: true });
     fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+});
+
+test("auto: --native-elf --level fortress CLI sealing, lease redaction, audit-elf, and fd-3 run", () => {
+  if (process.platform !== "linux") return;
+  const tmp = makeTempDir("vs-auto-nelf-");
+  const reg = path.join(tmp, "reg.json");
+  try {
+    const binPath = path.join(tmp, "secret_cli");
+    compileSampleElf(binPath);
+
+    const prot = runVs([binPath, "--native-elf", "--level", "fortress", "--registry", reg, "--json"]);
+    assert.equal(prot.ok, true);
+    assert.equal(prot.engine, "native-elf");
+    assert.equal(prot.selfCheck.ok, true);
+    // Raw 256-bit leaseKeyHex (both field name AND secret value) MUST be redacted from CLI JSON stdout!
+    const protJsonStr = JSON.stringify(prot);
+    assert.equal(protJsonStr.includes("leaseKeyHex"), false);
+    const protVault = JSON.parse(fs.readFileSync(prot.keysFile, "utf8"));
+    const protVaultEntry = Object.values(protVault.artifacts).find(
+      (a) => a.absOutPath === path.resolve(prot.outputPath)
+    );
+    assert.match(protVaultEntry.leaseKeyHex, /^[0-9a-f]{64}$/);
+    assert.equal(protJsonStr.includes(protVaultEntry.leaseKeyHex), false);
+
+    const audit = runVs(["audit-elf", prot.outputPath, "--json"]);
+    assert.equal(audit.isElf64, true);
+    assert.equal(audit.hardeningScore, 95);
+    assert.equal(audit.sectionCount, 0);
+    assert.equal(audit.hasEhFramePhdr, false);
+    assert.equal(audit.hasUnwindTables, null);
+
+    // vs run passes lease over fd 3 (--vs-lease-fd 3) while keeping user stdin 100% intact & scrubbing LD_PRELOAD
+    const runRes = spawnSync(
+      process.execPath,
+      [VS_CLI, "run", prot.outputPath, "--registry", reg, "--", "hello_fd3"],
+      {
+        input: "FD3_USER_STDIN_SENTINEL\n",
+        encoding: "utf8",
+        env: { ...process.env, LD_PRELOAD: path.join(tmp, "nonexistent_preload.so") },
+      }
+    );
+    assert.equal(runRes.status, 42, `vs run native-elf failed: ${runRes.stderr}`);
+    assert.match(runRes.stdout, /ARGS:hello_fd3 PRELOAD:NONE STDIN:FD3_USER_STDIN_SENTINEL/);
+
+    // Verify selfCheck passes AND overrides (--no-bind-rodata, --no-encrypt-text) actually took effect
+    const vaultOverride = path.join(tmp, "override.vault");
+    fs.writeFileSync(vaultOverride, "OVERRIDE_SECRET_PAYLOAD");
+    const protOverride = runVs([
+      vaultOverride,
+      "--level", "hardened",
+      "--no-bind-rodata",
+      "--no-encrypt-text",
+      "--registry", reg,
+      "--json",
+    ]);
+    assert.equal(protOverride.ok, true);
+    assert.equal(protOverride.selfCheck.ok, true);
+    assert.equal(protOverride.selfCheck.checks.textProtected, true);
+    assert.equal("tamperRodataRejected" in protOverride.selfCheck.checks, false);
+    const overrideVault = JSON.parse(fs.readFileSync(protOverride.keysFile, "utf8"));
+    const overrideEntry = Object.values(overrideVault.artifacts).find(
+      (a) => a.absOutPath === path.resolve(protOverride.outputPath)
+    );
+    assert.equal(overrideEntry.bindRodata, false);
+    assert.equal(overrideEntry.encryptText, false);
+    const overrideExec = spawnSync(protOverride.outputPath, ["--stdin"], {
+      input: `${overrideEntry.leaseKeyHex}\n`,
+      encoding: "utf8",
+    });
+    assert.equal(overrideExec.status, 0);
+    assert.equal(JSON.parse(overrideExec.stdout.trim()).textProtected, 0);
+
+    // Dangling value flag or flag-as-value must fail cleanly
+    const badCli = spawnSync(process.execPath, [VS_CLI, binPath, "--level"], { encoding: "utf8" });
+    assert.notEqual(badCli.status, 0);
+    assert.match(badCli.stderr, /Missing value for flag --level/);
+
+    const badFlagVal = spawnSync(process.execPath, [VS_CLI, binPath, "--level", "--json"], { encoding: "utf8" });
+    assert.notEqual(badFlagVal.status, 0);
+    assert.match(badFlagVal.stderr, /Missing value for flag --level/);
+
+    const badBudget = spawnSync(process.execPath, [VS_CLI, binPath, "--timing-budget-ms", "abc"], { encoding: "utf8" });
+    assert.notEqual(badBudget.status, 0);
+    assert.match(badBudget.stderr, /Invalid --timing-budget-ms/);
+
+    // Presence-only flags must reject '=value'
+    const badPresence = spawnSync(process.execPath, [VS_CLI, binPath, "--no-anti-debug=false"], { encoding: "utf8" });
+    assert.notEqual(badPresence.status, 0);
+    assert.match(badPresence.stderr, /does not accept a value/);
+
+    // Following '--flag=value' must be detected as a flag (not consumed as previous operand), and empty '--out=' must fail
+    const badLookahead = spawnSync(process.execPath, [VS_CLI, "protect", binPath, "--out", "--keys=team.json"], { encoding: "utf8" });
+    assert.notEqual(badLookahead.status, 0);
+    assert.match(badLookahead.stderr, /Missing value for flag --out/);
+
+    const badEmptyInline = spawnSync(process.execPath, [VS_CLI, "protect", binPath, "--out="], { encoding: "utf8" });
+    assert.notEqual(badEmptyInline.status, 0);
+    assert.match(badEmptyInline.stderr, /Missing value for flag --out/);
+
+    // Unrecognized '--token=value' must be preserved verbatim as positional argument
+    const releaseLikePath = path.join(tmp, "--release=2026.elf");
+    fs.copyFileSync(prot.outputPath, releaseLikePath);
+    const auditEqName = spawnSync(process.execPath, [VS_CLI, "audit-elf", "--release=2026.elf", "--json"], {
+      cwd: tmp,
+      encoding: "utf8",
+    });
+    assert.equal(auditEqName.status, 0, `audit-elf --release=2026.elf failed: ${auditEqName.stderr}`);
+    assert.equal(JSON.parse(auditEqName.stdout).hardeningScore, 95);
+
+    // Non-runnable ELF64 shared object named 'plugin.bin' (e_entry == 0) must NOT be routed to native-elf
+    const soC = path.join(tmp, "plugin.c");
+    const soBin = path.join(tmp, "plugin.bin");
+    fs.writeFileSync(soC, "int vs_plug(void) { return 7; }\n");
+    execFileSync("gcc", ["-O2", "-fPIC", "-shared", soC, "-o", soBin]);
+    const scanPlugin = runVs(["scan", soBin, "--native-elf", "--json"]);
+    assert.equal(scanPlugin.items[0].engine, "vspk3");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

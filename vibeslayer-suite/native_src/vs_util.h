@@ -17,6 +17,44 @@ static inline void vs_secure_zero(void *ptr, size_t len) {
     while (len--) {
         *p++ = 0U;
     }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
+/* Constant-time byte-slice equality check; returns 1 if equal, 0 otherwise. */
+static inline int vs_ct_memeq(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (!a || !b) return 0;
+    uint32_t diff = 0U;
+    for (size_t i = 0U; i < len; i++) {
+        diff |= (uint32_t)(a[i] ^ b[i]);
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(diff) : : "memory");
+#endif
+    return (int)((diff == 0U) ? 1 : 0);
+}
+
+/*
+ * Decode a per-string XOR-masked stack string into `dst` (which must hold >= len + 1 bytes).
+ * Each string uses its own per-build key32, odd multiplier, and offset to prevent
+ * global key reuse / many-time-pad recovery. Callers MUST wipe `dst` after use.
+ */
+static inline void vs_deobf_str_ex(
+    char *dst,
+    const uint8_t *enc,
+    size_t len,
+    uint32_t key,
+    uint8_t mul,
+    uint8_t add
+) {
+    if (!dst) return;
+    volatile uint32_t vk = key;
+    for (size_t i = 0U; i < len; i++) {
+        uint8_t mask = (uint8_t)(((vk >> ((i & 3U) * 8U)) & 0xFFU) ^ (((uint32_t)i * (uint32_t)mul + (uint32_t)add) & 0xFFU));
+        dst[i] = (char)(enc[i] ^ mask);
+    }
+    dst[len] = '\0';
 }
 
 /* Branchless constant-time ASCII hex nibble decoder; returns 0..15 or -1. */

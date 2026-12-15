@@ -12,6 +12,7 @@ const {
   unpackVspk,
 } = require("../src/core/authority.js");
 const auto = require("../src/auto.js");
+const nativeProduct = require("../src/products/native.js");
 
 const KNOWN_COMMANDS = new Set([
   "init-keys",
@@ -22,6 +23,7 @@ const KNOWN_COMMANDS = new Set([
   "scan",
   "test",
   "verify-auto",
+  "audit-elf",
   "run",
   "unseal",
   "watermark",
@@ -50,28 +52,137 @@ function parseAutoFlags(args) {
     standalone: false,
     sealAll: false,
     forceVault: false,
+    nativeElf: false,
+    hardening: undefined,
     noGitignore: false,
     json: false,
   };
+  const hardeningPatch = {};
+  let hasHardening = false;
+  const setHardening = (key, val) => {
+    hardeningPatch[key] = val;
+    hasHardening = true;
+  };
+  const VALUE_AUTO_FLAGS = new Set([
+    "-o", "--out", "--keys", "--registry", "--context", "--buyer", "--id", "--model", "--dir",
+    "--level", "--timing-budget-ms",
+  ]);
+  const PRESENCE_AUTO_FLAGS = new Set([
+    "--native-elf", "--encrypt-text", "--no-encrypt-text",
+    "--obfuscate-strings", "--no-obfuscate-strings", "--bind-rodata", "--no-bind-rodata",
+    "--anti-debug", "--no-anti-debug", "--anti-preload", "--no-anti-preload",
+    "--anti-frida", "--no-anti-frida", "--anti-instrumentation", "--no-anti-instrumentation",
+    "--timing-guard", "--no-timing-guard", "--strip-sections", "--no-strip-sections",
+    "--stdin-only", "--no-stdin-only", "--direct-syscalls", "--no-direct-syscalls",
+    "--standalone", "--seal-all", "--vault", "--no-gitignore", "--json",
+  ]);
+  const KNOWN_AUTO_FLAGS = new Set([...VALUE_AUTO_FLAGS, ...PRESENCE_AUTO_FLAGS]);
+  const parseKnownOptionName = (token) => {
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    const candidate = eq > 2 ? token.slice(0, eq) : token;
+    return KNOWN_AUTO_FLAGS.has(candidate) ? { name: candidate, hasInline: eq > 2, inlineVal: eq > 2 ? token.slice(eq + 1) : null } : null;
+  };
   const positionals = [];
+  const nextVal = (flag, idx) => {
+    if (idx + 1 >= args.length || parseKnownOptionName(args[idx + 1]) !== null) {
+      throw new Error(`Missing value for flag ${flag}`);
+    }
+    return args[idx + 1];
+  };
   for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if ((a === "-o" || a === "--out") && i + 1 < args.length) {
-      opts.outPath = args[++i];
-    } else if (a === "--keys" && i + 1 < args.length) {
-      opts.keysFile = args[++i];
-    } else if (a === "--registry" && i + 1 < args.length) {
-      opts.registryPath = args[++i];
-    } else if (a === "--context" && i + 1 < args.length) {
-      opts.context = args[++i];
-    } else if (a === "--buyer" && i + 1 < args.length) {
-      opts.buyer = args[++i];
-    } else if (a === "--id" && i + 1 < args.length) {
-      opts.wmIdHex = args[++i];
-    } else if (a === "--model" && i + 1 < args.length) {
-      opts.modelPath = args[++i];
-    } else if (a === "--dir" && i + 1 < args.length) {
-      opts.dirPath = args[++i];
+    const raw = args[i];
+    const parsedOpt = parseKnownOptionName(raw);
+    if (!parsedOpt) {
+      positionals.push(raw);
+      continue;
+    }
+    const a = parsedOpt.name;
+    if (PRESENCE_AUTO_FLAGS.has(a) && parsedOpt.hasInline) {
+      throw new Error(`Flag ${a} does not accept a value`);
+    }
+    const inlineVal = parsedOpt.inlineVal;
+    const takeVal = (flag) => {
+      if (inlineVal !== null) {
+        if (inlineVal.length === 0) throw new Error(`Missing value for flag ${flag}`);
+        return inlineVal;
+      }
+      return nextVal(flag, i++);
+    };
+
+    if (a === "-o" || a === "--out") {
+      opts.outPath = takeVal(a);
+    } else if (a === "--keys") {
+      opts.keysFile = takeVal(a);
+    } else if (a === "--registry") {
+      opts.registryPath = takeVal(a);
+    } else if (a === "--context") {
+      opts.context = takeVal(a);
+    } else if (a === "--buyer") {
+      opts.buyer = takeVal(a);
+    } else if (a === "--id") {
+      opts.wmIdHex = takeVal(a);
+    } else if (a === "--model") {
+      opts.modelPath = takeVal(a);
+    } else if (a === "--dir") {
+      opts.dirPath = takeVal(a);
+    } else if (a === "--level") {
+      const lvl = takeVal(a);
+      if (!Object.prototype.hasOwnProperty.call(nativeProduct.NATIVE_HARDENING_PROFILES, lvl)) {
+        throw new Error(`Invalid --level '${lvl}' (expected standard|hardened|paranoid|fortress)`);
+      }
+      setHardening("level", lvl);
+    } else if (a === "--timing-budget-ms") {
+      const rawMs = takeVal(a);
+      if (!/^\d+$/.test(rawMs)) {
+        throw new Error(`Invalid --timing-budget-ms '${rawMs}' (expected integer 0..600000)`);
+      }
+      const ms = Number(rawMs);
+      if (!Number.isFinite(ms) || !Number.isInteger(ms) || ms < 0 || ms > 600000) {
+        throw new Error(`Invalid --timing-budget-ms '${rawMs}' (expected integer 0..600000)`);
+      }
+      setHardening("timingBudgetMs", ms);
+    } else if (a === "--native-elf") {
+      opts.nativeElf = true;
+    } else if (a === "--encrypt-text") {
+      setHardening("encryptText", true);
+    } else if (a === "--no-encrypt-text") {
+      setHardening("encryptText", false);
+    } else if (a === "--obfuscate-strings") {
+      setHardening("obfuscateStrings", true);
+    } else if (a === "--no-obfuscate-strings") {
+      setHardening("obfuscateStrings", false);
+    } else if (a === "--bind-rodata") {
+      setHardening("bindRodata", true);
+    } else if (a === "--no-bind-rodata") {
+      setHardening("bindRodata", false);
+    } else if (a === "--anti-debug") {
+      setHardening("antiDebug", true);
+    } else if (a === "--no-anti-debug") {
+      setHardening("antiDebug", false);
+    } else if (a === "--anti-preload") {
+      setHardening("antiPreload", true);
+    } else if (a === "--no-anti-preload") {
+      setHardening("antiPreload", false);
+    } else if (a === "--anti-frida" || a === "--anti-instrumentation") {
+      setHardening("antiInstrumentation", true);
+    } else if (a === "--no-anti-frida" || a === "--no-anti-instrumentation") {
+      setHardening("antiInstrumentation", false);
+    } else if (a === "--timing-guard") {
+      setHardening("timingGuard", true);
+    } else if (a === "--no-timing-guard") {
+      setHardening("timingGuard", false);
+    } else if (a === "--strip-sections") {
+      setHardening("stripSectionHeaders", true);
+    } else if (a === "--no-strip-sections") {
+      setHardening("stripSectionHeaders", false);
+    } else if (a === "--stdin-only") {
+      setHardening("requireStdinLease", true);
+    } else if (a === "--no-stdin-only") {
+      setHardening("requireStdinLease", false);
+    } else if (a === "--direct-syscalls") {
+      setHardening("directSyscalls", true);
+    } else if (a === "--no-direct-syscalls") {
+      setHardening("directSyscalls", false);
     } else if (a === "--standalone") {
       opts.standalone = true;
     } else if (a === "--seal-all") {
@@ -82,9 +193,10 @@ function parseAutoFlags(args) {
       opts.noGitignore = true;
     } else if (a === "--json") {
       opts.json = true;
-    } else {
-      positionals.push(a);
     }
+  }
+  if (hasHardening) {
+    opts.hardening = hardeningPatch;
   }
   return { opts, positionals };
 }
@@ -124,6 +236,7 @@ Everyday commands:
   vs <dir>                      Protect repo into <dir>-protected + auto-verify every output
   vs <file>                     Auto-protect file (.protected, .vspk3, .vs3d, or .vault.elf)
   vs test <protected>           Verify encryption, tamper rejection, ptrace rejection & CET
+  vs audit-elf <elf-path>       Deterministic ELF64 hardening, W^X, section & leak audit
   vs run <protected-bin> [-- args...]   Run a protected executable safely (authenticated runtime)
   vs unseal <protected> [-o <dest>]     Restore original files and check every SHA-256
   vs watermark <file.vs3d> --buyer "alice@co" [-o pos.bin]
@@ -131,7 +244,10 @@ Everyday commands:
 
 Common options:
   --seal-all         In repo mode, encrypt public files (README, CSS, etc.) too
-  --vault            Force small secrets (<=4096B) into memfd_secret ELF vault
+  --vault            Force small secrets (<=4096B) into encrypted-.text ELF vault
+  --native-elf       Seal Linux ELF64 executables into self-verifying zero-disk memfd loaders
+  --level <preset>   Native hardening preset: standard | hardened (default) | paranoid | fortress
+  --anti-debug / --no-anti-debug, --anti-preload, --anti-frida, --timing-guard, --strip-sections, --stdin-only
   --keys <file>      Use a custom keys.json instead of auto .vibeslayer/keys.json
   --json             Machine-readable JSON output`);
 }
@@ -270,7 +386,7 @@ async function main() {
       printWarnings(res.secretWarnings);
       console.log("\nNext commands you can run:");
       console.log(`  vs test ${JSON.stringify(res.outputPath)}`);
-      if (res.engine === "native-vault" || res.engine === "vspk3-exec") {
+      if (res.engine === "native-vault" || res.engine === "native-elf" || res.engine === "vspk3-exec") {
         console.log(`  vs run ${JSON.stringify(res.outputPath)}`);
       } else {
         console.log(`  vs unseal ${JSON.stringify(res.outputPath)}`);
@@ -281,7 +397,7 @@ async function main() {
     } else {
       console.log(`[+] Protected repo (${res.counts.total} files): ${res.outputDir}`);
       console.log(
-        `    Engines: vspk3=${res.counts.vspk3}, vspk3-exec=${res.counts.vspk3Exec}, vault-elf=${res.counts.nativeVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
+        `    Engines: vspk3=${res.counts.vspk3}, vspk3-exec=${res.counts.vspk3Exec}, native-elf=${res.counts.nativeElf || 0}, vault-elf=${res.counts.nativeVault}, vs3d=${res.counts.vs3d}, public=${res.counts.publicCopied}`
       );
       console.log(`[+] Manifest (no secrets): ${res.manifestPath}`);
       console.log(`[+] Keys saved (0600, gitignored): ${res.keysFile}`);
@@ -307,6 +423,20 @@ async function main() {
     }
     if (res.items.length > 25) console.log(`    ... and ${res.items.length - 25} more`);
     printWarnings(res.secretWarnings);
+    return;
+  }
+
+  if (cmd === "audit-elf") {
+    if (!target) throw new Error("Usage: vs audit-elf <elf-path> [--json]");
+    const rep = nativeProduct.auditProtectedElf(target);
+    if (opts.json) {
+      console.log(JSON.stringify(rep, null, 2));
+      return;
+    }
+    const wxLabel = rep.loadSegmentCount > 0 ? String(!rep.hasRwxSegment) : "N/A";
+    console.log(`[+] ELF64 Audit: ${path.resolve(target)} (score ${rep.hardeningScore}/100)`);
+    console.log(`    PIE=${rep.isPie} NX=${rep.hasNxStack} W^X=${wxLabel} RELRO=${rep.hasRelro && rep.hasBindNow} Sections=${rep.sectionCount} Symtab=${rep.hasSymtab}`);
+    console.log(`    PathLeaks=${rep.leakedBuildPaths.length} ProtocolStringLeaks=${rep.leakedProtocolStrings.length} Entropy=${rep.entropyBitsPerByte} bits/B`);
     return;
   }
 

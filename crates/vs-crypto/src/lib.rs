@@ -316,6 +316,40 @@ pub fn aead_open_detached(
     }
 }
 
+/// Zero-allocation in-place AEAD open over `ciphertext || tag16`.
+/// On success, the first `ct_and_tag.len() - 16` bytes contain plaintext and the trailing 16 tag bytes are zeroized.
+/// On authentication failure, the entire slice is zeroized.
+pub fn aead_open_in_place(
+    alg: AeadAlg,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct_and_tag: &mut [u8],
+) -> Result<usize, CryptoError> {
+    if ct_and_tag.len() < 16 {
+        ct_and_tag.zeroize();
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    let unbound = UnboundKey::new(alg.ring_alg(), key).map_err(|_| CryptoError::InvalidKey)?;
+    let lsk = LessSafeKey::new(unbound);
+    let plain_len = ct_and_tag.len() - 16;
+    match lsk.open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), ct_and_tag) {
+        Ok(pt) => {
+            let n = pt.len();
+            if n != plain_len {
+                ct_and_tag.zeroize();
+                return Err(CryptoError::AuthenticationFailed);
+            }
+            ct_and_tag[plain_len..].zeroize();
+            Ok(plain_len)
+        }
+        Err(_) => {
+            ct_and_tag.zeroize();
+            Err(CryptoError::AuthenticationFailed)
+        }
+    }
+}
+
 /// Combined AEAD seal returning `ciphertext || tag16` (WebCrypto-compatible).
 pub fn aead_seal(
     alg: AeadAlg,

@@ -50,6 +50,13 @@ import { unsealToGpuBuffersClient } from "vibeslayer-suite/spatial3d-client";
 import { instantiateSealedWasmClient } from "vibeslayer-suite/wasm-client";
 import { packRandomAccessWeights } from "vibeslayer-suite/data-ai";
 import { unsealSingleChunkBytesClient } from "vibeslayer-suite/data-ai-client";
+import {
+  NATIVE_HARDENING_PROFILES,
+  resolveNativeHardening,
+  buildProtectedElf,
+  protectElfBinary,
+  auditProtectedElf,
+} from "vibeslayer-suite/native";
 import { scanTarget } from "vibeslayer-suite/auto";
 
 const policy = defineSuitePolicy({
@@ -73,6 +80,8 @@ void _exp; void CONFIG; void auth; void webProduct; void wasmProduct; void spati
 void nativeProduct; void desktopProduct; void mobileProduct; void dataAiProduct; void autoProtect;
 void createBrowserEphemeralSession; void unsealVspkClient; void unsealToGpuBuffersClient;
 void instantiateSealedWasmClient; void packRandomAccessWeights; void unsealSingleChunkBytesClient;
+void NATIVE_HARDENING_PROFILES; void resolveNativeHardening; void buildProtectedElf;
+void protectElfBinary; void auditProtectedElf;
 void scanTarget;
 EOF
 

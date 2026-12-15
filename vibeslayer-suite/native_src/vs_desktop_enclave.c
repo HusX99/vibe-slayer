@@ -2,6 +2,13 @@
 #define _GNU_SOURCE
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#ifndef PR_SET_NO_NEW_PRIVS
+#define PR_SET_NO_NEW_PRIVS 38
+#endif
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
 #endif
 #include <ctype.h>
 #include <errno.h>
@@ -13,6 +20,16 @@
 #include <string.h>
 #include "vs_util.h"
 #include "vibeslayer.h"
+
+#ifdef __linux__
+__attribute__((constructor(101)))
+static void vs_enclave_early_lock(void) {
+    struct rlimit zero_rl = { 0, 0 };
+    (void)setrlimit(RLIMIT_CORE, &zero_rl);
+    (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+}
+#endif
 
 static int only_trailing_space(const char *s) {
     while (*s != '\0') {
@@ -53,6 +70,11 @@ int main(void) {
 #ifdef __linux__
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) {
         dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    }
+    (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    {
+        struct rlimit zero_rl = { 0, 0 };
+        (void)setrlimit(RLIMIT_CORE, &zero_rl);
     }
 #endif
 
@@ -122,6 +144,7 @@ int main(void) {
         return 3;
     }
     if (vs_hex_decode(ct_hex, ct, ct_len) != (int)ct_len) {
+        vs_secure_zero(ct, ct_len + 1U);
         free(ct);
         vs_secure_zero(key, sizeof(key));
         vs_secure_zero(aad, sizeof(aad));
@@ -144,6 +167,9 @@ int main(void) {
     (void)mlock(secret_page, alloc_len);
 #ifdef MADV_DONTDUMP
     madvise(secret_page, alloc_len, MADV_DONTDUMP);
+#endif
+#ifdef MADV_WIPEONFORK
+    madvise(secret_page, alloc_len, MADV_WIPEONFORK);
 #endif
 #else
     uint8_t *secret_page = (uint8_t *)malloc(alloc_len);
@@ -176,15 +202,28 @@ int main(void) {
 
     /* Parse positive enterpriseUnitUsd inside protected memory, then wipe & unmap immediately */
     int64_t unit_usd = 0;
-    const char *p = strstr((const char *)secret_page, "\"enterpriseUnitUsd\":");
-    if (p) {
-        const char *num = p + strlen("\"enterpriseUnitUsd\":");
-        while (*num == ' ' || *num == '\t') num++;
-        errno = 0;
-        char *endptr = NULL;
-        long parsed = strtol(num, &endptr, 10);
-        if (errno == 0 && endptr != num && parsed > 0L && parsed <= 1000000000L) {
-            unit_usd = (int64_t)parsed;
+    if (memchr(secret_page, '\0', ct_len) == NULL) {
+        static const char k_needle[] = "\"enterpriseUnitUsd\"";
+        const size_t k_needle_len = sizeof(k_needle) - 1U;
+        const char *search = (const char *)secret_page;
+        while ((search = strstr(search, k_needle)) != NULL) {
+            if (search == (const char *)secret_page || search[-1] != '\\') {
+                const char *num = search + k_needle_len;
+                while (isspace((unsigned char)*num)) num++;
+                if (*num == ':') {
+                    num++;
+                    while (isspace((unsigned char)*num)) num++;
+                    errno = 0;
+                    char *endptr = NULL;
+                    long parsed = strtol(num, &endptr, 10);
+                    if (errno == 0 && endptr != num && parsed > 0L && parsed <= 1000000000L &&
+                        (*endptr == ',' || *endptr == '}' || *endptr == '\0' || isspace((unsigned char)*endptr))) {
+                        unit_usd = (int64_t)parsed;
+                        break;
+                    }
+                }
+            }
+            search += k_needle_len;
         }
     }
     release_secret_page(secret_page, alloc_len);

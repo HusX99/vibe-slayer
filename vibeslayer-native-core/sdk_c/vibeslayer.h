@@ -231,6 +231,23 @@ VS_API int vs_chacha20_poly1305_open(
     uint8_t *plain_out
 );
 
+/*
+ * Zero-allocation in-place RFC 8439 ChaCha20-Poly1305 AEAD open (`0` on success, `VS_ERR_AUTH` on error).
+ * `in_out_ct_and_tag` must contain `ct_len` ciphertext bytes immediately followed by 16 tag bytes
+ * (so decryption runs directly inside caller-locked `mlock`/`MADV_DONTDUMP` memory with zero heap copy).
+ * `aad` must not overlap `in_out_ct_and_tag`.
+ * Preflight argument-validation errors (null pointers, overlapping `aad`, or lengths > 512 MiB) return
+ * `VS_ERR_AUTH` without modifying `in_out_ct_and_tag`; AEAD authentication failures zeroize all `ct_len + 16` bytes.
+ */
+VS_API int vs_chacha20_poly1305_open_in_place(
+    const uint8_t key32[32],
+    const uint8_t nonce12[12],
+    const uint8_t *aad,
+    size_t aad_len,
+    uint8_t *in_out_ct_and_tag,
+    size_t ct_len
+);
+
 #ifdef __cplusplus
 }
 #endif

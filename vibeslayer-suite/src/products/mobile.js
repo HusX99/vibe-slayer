@@ -30,9 +30,10 @@ function packMobileAsset({ authority, packageName, apkCertSha256Hex, assetId, pl
   if (typeof apkCertSha256Hex !== "string" || !HEX_64_RE.test(apkCertSha256Hex)) {
     throw vsError("BAD_MOBILE_PARAM", "apkCertSha256Hex must be 64 hex characters");
   }
+  const normCert = apkCertSha256Hex.toLowerCase();
   const plain = Buffer.isBuffer(plainBytes) ? plainBytes : Buffer.from(plainBytes);
   const leaseRootKey = authority.deriveAssetKey("mobile", assetId, packageName);
-  const infoStr = `VS_MOBILE_V1|${packageName}|${apkCertSha256Hex}|${assetId}`;
+  const infoStr = `VS_MOBILE_V1|${packageName}|${normCert}|${assetId}`;
   const derivedKey = Buffer.from(
     crypto.hkdfSync("sha256", leaseRootKey, Buffer.from(assetId, "utf8"), Buffer.from(infoStr, "utf8"), 32)
   );
@@ -78,7 +79,7 @@ function issueMobileLease({
     return {
       subject,
       assetId,
-      expectedCertSha256Hex: apkCertSha256Hex,
+      expectedCertSha256Hex: apkCertSha256Hex.toLowerCase(),
       leaseKeyHex: leaseRootKey.toString("hex"),
     };
   } finally {
@@ -135,10 +136,25 @@ function unsealViaNativeSo({ vspkBytes, lease, packageName, runtimeApkCertSha256
       cipherHex,
       "",
     ].join("\n");
+    const cleanEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (
+        k.startsWith("LD_") ||
+        k.startsWith("DYLD_") ||
+        k === "GCONV_PATH" ||
+        k === "GLIBC_TUNABLES" ||
+        k === "LOCPATH" ||
+        k === "HOSTALIASES" ||
+        k === "NODE_OPTIONS"
+      ) {
+        continue;
+      }
+      cleanEnv[k] = v;
+    }
     const outHex = execFileSync(
       RUNNER_BIN,
       ["--stdin"],
-      { input: stdinPayload, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }
+      { input: stdinPayload, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], env: cleanEnv }
     ).trim();
     return Buffer.from(outHex, "hex");
   } catch (err) {

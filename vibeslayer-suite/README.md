@@ -1,4 +1,4 @@
-# `vibeslayer-suite` (`v2.3.0`)
+# `vibeslayer-suite` (`v2.4.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md) | [Threat Model](../docs/threat-model-and-benchmarks.md)
 
@@ -9,7 +9,7 @@
 1. **No plaintext on disk or CDN:** Sealed files contain no embedded keys and hide original headers (such as `\0asm` or `glTF`). Offline scraping yields only encrypted bytes.
 2. **Bound to the intended runtime:**
    - **Web / WASM / 3D:** Browser clients generate temporary WebCrypto keys that JavaScript cannot export, bound to the origin and asset ID.
-   - **Linux native kit:** Binds decryption to a live hash of the executable's own code in memory so binary patching breaks decryption. (If an attacker already holds a valid lease key and the unmodified binary, they can still compute that hash offline; use server-only actions for secrets you cannot share with untrusted hosts.)
+   - **Linux native kit:** Encrypts protected PIC `.text` machine code (W^X in non-dumpable RAM) and standalone ELF64 executables (no plaintext executable file on disk: sealed execute-only `0100` `memfd` + `execveat`, keeping unprivileged children non-dumpable when `fs.suid_dumpable=0` and the kernel denies `MAY_READ` on the `0100` memfd), bound to live `RX` SHA-256 (plus read-only segment SHA-256 when `bindRodata` is enabled in `hardened`/`paranoid`/`fortress`) and a cryptographic guard interlock across four configurable levels (`standard`, `hardened`, `paranoid`, `fortress`). *(Notes: plaintext exists in both the anonymous decryption mapping if best-effort `mlock` fails and the `memfd` backing pages — disable host swap to prevent swap writes, or encrypt swap to protect swapped contents at rest without preventing those writes; wrapped executables cannot reopen `/proc/self/exe` for reading because the `memfd` is `0100` execute-only; keep secrets that must never face root/ring-0 memory inspection behind server-only actions.)*
    - **Desktop kit:** Verifies signed bundles and keeps secrets in a separate native sidecar process outside Electron/Tauri DevTools.
    - **Mobile kit:** Binds decryption in a C/JNI library to the app package name and APK signing certificate so repackaged APKs fail.
 3. **Leak tracing:** The 3D and AI modules support invisible per-session watermarks so leaked files can be traced back to the originating lease.

@@ -319,18 +319,125 @@ export interface Spatial3dProductModule {
   };
 }
 
+export type NativeHardeningLevel = "standard" | "hardened" | "paranoid" | "fortress";
+
+export interface NativeHardeningOptions {
+  level?: NativeHardeningLevel;
+  encryptText?: boolean;
+  obfuscateStrings?: boolean;
+  bindRodata?: boolean;
+  antiDebug?: boolean;
+  antiPreload?: boolean;
+  antiInstrumentation?: boolean;
+  timingGuard?: boolean;
+  timingBudgetMs?: number;
+  requireStdinLease?: boolean;
+  stripMetadata?: boolean;
+  stripUnwindTables?: boolean;
+  stripSectionHeaders?: boolean;
+  zeroCallUsedRegs?: boolean;
+  directSyscalls?: boolean;
+  wipeAfterExec?: boolean;
+}
+
+export interface NativeHardeningResolved {
+  readonly level: NativeHardeningLevel;
+  readonly encryptText: boolean;
+  readonly obfuscateStrings: boolean;
+  readonly bindRodata: boolean;
+  readonly antiDebug: boolean;
+  readonly antiPreload: boolean;
+  readonly antiInstrumentation: boolean;
+  readonly timingGuard: boolean;
+  readonly timingBudgetMs: number;
+  readonly requireStdinLease: boolean;
+  readonly stripMetadata: boolean;
+  readonly stripUnwindTables: boolean;
+  readonly stripSectionHeaders: boolean;
+  readonly zeroCallUsedRegs: boolean;
+  readonly directSyscalls: boolean;
+  readonly wipeAfterExec: boolean;
+  readonly policyFlags: number;
+}
+
+export interface NativeElfAuditReport {
+  isElf64: boolean;
+  bytes: number;
+  loadSegmentCount: number;
+  isPie: boolean;
+  hasNxStack: boolean;
+  hasRelro: boolean;
+  hasBindNow: boolean;
+  hasRwxSegment: boolean;
+  hasSectionHeaders: boolean;
+  sectionCount: number;
+  hasSymtab: boolean;
+  hasCommentSection: boolean;
+  hasBuildIdNote: boolean;
+  hasEhFramePhdr: boolean;
+  hasUnwindTables: boolean | null;
+  hasVsblobSectionName: boolean;
+  leakedBuildPaths: string[];
+  leakedHostPaths: string[];
+  leakedProtocolStrings: string[];
+  entropyBitsPerByte: number;
+  hardeningScore: number;
+}
+
 export interface NativeProductModule {
+  readonly NATIVE_HARDENING_PROFILES: Readonly<
+    Record<NativeHardeningLevel, Readonly<Omit<NativeHardeningResolved, "policyFlags">>>
+  >;
+  resolveNativeHardening(
+    input?: NativeHardeningLevel | NativeHardeningOptions | null
+  ): NativeHardeningResolved;
+  inspectRunnableElf64(
+    elfBuf: Buffer,
+    opts?: { checkHostArch?: boolean; allowOriginRpath?: boolean; checkSize?: boolean }
+  ):
+    | { runnable: true; hdr: Record<string, number> }
+    | { runnable: false; code: string; reason: string };
   buildProtectedElf(opts: {
     authority: LeaseAuthority;
     outDir: string;
     binaryName?: string;
     assetId: string;
     plainPayload: Buffer | Uint8Array | string;
+    hardening?: NativeHardeningLevel | NativeHardeningOptions;
+    kernelSource?: string;
+    kernelCodeBytes?: Buffer | Uint8Array;
   }): {
     elfPath: string;
     bytes: number;
     textSectionSha256Hex: string;
+    rodataSha256Hex: string;
+    guardDigestHex: string;
     patchableTextFileOffset: number;
+    patchableRodataFileOffset: number;
+    blobFileOffset: number;
+    encryptedCodeBytes: number;
+    hardening: NativeHardeningResolved;
+  };
+  protectElfBinary(opts: {
+    authority: LeaseAuthority;
+    inputElfPath?: string;
+    inputElfBytes?: Buffer | Uint8Array;
+    outPath?: string;
+    outDir?: string;
+    binaryName?: string;
+    assetId: string;
+    hardening?: NativeHardeningLevel | NativeHardeningOptions;
+  }): {
+    elfPath: string;
+    bytes: number;
+    targetBytes: number;
+    stubBytes: number;
+    textSectionSha256Hex: string;
+    rodataSha256Hex: string;
+    guardDigestHex: string;
+    patchableTextFileOffset: number;
+    patchableRodataFileOffset: number;
+    hardening: NativeHardeningResolved;
   };
   issueNativeLease(opts: {
     authority: LeaseAuthority;
@@ -341,6 +448,7 @@ export interface NativeProductModule {
     assetId: string;
     textSectionSha256Hex: string;
   }): string;
+  auditProtectedElf(elfPathOrBuf: string | Buffer): NativeElfAuditReport;
 }
 
 export interface DesktopEnclaveHandle {

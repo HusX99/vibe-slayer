@@ -28,7 +28,8 @@ use std::ptr;
 use std::slice;
 
 use vs_crypto::{
-    aead_open_detached, hkdf_sha256_32, random_bytes, sha256, sha256_parts, AeadAlg, SecretKey32,
+    aead_open_detached, aead_open_in_place, hkdf_sha256_32, random_bytes, sha256, sha256_parts,
+    AeadAlg, SecretKey32,
 };
 use vs_vault::{
     seal_vspk3_v2_stream, unseal_vspk2_bounded, unseal_vspk3_v1, unseal_vspk3_v2_stream,
@@ -1078,6 +1079,76 @@ pub unsafe extern "C" fn vs_chacha20_poly1305_open(
     .unwrap_or(VS_ERR_AUTH)
 }
 
+/// Zero-allocation in-place RFC 8439 ChaCha20-Poly1305 AEAD open over an already-locked buffer
+/// containing `ciphertext (ct_len bytes) || tag (16 bytes)`.
+/// On success, the first `ct_len` bytes contain plaintext and the trailing 16 tag bytes are zeroized.
+/// On authentication failure, all `ct_len + 16` bytes are zeroized and `VS_ERR_AUTH` is returned.
+///
+/// # Safety
+/// - `key32` and `nonce12` must point to 32 and 12 readable bytes respectively.
+/// - `aad` must point to `aad_len` readable bytes (or be null when `aad_len == 0`) and MUST NOT overlap `in_out_ct_and_tag`.
+/// - `in_out_ct_and_tag` must point to `ct_len + 16` initialized readable/writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vs_chacha20_poly1305_open_in_place(
+    key32: *const u8,
+    nonce12: *const u8,
+    aad: *const u8,
+    aad_len: usize,
+    in_out_ct_and_tag: *mut u8,
+    ct_len: usize,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(total_len) = ct_len.checked_add(16) else {
+            return VS_ERR_AUTH;
+        };
+        if total_len > MAX_FFI_BUF_LEN || aad_len > MAX_FFI_BUF_LEN || in_out_ct_and_tag.is_null() {
+            return VS_ERR_AUTH;
+        }
+        // Reject aliasing between `aad` and `in_out_ct_and_tag` before creating `&mut [u8]`.
+        if aad_len > 0 {
+            if aad.is_null() {
+                return VS_ERR_AUTH;
+            }
+            let a_start = aad as usize;
+            let b_start = in_out_ct_and_tag as usize;
+            let Some(a_end) = a_start.checked_add(aad_len) else {
+                return VS_ERR_AUTH;
+            };
+            let Some(b_end) = b_start.checked_add(total_len) else {
+                return VS_ERR_AUTH;
+            };
+            if a_start < b_end && b_start < a_end {
+                return VS_ERR_AUTH;
+            }
+        }
+        let (key_arr, nonce_arr) = {
+            // SAFETY: Input borrows end before forming mutable slice for `in_out_ct_and_tag`.
+            let (Some(key_s), Some(nonce_s)) = (
+                unsafe { slice_from_raw(key32, 32) },
+                unsafe { slice_from_raw(nonce12, 12) },
+            ) else {
+                return VS_ERR_AUTH;
+            };
+            let mut k = Zeroizing::new([0u8; 32]);
+            k.copy_from_slice(key_s);
+            let mut n = [0u8; 12];
+            n.copy_from_slice(nonce_s);
+            (k, n)
+        };
+        // SAFETY: `aad` verified non-overlapping with `in_out_ct_and_tag`; both lengths <= MAX_FFI_BUF_LEN <= isize::MAX.
+        let Some(aad_s) = (unsafe { slice_from_raw(aad, aad_len) }) else {
+            return VS_ERR_AUTH;
+        };
+        // SAFETY: Caller passes `ct_len + 16` initialized bytes; verified non-null and non-overlapping with `aad`.
+        let buf = unsafe { slice::from_raw_parts_mut(in_out_ct_and_tag, total_len) };
+        match aead_open_in_place(AeadAlg::ChaCha20Poly1305, &key_arr, &nonce_arr, aad_s, buf) {
+            Ok(n) if n == ct_len => 0,
+            _ => VS_ERR_AUTH,
+        }
+    }))
+    .unwrap_or(VS_ERR_AUTH)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1350,5 +1421,56 @@ mod tests {
         assert_eq!(unsafe { vs_sha256_iovec(ptrs.as_ptr(), lens.as_ptr(), 2, d_iov.as_mut_ptr()) }, 0);
         assert_eq!(unsafe { vs_sha256(b"hello vibe-slayer".as_ptr(), 17, d_one.as_mut_ptr()) }, 0);
         assert_eq!(d_iov, d_one);
+
+        // Zero-allocation in-place ChaCha20-Poly1305 AEAD open (success, tamper zeroization, alias rejection)
+        let mut combined = Vec::with_capacity(ct.len() + 16);
+        combined.extend_from_slice(&ct);
+        combined.extend_from_slice(&tag);
+        let rc_ip = unsafe {
+            vs_chacha20_poly1305_open_in_place(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                combined.as_mut_ptr(),
+                ct.len(),
+            )
+        };
+        assert_eq!(rc_ip, 0);
+        assert_eq!(&combined[..ct.len()], expected.as_slice());
+        assert_eq!(&combined[ct.len()..], &[0u8; 16]);
+
+        let mut tampered = Vec::with_capacity(ct.len() + 16);
+        tampered.extend_from_slice(&ct);
+        tampered.extend_from_slice(&tag);
+        tampered[0] ^= 0x01;
+        let rc_bad = unsafe {
+            vs_chacha20_poly1305_open_in_place(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                tampered.as_mut_ptr(),
+                ct.len(),
+            )
+        };
+        assert_eq!(rc_bad, VS_ERR_AUTH);
+        assert!(tampered.iter().all(|&b| b == 0));
+
+        // Aliasing aad with in_out_ct_and_tag must fail closed
+        let mut alias_buf = Vec::with_capacity(ct.len() + 16);
+        alias_buf.extend_from_slice(&ct);
+        alias_buf.extend_from_slice(&tag);
+        let rc_alias = unsafe {
+            vs_chacha20_poly1305_open_in_place(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                alias_buf.as_ptr(),
+                4,
+                alias_buf.as_mut_ptr(),
+                ct.len(),
+            )
+        };
+        assert_eq!(rc_alias, VS_ERR_AUTH);
     }
 }

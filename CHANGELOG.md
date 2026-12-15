@@ -3,6 +3,19 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.4.0] - 2026-12-15
+
+### Added
+- **Hardened Linux ELF64 Binary & `.text` Protection (`vibeslayer-suite/native`, `cli/vs.js`, `crates/vs-ffi`, `crates/vs-crypto`):**
+  - Added zero-allocation in-place ChaCha20-Poly1305 AEAD open (`vs_crypto::aead_open_in_place` + C ABI `vs_chacha20_poly1305_open_in_place`) so native loaders decrypt directly inside anonymous mappings hardened with best-effort `mlock`, `MADV_DONTDUMP`, and `MADV_WIPEONFORK` with zero intermediate heap copies.
+  - Added encrypted relocation-free PIC `.text` kernel execution in `buildProtectedElf()` (`vs_protected_kernel.c` or custom `kernelSource`): `.text` machine code is AEAD-encrypted on disk with `code_entry_offset` cryptographically bound in HKDF + Poly1305 AAD, and executed strictly under W^X (`RW` -> `RX` -> execute -> `RW` -> zeroize -> `munmap`).
+  - Added full ELF64 binary protector `protectElfBinary()` (`vs_elf_loader_template.c` + CLI `--native-elf`): validates runnable host-architecture ELF64 executables (rejecting mismatched `e_machine` and `$ORIGIN`-relative `DT_RPATH`/`DT_RUNPATH`), encrypts 100% of the binary on disk, and executes with no plaintext executable file on disk via an execute-only sealed anonymous `memfd` (`MFD_EXEC` fallback + `fchmod(mfd, 0100)` enforcing `PR_SET_DUMPABLE=0` across `execveat` under `fs.suid_dumpable=0` + `F_ADD_SEALS`, plus `--vs-verify-only` positive verification mode).
+  - Added four configurable native hardening profiles (`NATIVE_HARDENING_PROFILES`: `standard`, `hardened`, `paranoid`, `fortress`) plus 15 granular override parameters (`resolveNativeHardening`) and matching CLI flags (`--level`, `--native-elf`, `--encrypt-text`, `--anti-debug`, `--anti-preload`, `--anti-frida`, `--timing-guard`, `--timing-budget-ms`, `--strip-sections`, `--stdin-only`, `--direct-syscalls`).
+  - Added `.preinit_array` early lockdown + fail-closed `/proc/self/environ` scanning (terminates hostile `LD_PRELOAD`/`LD_AUDIT`/`GLIBC_TUNABLES` before library constructors execute), `/proc/self/maps` strict runtime DSO allowlist + `/proc/self/exe` anti-`ld.so --preload` guard, `PT_DYNAMIC`/`DT_INIT_ARRAY` ownership verification, raw Linux LP64 `x86_64`/`aarch64` inline-assembly syscalls (`vs_syscall.h`), cryptographic guard-interlock folding per-build randomized tokens into HKDF-SHA256, per-string randomized XOR stack-string obfuscation, `panic=abort` + `-C force-unwind-tables=no` + `-Wl,--no-eh-frame-hdr` + in-place `.eh_frame` unwind-table zeroing (preserving `PT_GNU_RELRO`), path-prefix remapping across Rust/C builds, `fortress` sectionless ELF64 (`e_shnum=0`, `0` `PT_GNU_EH_FRAME` ranges), and deterministic `auditProtectedElf()` / `vs audit-elf` auditor.
+
+### Security & Fixes
+- Redacted raw 256-bit `leaseKeyHex` from `protectTarget` / `vs --json` stdout output, closed `native-elf` TOCTOU via `0700` private execution staging + `--vs-lease-fd 3` pipe handoff, sanitized spawned environments in `desktop.js` and `mobile.js`, hardened `vs_desktop_enclave.c` / `vs_mobile_jni.c` / `vs_mobile_runner.c`, and fixed malformed ELF64 `PT_NOTE` / `SHN_XINDEX` bounds handling in `auditProtectedElf()`.
+
 ## [2.3.0] - 2026-12-15
 
 ### Added

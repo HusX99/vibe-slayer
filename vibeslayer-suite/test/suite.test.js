@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 
 const {
   CONFIG,
@@ -390,7 +390,12 @@ test("5. Product 5 (Desktop Electron/Tauri): Ed25519-signed bundle + out-of-proc
       appId: "com.vibeslayer.studio",
       files: {
         "enclave/pricing-rules.json": Buffer.from(
-          JSON.stringify({ enterpriseUnitUsd: 49, floorMargin: 0.72, masterSalt: "ENCLAVE_ONLY_SALT" })
+          JSON.stringify({
+            label: "enterpriseUnitUsd",
+            enterpriseUnitUsd: 49,
+            floorMargin: 0.72,
+            masterSalt: "ENCLAVE_ONLY_SALT",
+          })
         ),
         "renderer/ui-theme.json": Buffer.from(JSON.stringify({ accent: "#0ea5e9" })),
       },
@@ -1903,5 +1908,591 @@ test("16. v2.3.0 12-Bit Anti-Stealth Matrix: All 8 Stealth Browser Families, Les
       /STEALTH_BROWSER_DENIED/,
       `Browser collectStealthAttestation MUST deny ${name}`
     );
+  }
+});
+
+test("17. v2.4.0 Binary Hardening: Encrypted .text W^X, 4 Presets, Full ELF64 Zero-Disk Loader, Preinit Anti-Preload, Anti-Debug & Audit", () => {
+  // 1. Profile resolution & strict option validation
+  assert.deepEqual(Object.keys(nativeProduct.NATIVE_HARDENING_PROFILES), [
+    "standard",
+    "hardened",
+    "paranoid",
+    "fortress",
+  ]);
+  const stdCfg = nativeProduct.resolveNativeHardening("standard");
+  const hrdCfg = nativeProduct.resolveNativeHardening();
+  const prnCfg = nativeProduct.resolveNativeHardening("paranoid");
+  const frtCfg = nativeProduct.resolveNativeHardening("fortress");
+  assert.equal(stdCfg.level, "standard");
+  assert.equal(stdCfg.encryptText, true);
+  assert.equal(stdCfg.antiDebug, false);
+  assert.equal(hrdCfg.level, "hardened");
+  assert.equal(hrdCfg.antiDebug, true);
+  assert.equal(hrdCfg.antiPreload, true);
+  assert.equal(hrdCfg.bindRodata, true);
+  assert.equal(hrdCfg.requireStdinLease, false);
+  assert.equal(prnCfg.requireStdinLease, true);
+  assert.equal(prnCfg.antiInstrumentation, true);
+  assert.equal(prnCfg.timingGuard, true);
+  assert.equal(frtCfg.stripSectionHeaders, true);
+
+  const customCfg = nativeProduct.resolveNativeHardening({
+    level: "hardened",
+    antiInstrumentation: true,
+    timingGuard: true,
+    timingBudgetMs: 1800,
+    stripSectionHeaders: true,
+  });
+  assert.equal(customCfg.antiInstrumentation, true);
+  assert.equal(customCfg.timingBudgetMs, 1800);
+  assert.equal(customCfg.stripSectionHeaders, true);
+
+  assert.throws(() => nativeProduct.resolveNativeHardening("invalid_level"), /INVALID_HARDENING_LEVEL/);
+  assert.throws(() => nativeProduct.resolveNativeHardening({ antiDebg: true }), /INVALID_HARDENING_OPTION/);
+  assert.throws(() => nativeProduct.resolveNativeHardening({ antiDebug: "yes" }), /INVALID_HARDENING_OPTION/);
+  assert.throws(() => nativeProduct.resolveNativeHardening({ timingBudgetMs: -1 }), /INVALID_HARDENING_OPTION/);
+  assert.throws(() => nativeProduct.resolveNativeHardening({ timingBudgetMs: 999999 }), /INVALID_HARDENING_OPTION/);
+
+  // 1b. Cargo rustflags precedence helper (preserves empty CARGO_ENCODED_RUSTFLAGS, active target, & string build.rustflags)
+  const { buildCargoRustflagsInvocation } = require("../scripts/build-native.js");
+  const cargoFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-cargo-cfg-"));
+  try {
+    const emptyCargoHome = path.join(cargoFixtureDir, "empty-home");
+    const emptyEncoded = buildCargoRustflagsInvocation(
+      { CARGO_ENCODED_RUSTFLAGS: "", RUSTFLAGS: "-C target-cpu=native", CARGO_HOME: emptyCargoHome },
+      ["--remap-path-prefix=/a=/b"],
+      cargoFixtureDir
+    );
+    assert.equal(emptyEncoded.cargoEnv.CARGO_ENCODED_RUSTFLAGS, "--remap-path-prefix=/a=/b");
+    assert.deepEqual(emptyEncoded.extraCargoArgs, []);
+
+    const activeTargetEnv = buildCargoRustflagsInvocation(
+      {
+        CARGO_HOME: emptyCargoHome,
+        CARGO_BUILD_TARGET: "x86_64-unknown-linux-gnu",
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-cpu=x86-64",
+      },
+      ["--remap-path-prefix=/a=/b"],
+      cargoFixtureDir
+    );
+    assert.equal("CARGO_ENCODED_RUSTFLAGS" in activeTargetEnv.cargoEnv, false);
+    assert.match(activeTargetEnv.extraCargoArgs[1], /^target\."cfg\(all\(\)\)"\.rustflags=/);
+
+    // Unrelated foreign target env var must NOT shadow build.rustflags for active x86_64 target
+    const foreignTargetEnv = buildCargoRustflagsInvocation(
+      {
+        CARGO_HOME: emptyCargoHome,
+        CARGO_BUILD_TARGET: "x86_64-unknown-linux-gnu",
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-cpu=generic",
+      },
+      ["--remap-path-prefix=/a=/b"],
+      cargoFixtureDir
+    );
+    assert.equal("CARGO_ENCODED_RUSTFLAGS" in foreignTargetEnv.cargoEnv, false);
+    assert.match(foreignTargetEnv.extraCargoArgs[1], /^build\.rustflags=/);
+
+    // String-valued [build] rustflags = "..." with non-matching cfg(windows) target must preserve build.rustflags
+    const strCfgDir = path.join(cargoFixtureDir, "str-proj");
+    fs.mkdirSync(path.join(strCfgDir, ".cargo"), { recursive: true });
+    fs.writeFileSync(
+      path.join(strCfgDir, ".cargo", "config.toml"),
+      '[build]\nrustflags = "-C target-cpu=native"\n[target.\'cfg(windows)\']\nrustflags = ["-C", "link-arg=/DEBUG"]\n'
+    );
+    const strBuildCfg = buildCargoRustflagsInvocation(
+      { CARGO_HOME: emptyCargoHome, CARGO_BUILD_TARGET: "x86_64-unknown-linux-gnu" },
+      ["--remap-path-prefix=/a=/b"],
+      strCfgDir
+    );
+    assert.deepEqual(strBuildCfg.extraCargoArgs, []);
+    assert.equal(strBuildCfg.cargoEnv.CARGO_ENCODED_RUSTFLAGS, "-C\x1ftarget-cpu=native\x1f--remap-path-prefix=/a=/b");
+  } finally {
+    fs.rmSync(cargoFixtureDir, { recursive: true, force: true });
+  }
+
+  // 2. Malformed ELF64 PT_NOTE overflow + ELF64 extended section numbering (e_shnum == 0 && e_shoff > 0, SHN_XINDEX)
+  const truncExtElf = Buffer.alloc(256);
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]).copy(truncExtElf, 0);
+  truncExtElf.writeUInt16LE(3, 16);
+  truncExtElf.writeBigUInt64LE(200n, 40); // 200 + 64 > 256 -> truncated shdr[0]
+  truncExtElf.writeUInt16LE(64, 58);
+  assert.throws(() => nativeProduct.auditProtectedElf(truncExtElf), /MALFORMED_ELF64/);
+
+  const extElf = Buffer.alloc(512);
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]).copy(extElf, 0);
+  extElf.writeUInt16LE(3, 16);        // ET_DYN
+  extElf.writeBigUInt64LE(64n, 32);   // e_phoff
+  extElf.writeBigUInt64LE(256n, 40);  // e_shoff (3 section headers: 256..448)
+  extElf.writeUInt16LE(56, 54);       // e_phentsize
+  extElf.writeUInt16LE(1, 56);        // e_phnum
+  extElf.writeUInt16LE(64, 58);       // e_shentsize
+  extElf.writeUInt16LE(0, 60);        // e_shnum == 0 -> real count in shdr[0].sh_size
+  extElf.writeUInt16LE(0xffff, 62);   // e_shstrndx == SHN_XINDEX -> real index in shdr[0].sh_link
+  // PT_NOTE at offset 128, filesz 32 with crafted namesz = 0xfffffffd (signed-32 wraparound test)
+  extElf.writeUInt32LE(4, 64);
+  extElf.writeBigUInt64LE(128n, 64 + 8);
+  extElf.writeBigUInt64LE(32n, 64 + 32);
+  extElf.writeBigUInt64LE(4n, 64 + 48);
+  extElf.writeUInt32LE(0xfffffffd, 128);
+  extElf.writeUInt32LE(4, 132);
+  extElf.writeUInt32LE(3, 136);
+  // shstrtab at offset 460: "\0.shstrtab\0.eh_frame\0"
+  const shstrBytes = Buffer.from("\0.shstrtab\0.eh_frame\0", "ascii");
+  shstrBytes.copy(extElf, 460);
+  // shdr[0]: sh_size = 3 (extended e_shnum), sh_link = 1 (extended e_shstrndx)
+  extElf.writeBigUInt64LE(3n, 256 + 32);
+  extElf.writeUInt32LE(1, 256 + 40);
+  // shdr[1]: .shstrtab
+  extElf.writeUInt32LE(1, 320);
+  extElf.writeUInt32LE(3, 320 + 4);
+  extElf.writeBigUInt64LE(460n, 320 + 24);
+  extElf.writeBigUInt64LE(BigInt(shstrBytes.length), 320 + 32);
+  // shdr[2]: .eh_frame (non-zero size 16 bytes -> hasUnwindTables === true)
+  extElf.writeUInt32LE(11, 384);
+  extElf.writeUInt32LE(1, 384 + 4);
+  extElf.writeBigUInt64LE(16n, 384 + 32);
+  const extAudit = nativeProduct.auditProtectedElf(extElf);
+  assert.equal(extAudit.isElf64, true);
+  assert.equal(extAudit.hasSectionHeaders, true);
+  assert.equal(extAudit.sectionCount, 3);
+  assert.equal(extAudit.hasUnwindTables, true);
+  assert.equal(extAudit.hasBuildIdNote, false);
+
+  if (process.platform !== "linux") return;
+
+  const { authority } = makeAuthority();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-hardened-v24-"));
+  try {
+    const secretPayload = Buffer.from("CROWN_JEWEL_WEIGHT_SEED=0xDEADBEEF;SECRET_TAG=V24_HARDENED", "utf8");
+    const customKernel = [
+      "#include <stddef.h>",
+      "#include <stdint.h>",
+      "__attribute__((visibility(\"default\")))",
+      "int vs_protected_kernel(const uint8_t *buf, size_t len) {",
+      "  uint32_t s = 0x517CC1B7U;",
+      "  for (size_t i = 0U; i < len; i++) {",
+      "    s ^= ((uint32_t)buf[i] * 0x27D4EB2DU) ^ 0xA5A55A5AU;",
+      "    s = (s << 13) | (s >> 19);",
+      "    s += 0x165667B1U;",
+      "  }",
+      "  return (int)(s & 0x7FFFFFFFU);",
+      "}",
+      "",
+    ].join("\n");
+
+    // Reference Feistel output in JS to prove encrypted .text kernel actually executed
+    let refS = 0x517cc1b7;
+    for (const b of secretPayload) {
+      refS = (refS ^ ((Math.imul(b, 0x27d4eb2d) >>> 0) ^ 0xa5a55a5a)) >>> 0;
+      refS = (((refS << 13) | (refS >>> 19)) >>> 0);
+      refS = (refS + 0x165667b1) >>> 0;
+    }
+    const expectedKernelTag = refS & 0x7fffffff;
+
+    // Non-PIC kernel with external relocation MUST be rejected
+    assert.throws(
+      () =>
+        nativeProduct.buildProtectedElf({
+          authority,
+          outDir: tmpDir,
+          binaryName: "bad_kernel",
+          assetId: "bad-kernel-v1",
+          plainPayload: secretPayload,
+          kernelSource:
+            "#include <stdio.h>\n#include <stdint.h>\nint vs_protected_kernel(const uint8_t *b, size_t n){ printf(\"%zu\", n); return b[0]; }\n",
+        }),
+      /KERNEL_NOT_PIC/
+    );
+
+    // Compile LD_PRELOAD + unsetenv() test library
+    const preloadC = path.join(tmpDir, "rt_preload.c");
+    const preloadSo = path.join(tmpDir, "rt_preload.so");
+    fs.writeFileSync(
+      preloadC,
+      [
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "__attribute__((constructor(101)))",
+        "static void rt_ctor(void) {",
+        '  fprintf(stderr, "[RT_PRELOAD_CTOR_EXECUTED]\\n");',
+        '  unsetenv("LD_PRELOAD");',
+        "}",
+        "",
+      ].join("\n")
+    );
+    execFileSync("gcc", ["-O2", "-fPIC", "-shared", preloadC, "-o", preloadSo]);
+
+    // Shared library (ET_DYN without DF_1_PIE/PT_INTERP) must NOT be reported as PIE executable
+    const soAudit = nativeProduct.auditProtectedElf(preloadSo);
+    assert.equal(soAudit.isPie, false);
+
+    // Foreign CPU e_machine must be rejected at admission time (before sealing)
+    const foreignArchElf = Buffer.alloc(4096);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]).copy(foreignArchElf, 0);
+    foreignArchElf.writeUInt16LE(2, 16); // ET_EXEC
+    foreignArchElf.writeUInt16LE(process.arch === "arm64" ? 62 : 183, 18); // wrong e_machine
+    foreignArchElf.writeBigUInt64LE(0x1000n, 24); // e_entry
+    foreignArchElf.writeBigUInt64LE(64n, 32);     // e_phoff
+    foreignArchElf.writeUInt16LE(56, 54);
+    foreignArchElf.writeUInt16LE(1, 56);
+    foreignArchElf.writeUInt32LE(1, 64);          // PT_LOAD
+    foreignArchElf.writeUInt32LE(5, 64 + 4);      // PF_R | PF_X
+    foreignArchElf.writeBigUInt64LE(0n, 64 + 8);  // p_offset
+    foreignArchElf.writeBigUInt64LE(0x1000n, 64 + 16); // p_vaddr
+    foreignArchElf.writeBigUInt64LE(0x1000n, 64 + 32); // p_filesz (in-bounds)
+    foreignArchElf.writeBigUInt64LE(0x1000n, 64 + 40); // p_memsz
+    assert.throws(
+      () =>
+        nativeProduct.protectElfBinary({
+          authority,
+          inputElfBytes: foreignArchElf,
+          outDir: tmpDir,
+          binaryName: "bad_arch",
+          assetId: "bad-arch-v1",
+        }),
+      /ARCH_MISMATCH_ELF64/
+    );
+
+    // Truncated ELF64 whose entry point falls outside file-backed PT_LOAD bytes must be rejected
+    const truncEntryElf = Buffer.alloc(128);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]).copy(truncEntryElf, 0);
+    truncEntryElf.writeUInt16LE(2, 16);
+    truncEntryElf.writeUInt16LE(process.arch === "arm64" ? 183 : 62, 18);
+    truncEntryElf.writeBigUInt64LE(0x1000n, 24);
+    truncEntryElf.writeBigUInt64LE(64n, 32);
+    truncEntryElf.writeUInt16LE(56, 54);
+    truncEntryElf.writeUInt16LE(1, 56);
+    truncEntryElf.writeUInt32LE(1, 64);
+    truncEntryElf.writeUInt32LE(5, 64 + 4);
+    truncEntryElf.writeBigUInt64LE(0x200n, 64 + 8);  // exceeds 128-byte file
+    truncEntryElf.writeBigUInt64LE(0x1000n, 64 + 16);
+    truncEntryElf.writeBigUInt64LE(0x200n, 64 + 32);
+    truncEntryElf.writeBigUInt64LE(0x1000n, 64 + 40);
+    assert.throws(
+      () =>
+        nativeProduct.protectElfBinary({
+          authority,
+          inputElfBytes: truncEntryElf,
+          outDir: tmpDir,
+          binaryName: "bad_trunc",
+          assetId: "bad-trunc-v1",
+        }),
+      /NOT_RUNNABLE_ELF64/
+    );
+
+    // ET_EXEC with 0 program headers must be rejected before sealing
+    const noPhdrElf = Buffer.alloc(64);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]).copy(noPhdrElf, 0);
+    noPhdrElf.writeUInt16LE(2, 16); // ET_EXEC, e_phnum = 0
+    assert.throws(
+      () =>
+        nativeProduct.protectElfBinary({
+          authority,
+          inputElfBytes: noPhdrElf,
+          outDir: tmpDir,
+          binaryName: "bad_phdr",
+          assetId: "bad-phdr-v1",
+        }),
+      /NOT_RUNNABLE_ELF64/
+    );
+
+    // Mobile JNI uppercase/lowercase APK cert SHA-256 hex normalization parity
+    const upperCert = "A".repeat(64);
+    const mobPack = mobileProduct.packMobileAsset({
+      authority,
+      packageName: "com.vibeslayer.casecheck",
+      apkCertSha256Hex: upperCert,
+      assetId: "case-cert-v1",
+      plainBytes: Buffer.from("MOBILE_CASE_OK"),
+    });
+    const mobLease = mobileProduct.issueMobileLease({
+      authority,
+      action: "mobile.pack.mount",
+      params: { packName: "android-shader-pack" },
+      subject: "m1",
+      scopes: ["mobile:mount"],
+      packageName: "com.vibeslayer.casecheck",
+      apkCertSha256Hex: upperCert,
+      assetId: "case-cert-v1",
+    });
+    const mobPlain = mobileProduct.unsealViaNativeSo({
+      vspkBytes: mobPack.vspkBytes,
+      lease: mobLease,
+      packageName: "com.vibeslayer.casecheck",
+      runtimeApkCertSha256Hex: upperCert.toLowerCase(),
+    });
+    assert.equal(mobPlain.toString("utf8"), "MOBILE_CASE_OK");
+
+    // Build and verify fortress vault ELF (sectionless + encrypted .text + preinit anti-preload + anti-debug)
+    const vaultFortress = nativeProduct.buildProtectedElf({
+      authority,
+      outDir: tmpDir,
+      binaryName: "vault_fortress",
+      assetId: "rt-fortress-v24",
+      plainPayload: secretPayload,
+      hardening: "fortress",
+      kernelSource: customKernel,
+    });
+    const vfBytes = fs.readFileSync(vaultFortress.elfPath);
+    // Zero plaintext payload, zero plaintext Feistel kernel constants (LE or BE), zero assetId
+    assert.equal(vfBytes.includes(Buffer.from("V24_HARDENED")), false);
+    assert.equal(vfBytes.includes(Buffer.from("rt-fortress-v24")), false);
+    for (const c32 of [0x517cc1b7, 0x27d4eb2d, 0x165667b1]) {
+      const le = Buffer.alloc(4);
+      const be = Buffer.alloc(4);
+      le.writeUInt32LE(c32, 0);
+      be.writeUInt32BE(c32, 0);
+      assert.equal(vfBytes.includes(le), false, `Feistel constant 0x${c32.toString(16)} LE leaked`);
+      assert.equal(vfBytes.includes(be), false, `Feistel constant 0x${c32.toString(16)} BE leaked`);
+    }
+
+    const vfAudit = nativeProduct.auditProtectedElf(vaultFortress.elfPath);
+    assert.equal(vfAudit.hardeningScore, 95);
+    assert.equal(vfAudit.isPie, true);
+    assert.equal(vfAudit.hasNxStack, true);
+    assert.equal(vfAudit.hasRelro, true);
+    assert.equal(vfAudit.hasBindNow, true);
+    assert.equal(vfAudit.hasRwxSegment, false);
+    assert.equal(vfAudit.hasSectionHeaders, false);
+    assert.equal(vfAudit.sectionCount, 0);
+    assert.equal(vfAudit.hasEhFramePhdr, false);
+    assert.equal(vfAudit.hasUnwindTables, null);
+    assert.deepEqual(vfAudit.leakedBuildPaths, []);
+    assert.deepEqual(vfAudit.leakedProtocolStrings, []);
+
+    const vfLease = nativeProduct.issueNativeLease({
+      authority,
+      action: "native.vault.exec",
+      params: { profile: "prod-avx2" },
+      subject: "sec-eng",
+      scopes: ["native:exec"],
+      assetId: "rt-fortress-v24",
+      textSectionSha256Hex: vaultFortress.textSectionSha256Hex,
+    });
+
+    const cleanEnv = {
+      PATH: process.env.PATH || "/usr/bin:/bin",
+      HOME: process.env.HOME || tmpDir,
+      TMPDIR: process.env.TMPDIR || os.tmpdir(),
+    };
+
+    // Valid stdin execution proves W^X decrypted .text kernel computed exact Feistel output
+    const vfOk = spawnSync(vaultFortress.elfPath, ["--stdin"], { input: `${vfLease}\n`, encoding: "utf8", env: cleanEnv });
+    assert.equal(vfOk.status, 0, `fortress vault failed: ${vfOk.stderr}`);
+    const vfJson = JSON.parse(vfOk.stdout.trim());
+    assert.equal(vfJson.ok, true);
+    assert.equal(vfJson.dumpable, 0);
+    assert.equal(vfJson.textProtected, 1);
+    assert.equal(vfJson.kernelTag, expectedKernelTag);
+    assert.equal(vfJson.payloadSha256, crypto.createHash("sha256").update(secretPayload).digest("hex"));
+
+    // argv lease rejected on fortress (requireStdinLease: true)
+    const vfArgv = spawnSync(vaultFortress.elfPath, [vfLease], { encoding: "utf8", env: cleanEnv });
+    assert.equal(vfArgv.status, 2);
+
+    // LD_PRELOAD with unsetenv() constructor killed in .preinit_array BEFORE ctor runs!
+    const vfPreload = spawnSync(vaultFortress.elfPath, ["--stdin"], {
+      input: `${vfLease}\n`,
+      encoding: "utf8",
+      env: { ...cleanEnv, LD_PRELOAD: preloadSo },
+    });
+    assert.equal(vfPreload.status, 4);
+    assert.equal(vfPreload.stderr.includes("[RT_PRELOAD_CTOR_EXECUTED]"), false);
+
+    // GLIBC_TUNABLES blocked
+    const vfTun = spawnSync(vaultFortress.elfPath, ["--stdin"], {
+      input: `${vfLease}\n`,
+      encoding: "utf8",
+      env: { ...cleanEnv, GLIBC_TUNABLES: "glibc.malloc.check=0" },
+    });
+    assert.equal(vfTun.status, 4);
+
+    // Tamper .text, .rodata, code_entry_offset (+20), reserved (+145), encrypted code_ct (+4256) -> all rc=3
+    for (const [label, offset] of [
+      [".text", vaultFortress.patchableTextFileOffset],
+      [".rodata", vaultFortress.patchableRodataFileOffset],
+      ["code_entry_offset", vaultFortress.blobFileOffset + 20],
+      ["reserved", vaultFortress.blobFileOffset + 145],
+      ["encrypted_code_ct", vaultFortress.blobFileOffset + 4256],
+    ]) {
+      const mod = Buffer.from(vfBytes);
+      mod[offset] ^= 0x01;
+      const p = path.join(tmpDir, `vf_tamper_${label.replace(/\W+/g, "_")}`);
+      fs.writeFileSync(p, mod, { mode: 0o755 });
+      const tr = spawnSync(p, ["--stdin"], { input: `${vfLease}\n`, encoding: "utf8", env: cleanEnv });
+      assert.equal(tr.status, 3, `Tampering ${label} must fail AEAD/integrity with exit 3 (got ${tr.status})`);
+    }
+
+    // Hardened vault keeps section headers intact AND zeroes .eh_frame -> proven hasUnwindTables === false
+    const vaultHardened = nativeProduct.buildProtectedElf({
+      authority,
+      outDir: tmpDir,
+      binaryName: "vault_hardened_gdb",
+      assetId: "rt-gdb-v24",
+      plainPayload: secretPayload,
+      hardening: "hardened",
+    });
+    const vhAudit = nativeProduct.auditProtectedElf(vaultHardened.elfPath);
+    assert.equal(vhAudit.hasSectionHeaders, true);
+    assert.equal(vhAudit.hasEhFramePhdr, false);
+    assert.equal(vhAudit.hasUnwindTables, false);
+    assert.equal(vhAudit.hardeningScore, 90);
+
+    // GDB debugger detection on hardened vault (only when gdb -nx can trace an inferior within timeout)
+    const gdbTraceProbe = spawnSync("gdb", ["-nx", "-batch", "-ex", "run", "/bin/true"], {
+      encoding: "utf8",
+      env: cleanEnv,
+      timeout: 5000,
+    });
+    if (
+      !gdbTraceProbe.error &&
+      gdbTraceProbe.status === 0 &&
+      /exited normally|exited with code 0\b/.test(gdbTraceProbe.stdout || "")
+    ) {
+      const gdbRun = spawnSync("gdb", ["-nx", "-batch", "-ex", "run", vaultHardened.elfPath], {
+        encoding: "utf8",
+        env: cleanEnv,
+        timeout: 5000,
+      });
+      assert.notEqual(gdbRun.error?.code, "ETIMEDOUT", "GDB debugger detection run timed out");
+      assert.match(gdbRun.stdout, /exited with code 04/);
+    }
+
+    // 3. Full arbitrary ELF64 binary protection (`protectElfBinary`) -> zero-disk execute-only memfd (DUMP=0)
+    const targetC = path.join(tmpDir, "secret_app.c");
+    const targetBin = path.join(tmpDir, "secret_app");
+    fs.writeFileSync(
+      targetC,
+      [
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "#include <sys/prctl.h>",
+        "int main(int argc, char **argv) {",
+        "  char buf[64] = {0};",
+        "  if (fgets(buf, sizeof(buf), stdin)) {",
+        "    size_t n = strlen(buf);",
+        "    while (n > 0 && (buf[n-1] == '\\n' || buf[n-1] == '\\r')) buf[--n] = '\\0';",
+        "  }",
+        "  int d = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);",
+        '  const char *gt = getenv("GLIBC_TUNABLES");',
+        '  printf("PROPRIETARY_SECRET_FORMULA_2026:%s:%s:DUMP=%d:GT=%s\\n", argc > 1 ? argv[1] : "NONE", buf, d, gt ? gt : "NONE");',
+        "  return 42;",
+        "}",
+        "",
+      ].join("\n")
+    );
+    execFileSync("gcc", ["-O2", "-fPIE", "-pie", targetC, "-o", targetBin]);
+
+    // Target with $ORIGIN DT_RUNPATH must be rejected at admission time (cannot resolve from memfd)
+    const originBin = path.join(tmpDir, "secret_app_origin");
+    execFileSync("gcc", ["-O2", "-fPIE", "-pie", "-Wl,-rpath,$ORIGIN/lib", targetC, "-o", originBin]);
+    assert.throws(
+      () =>
+        nativeProduct.protectElfBinary({
+          authority,
+          inputElfPath: originBin,
+          outDir: tmpDir,
+          binaryName: "secret_app_origin.fortress",
+          assetId: "origin-app-v24",
+          hardening: "fortress",
+        }),
+      /ORIGIN_RPATH_UNSUPPORTED/
+    );
+
+    // Refusing to overwrite inputElfPath in place prevents destroying the only plaintext copy
+    assert.throws(
+      () =>
+        nativeProduct.protectElfBinary({
+          authority,
+          inputElfPath: targetBin,
+          outPath: targetBin,
+          assetId: "same-path-v24",
+          hardening: "fortress",
+        }),
+      /SAME_INPUT_OUTPUT_PATH/
+    );
+
+    const sealedElf = nativeProduct.protectElfBinary({
+      authority,
+      inputElfPath: targetBin,
+      outDir: tmpDir,
+      binaryName: "secret_app.fortress",
+      assetId: "secret-app-v24",
+      hardening: "fortress",
+    });
+    const seBytes = fs.readFileSync(sealedElf.elfPath);
+    assert.equal(seBytes.includes(Buffer.from("PROPRIETARY_SECRET_FORMULA_2026")), false);
+    assert.equal(seBytes.includes(Buffer.from("secret-app-v24")), false);
+
+    const seAudit = nativeProduct.auditProtectedElf(sealedElf.elfPath);
+    assert.equal(seAudit.hardeningScore, 95);
+    assert.equal(seAudit.sectionCount, 0);
+    assert.equal(seAudit.hasEhFramePhdr, false);
+    assert.equal(seAudit.hasUnwindTables, null);
+    assert.deepEqual(seAudit.leakedBuildPaths, []);
+    assert.deepEqual(seAudit.leakedProtocolStrings, []);
+
+    const seLease = nativeProduct.issueNativeLease({
+      authority,
+      action: "native.vault.exec",
+      params: { profile: "prod-avx2" },
+      subject: "sec-eng",
+      scopes: ["native:exec"],
+      assetId: "secret-app-v24",
+      textSectionSha256Hex: sealedElf.textSectionSha256Hex,
+    });
+
+    // Forward BOTH user stdin (after lease line) AND CLI arg; check DUMP matches kernel suid_dumpable/privilege policy!
+    const seRun = spawnSync(sealedElf.elfPath, ["--stdin", "--", "arg_zero_disk"], {
+      input: `${seLease}\nuser_stdin_line\n`,
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(seRun.status, 42, `sealed ELF failed: ${seRun.stderr}`);
+    const suidDumpable = (() => {
+      try {
+        return Number(fs.readFileSync("/proc/sys/fs/suid_dumpable", "utf8").trim());
+      } catch {
+        return 0;
+      }
+    })();
+    const expectChildDumpableZero = typeof process.geteuid === "function" && process.geteuid() !== 0 && suidDumpable === 0;
+    if (expectChildDumpableZero) {
+      assert.equal(
+        seRun.stdout.trim(),
+        "PROPRIETARY_SECRET_FORMULA_2026:arg_zero_disk:user_stdin_line:DUMP=0:GT=NONE"
+      );
+    } else {
+      assert.match(
+        seRun.stdout.trim(),
+        /^PROPRIETARY_SECRET_FORMULA_2026:arg_zero_disk:user_stdin_line:DUMP=[012]:GT=NONE$/
+      );
+    }
+
+    // LD_PRELOAD + unsetenv() killed before ctor on sealed ELF
+    const sePreload = spawnSync(sealedElf.elfPath, ["--stdin", "--", "x"], {
+      input: `${seLease}\n`,
+      encoding: "utf8",
+      env: { ...cleanEnv, LD_PRELOAD: preloadSo },
+    });
+    assert.equal(sePreload.status, 4);
+    assert.equal(sePreload.stderr.includes("[RT_PRELOAD_CTOR_EXECUTED]"), false);
+
+    // Tamper .text, .rodata, ciphertext, and trailer reserved on sealed ELF -> all rc=3
+    for (const [label, offset] of [
+      [".text", sealedElf.patchableTextFileOffset],
+      [".rodata", sealedElf.patchableRodataFileOffset],
+      ["ciphertext", seBytes.length - 140],
+      ["trailer_reserved", seBytes.length - 108],
+    ]) {
+      const mod = Buffer.from(seBytes);
+      mod[offset] ^= 0x01;
+      const p = path.join(tmpDir, `se_tamper_${label.replace(/\W+/g, "_")}`);
+      fs.writeFileSync(p, mod, { mode: 0o755 });
+      const tr = spawnSync(p, ["--stdin", "--", "x"], { input: `${seLease}\n`, encoding: "utf8", env: cleanEnv });
+      assert.equal(tr.status, 3, `Sealed ELF ${label} tamper must fail with exit 3 (got ${tr.status})`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

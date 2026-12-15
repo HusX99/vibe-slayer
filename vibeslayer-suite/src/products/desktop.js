@@ -96,7 +96,23 @@ async function spawnDesktopEnclave({ authority, bundlePath, appId }) {
     throw vsError("BAD_ENCLAVE_ENTRY", "Malformed encrypted enclave entry");
   }
 
-  const proc = spawn(ENCLAVE_BIN, [], { stdio: ["pipe", "pipe", "pipe"] });
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (
+      k.startsWith("LD_") ||
+      k.startsWith("DYLD_") ||
+      k === "GCONV_PATH" ||
+      k === "GLIBC_TUNABLES" ||
+      k === "LOCPATH" ||
+      k === "HOSTALIASES" ||
+      k === "NODE_OPTIONS"
+    ) {
+      continue;
+    }
+    cleanEnv[k] = v;
+  }
+
+  const proc = spawn(ENCLAVE_BIN, [], { stdio: ["pipe", "pipe", "pipe"], env: cleanEnv });
   const rl = readline.createInterface({ input: proc.stdout });
   const pending = [];
   let exited = false;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,48 @@ typedef int (*vs_mobile_unseal_fn)(
     size_t ciphertext_len,
     uint8_t *plain_out
 );
+
+static int read_raw_key_line(char *buf, size_t cap) {
+    if (!buf || cap < 65U) return -1;
+    size_t n = 0U;
+    int got_any = 0;
+    int saw_cr = 0;
+    for (;;) {
+        char ch = 0;
+        ssize_t r = read(STDIN_FILENO, &ch, 1U);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            vs_secure_zero(buf, cap);
+            return -1;
+        }
+        if (r == 0) break;
+        got_any = 1;
+        if (ch == '\0') {
+            vs_secure_zero(buf, cap);
+            return -1;
+        }
+        if (ch == '\n') break;
+        if (saw_cr) {
+            vs_secure_zero(buf, cap);
+            return -1;
+        }
+        if (ch == '\r') {
+            saw_cr = 1;
+            continue;
+        }
+        if (n >= 64U) {
+            vs_secure_zero(buf, cap);
+            return -1;
+        }
+        buf[n++] = ch;
+    }
+    if (!got_any) {
+        vs_secure_zero(buf, cap);
+        return -1;
+    }
+    buf[n] = '\0';
+    return 0;
+}
 
 static int read_stdin_field(char *buf, size_t cap) {
     if (!fgets(buf, (int)cap, stdin)) {
@@ -105,7 +148,7 @@ int main(int argc, char **argv) {
         in_nonce = in_asset + 512;
         in_tag = in_nonce + 128;
         in_ct = in_tag + 128;
-        if (read_stdin_field(in_key, 256) != 0 ||
+        if (read_raw_key_line(in_key, 256) != 0 ||
             read_stdin_field(in_pkg, 512) != 0 ||
             read_stdin_field(in_cert, 256) != 0 ||
             read_stdin_field(in_asset, 512) != 0 ||
