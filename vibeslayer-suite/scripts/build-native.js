@@ -133,7 +133,17 @@ function canClangLinkMsvcX64() {
     fs.writeFileSync(src, "int main(void){return 0;}\n");
     const r = spawnSync(
       "clang",
-      ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll", src, "-lkernel32", "-o", exe],
+      [
+        "--target=x86_64-pc-windows-msvc",
+        "-fms-runtime-lib=dll",
+        "-Xclang",
+        "-cfguard",
+        src,
+        "-Wl,/GUARD:CF",
+        "-lkernel32",
+        "-o",
+        exe,
+      ],
       { stdio: "ignore", timeout: 15000 }
     );
     _clangMsvcLinkable = r.status === 0 && fs.existsSync(exe);
@@ -168,7 +178,8 @@ function getWindowsCompilerConfig(opts = {}) {
       "-fms-runtime-lib=dll",
       "-D_CRT_SECURE_NO_WARNINGS",
       "-fstack-protector-strong",
-      "-mguard=cf",
+      "-Xclang",
+      "-cfguard",
       "-Wall",
       "-Wextra",
     ];
@@ -177,6 +188,7 @@ function getWindowsCompilerConfig(opts = {}) {
       "-Wl,/HIGHENTROPYVA",
       "-Wl,/NXCOMPAT",
       "-Wl,/GUARD:CF",
+      "-Wl,/INCLUDE:_tls_used",
     ];
     if (stripMetadata) {
       cflags.push("-fno-ident");
