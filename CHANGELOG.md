@@ -3,6 +3,17 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.3.0] - 2026-12-15
+
+### Added
+- Expanded `vibeslayer-suite/src/client/web-client.js` browser attestation from 6 bits (`0..63`) to **12 bits (`STEALTH_FLAG_MASK = 0xfff`, `0..4095`)** while keeping `VS_ATTEST_V1` wire compatibility:
+  - Added `CROSS_ENGINE_IDENTITY_LIE`, `UA_DATA_CONTRADICTION`, `MEDIA_GEOMETRY_CONTRADICTION`, `RUNTIME_INJECTION_LEAK`, `HARDWARE_SPEC_LIE`, and `WORKER_REALM_CONTRADICTION` (comparing Worker UA, platform, CPU cores, `deviceMemory`, language, timezone, `userAgentData.platform`, JS stack dialect, and `webdriver`).
+  - Added server-side RFC 8941 `Sec-CH-UA-Platform` parsing, `Sec-CH-UA` vs. `User-Agent` Chromium major version coherence (`SEC_CH_UA_VERSION_LIE`), word-bounded stealth/AI-crawler UA matching (`STEALTH_AUTOMATION_UA_RE`), `x-steel-browser-` header detection, and Android Desktop-Site / iPadOS Desktop-Mode / FreeBSD / unfolded foldable / `; wv` WebView 0-FP handling.
+  - Added `WeakMap`-keyed per-document static hardware probe caching so concurrent `createBrowserEphemeralSession()` and `unsealVspkClient()` calls execute WebGL, Audio, Worker, DOMRect, and OS font probes once per tab while always checking live `navigator.webdriver`, `Error.prepareStackTrace`, and fresh ticket-bound SHA-256 attestation digests.
+
+### Changed
+- Captured core JS/DOM intrinsics in `web-client.js`, switched `Error.stack` detection to linear-time 3-state matching (`MetaMask`/SES/`Error.stackTraceLimit = 0` safe), added Trusted Types Worker skip, WebGL `WEBGL_lose_context` cleanup, parallel `OfflineAudioContext` execution, early OS font loop exit, and Brave plain-HTTP LAN / Intel Mac NVIDIA / Android Shield Tegra 0-FP exemptions.
+
 ## [2.2.0] - 2026-12-14
 
 ### Added

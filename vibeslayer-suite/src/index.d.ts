@@ -9,6 +9,7 @@ import type {
   SuiteGrantClaims,
   SuiteProduct,
   SuiteStealthAttestation,
+  SuiteStealthFlags,
   SuiteStealthTelemetry,
   WeightDtype,
 } from "./client/types.js";
@@ -24,6 +25,7 @@ export type {
   SuiteGrantClaims,
   SuiteProduct,
   SuiteStealthAttestation,
+  SuiteStealthFlags,
   SuiteStealthTelemetry,
   WeightDtype,
 };
@@ -179,6 +181,8 @@ export declare function unpackVspk(opts: {
 export declare function createLeaseAuthority(policy: Readonly<SuitePolicy>): LeaseAuthority;
 
 export interface WebProductModule {
+  readonly STEALTH_FLAGS: Readonly<SuiteStealthFlags>;
+  readonly STEALTH_FLAG_MASK: number;
   packWebAsset(opts: {
     authority: LeaseAuthority;
     assetId: string;

@@ -32,7 +32,7 @@ async function main() {
 
   const kp = crypto.generateKeyPairSync("ed25519");
   const policy = defineSuitePolicy({
-    version: "2.2.0",
+    version: "2.3.0",
     enabled: true,
     masterKey: crypto.randomBytes(32),
     signingPrivateKeyPem: kp.privateKey.export({ type: "pkcs8", format: "pem" }),

@@ -1503,3 +1503,404 @@ test("15. Browser client modules avoid Node Buffer, authority bounds watermarkLe
   assert.equal(oddRes.status, 1);
   assert.match(oddRes.stderr, /BAD_HEX/);
 });
+
+test("16. v2.3.0 12-Bit Anti-Stealth Matrix: All 8 Stealth Browser Families, Lesser-Known Engines, Client Hints, Media/Hardware & Zero-FP Controls", async () => {
+  const vm = require("node:vm");
+  const fs = require("node:fs");
+  const webClient = require("../src/client/web-client.js");
+  const webProduct = require("../src/products/web.js");
+  const webClientSrc = fs.readFileSync(path.resolve(__dirname, "../src/client/web-client.js"), "utf8");
+
+  assert.equal(webClient.STEALTH_FLAG_MASK, 0xfff);
+  assert.equal(webProduct.STEALTH_FLAG_MASK, webClient.STEALTH_FLAG_MASK);
+  assert.deepEqual(webProduct.STEALTH_FLAGS, webClient.STEALTH_FLAGS);
+  assert.equal(webClient.STEALTH_FLAGS.ENGINE_IDENTITY_CONTRADICTION, 64);
+  assert.equal(webClient.STEALTH_FLAGS.UA_DATA_LIE, 128);
+  assert.equal(webClient.STEALTH_FLAGS.AUTOMATION_RUNTIME_ARTIFACT, 256);
+  assert.equal(webClient.STEALTH_FLAGS.MEDIA_GEOMETRY_LIE, 512);
+  assert.equal(webClient.STEALTH_FLAGS.WORKER_REALM_CONTRADICTION, 1024);
+  assert.equal(webClient.STEALTH_FLAGS.HARDWARE_SPEC_LIE, 2048);
+
+  // 1) All 6 new telemetry flags block in strict mode & reject forged low scores on server verify
+  for (const [key, bit] of [
+    ["engineIdentityContradiction", 64],
+    ["uaDataLie", 128],
+    ["automationRuntimeArtifact", 256],
+    ["mediaGeometryLie", 512],
+    ["workerRealmContradiction", 1024],
+    ["hardwareSpecLie", 2048],
+  ]) {
+    await assert.rejects(
+      () => webClient.collectStealthAttestation({ mode: "strict", ticket: "tk-s", publicKey: "pk-s", telemetry: { platform: "Linux x86_64", [key]: true } }),
+      /STEALTH_BROWSER_DENIED/,
+      `Strict mode MUST deny ${key}`
+    );
+    const badDigest = crypto.createHash("sha256").update(`VS_ATTEST_V1|tk-s|pk-s|1|${bit}|Linux x86_64`).digest("hex");
+    await assert.rejects(
+      () =>
+        webClient.verifyStealthAttestation({
+          mode: "strict",
+          headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36" },
+          attest: { s: 1, f: bit, p: "Linux x86_64", d: badDigest },
+          ticket: "tk-s",
+          publicKey: "pk-s",
+        }),
+      /STEALTH_ATTEST_INVALID/,
+      `Server verify MUST reject forged low score for flag bit ${bit}`
+    );
+  }
+
+  // Flag > STEALTH_FLAG_MASK (0xfff) MUST fail STEALTH_ATTEST_INVALID (with valid digest & score so only mask check rejects)
+  const outOfRangeDigest = crypto.createHash("sha256").update(`VS_ATTEST_V1|tk-s|pk-s|0|${0x1000}|Linux x86_64`).digest("hex");
+  await assert.rejects(
+    () =>
+      webClient.verifyStealthAttestation({
+        mode: "strict",
+        headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36" },
+        attest: { s: 0, f: 0x1000, p: "Linux x86_64", d: outOfRangeDigest },
+        ticket: "tk-s",
+        publicKey: "pk-s",
+      }),
+    /STEALTH_ATTEST_INVALID/
+  );
+
+  // 2) Server header verification catches lesser-known stealth browsers, AI crawlers, crawler headers & Chrome 115+ GREASE lies
+  const cleanAtt = await webClient.collectStealthAttestation({
+    mode: "strict",
+    ticket: "tk-16",
+    publicKey: "pk-16",
+    telemetry: { platform: "Linux x86_64" },
+  });
+  for (const ua of [
+    "Mozilla/5.0 Lightpanda/1.0",
+    "Patchright/1.49",
+    "Camoufox/135.0",
+    "CloakBrowser/146.0",
+    "Nodriver/0.38",
+    "Zendriver/0.6",
+    "DrissionPage/4.1",
+    "Botasaurus/4.0",
+    "Pydoll/1.2",
+    "Crawl4AI/0.6",
+    "Scrapling/0.3",
+    "curl-impersonate/0.6",
+    "rquest/5.1",
+  ]) {
+    await assert.rejects(
+      () => webClient.verifyStealthAttestation({ mode: "strict", headers: { "user-agent": ua }, attest: cleanAtt, ticket: "tk-16", publicKey: "pk-16" }),
+      /AUTOMATION_DENIED/,
+      `Server verify MUST deny stealth/crawler UA: ${ua}`
+    );
+  }
+  await assert.rejects(
+    () =>
+      webClient.verifyStealthAttestation({
+        mode: "strict",
+        headers: {
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36",
+          "x-browserbase-session": "sess-1",
+        },
+        attest: cleanAtt,
+        ticket: "tk-16",
+        publicKey: "pk-16",
+      }),
+    /AUTOMATION_DENIED/
+  );
+  await assert.rejects(
+    () =>
+      webClient.verifyStealthAttestation({
+        mode: "strict",
+        headers: {
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36",
+          "sec-ch-ua": '" Not A;Brand";v="99", "Chromium";v="149"',
+        },
+        attest: cleanAtt,
+        ticket: "tk-16",
+        publicKey: "pk-16",
+      }),
+    /STEALTH_BROWSER_DENIED/
+  );
+
+  // 2b) RFC 8941 quoted Sec-CH-UA-Platform, Android Desktop-Site, iPadOS Desktop-Mode, FreeBSD, EverQuest & generic x-steel-* stay 0-FP; UA vs Sec-CH-UA major mismatch & mixed-case header spoof denied
+  const macAtt = await webClient.collectStealthAttestation({ mode: "strict", ticket: "tk-mac", publicKey: "pk-mac", telemetry: { platform: "MacIntel" } });
+  assert.equal(
+    (await webClient.verifyStealthAttestation({
+      mode: "strict",
+      headers: {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        "sec-ch-ua": '"Chromium";v="149", "Google Chrome";v="149"',
+        "sec-ch-ua-platform": '"macOS"',
+      },
+      attest: macAtt, ticket: "tk-mac", publicKey: "pk-mac",
+    })).ok,
+    true,
+    'RFC 8941 quoted "macOS" MUST pass'
+  );
+  assert.equal(
+    (await webClient.verifyStealthAttestation({
+      mode: "strict",
+      headers: {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        "sec-ch-ua-platform": '"iOS"',
+      },
+      attest: macAtt, ticket: "tk-mac", publicKey: "pk-mac",
+    })).ok,
+    true,
+    "iPadOS Desktop-Mode (Macintosh UA + iOS Sec-CH-UA-Platform) MUST stay 0-FP"
+  );
+  assert.equal(
+    (await webClient.verifyStealthAttestation({
+      mode: "strict",
+      headers: {
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        "sec-ch-ua-platform": '"Android"',
+        "x-steel-tenant": "acme",
+      },
+      attest: cleanAtt, ticket: "tk-16", publicKey: "pk-16",
+    })).ok,
+    true,
+    "Android Desktop-Site & generic x-steel-* header MUST stay 0-FP"
+  );
+  const fbsdAtt = await webClient.collectStealthAttestation({ mode: "strict", ticket: "tk-fb", publicKey: "pk-fb", telemetry: { platform: "FreeBSD amd64" } });
+  assert.equal(
+    (await webClient.verifyStealthAttestation({
+      mode: "strict",
+      headers: { "user-agent": "Mozilla/5.0 (X11; FreeBSD amd64; rv:140.0) Gecko/20100101 Firefox/140.0" },
+      attest: fbsdAtt, ticket: "tk-fb", publicKey: "pk-fb",
+    })).ok,
+    true,
+    "FreeBSD Firefox MUST stay 0-FP"
+  );
+  assert.equal(
+    (await webClient.verifyStealthAttestation({
+      mode: "strict",
+      headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) EverQuest/2.1 Chrome/149.0.0.0 Safari/537.36" },
+      attest: cleanAtt, ticket: "tk-16", publicKey: "pk-16",
+    })).ok,
+    true,
+    "EverQuest UA MUST NOT match rquest/"
+  );
+  await assert.rejects(
+    () =>
+      webClient.verifyStealthAttestation({
+        mode: "strict",
+        headers: {
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36",
+          "sec-ch-ua": '"Chromium";v="128", "Google Chrome";v="128"',
+        },
+        attest: cleanAtt, ticket: "tk-16", publicKey: "pk-16",
+      }),
+    /STEALTH_BROWSER_DENIED/,
+    "UA Chrome/149 vs Sec-CH-UA Chromium v128 MUST be denied"
+  );
+  await assert.rejects(
+    () =>
+      webClient.verifyStealthAttestation({
+        mode: "strict",
+        headers: {
+          "User-Agent": "Patchright/1.49",
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/149.0.0.0 Safari/537.36",
+        },
+        attest: cleanAtt, ticket: "tk-16", publicKey: "pk-16",
+      }),
+    /AUTOMATION_DENIED/,
+    "Mixed-case duplicate User-Agent headers MUST be joined, never overwritten"
+  );
+
+  // 3) Live browser-side VM evaluation of collectStealthAttestation (caching, Worker, matchMedia, prepareStackTrace, MetaMask eval, zero-FP & adversarial)
+  const runSuiteBrowserVm = ({
+    ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    platform = "Linux x86_64",
+    hw = 8,
+    dm = 32,
+    maxTouchPoints = 0,
+    cssProps = { display: true, "-webkit-app-region": true },
+    uaData = { brands: [{ brand: "Google Chrome", version: "158" }, { brand: "Chromium", version: "158" }], platform: "Linux", mobile: false },
+    svgMissing = false,
+    extraWin = {},
+    glVendor = "Google Inc. (NVIDIA)",
+    glRenderer = "ANGLE (NVIDIA, Vulkan 1.3 (RTX 4070))",
+    availW = 1920,
+    screenW = 1920,
+    mmOverride = null,
+    workerReply = null,
+    canvasNoise = false,
+    isSecureContext = true,
+    fakeOwnBrave = false,
+    stackLimitZero = false,
+    wrapEval = false,
+    lockPrepareStackTrace = false,
+    oscpu = undefined,
+  } = {}) => {
+    const mod = { exports: {} };
+    let glCalls = 0;
+    const navProto = {};
+    Object.defineProperty(navProto, "webdriver", { get: () => false, configurable: true });
+    if (oscpu !== undefined) Object.defineProperty(navProto, "oscpu", { get: () => oscpu, configurable: true });
+    const navObj = Object.create(navProto);
+    navObj.userAgent = ua;
+    navObj.platform = platform;
+    navObj.hardwareConcurrency = hw;
+    if (dm !== undefined) navObj.deviceMemory = dm;
+    navObj.maxTouchPoints = maxTouchPoints;
+    navObj.language = "en-US";
+    if (uaData) navObj.userAgentData = uaData;
+    if (fakeOwnBrave) navObj.brave = { isBrave: () => true };
+
+    const VmWorker = class Worker {
+      postMessage() {
+        if (workerReply) setTimeout(() => { if (this.onmessage) this.onmessage({ data: workerReply }); }, 1);
+        else setTimeout(() => { if (this.onerror) this.onerror({}); }, 1);
+      }
+      terminate() {}
+    };
+    const VmURL = function URL(u) { return new globalThis.URL(u); };
+    VmURL.createObjectURL = () => "blob:vs-1";
+    VmURL.revokeObjectURL = () => {};
+    const ctx = vm.createContext({
+      module: mod,
+      exports: mod.exports,
+      crypto: globalThis.crypto,
+      TextEncoder,
+      TextDecoder,
+      Blob,
+      URL: VmURL,
+      Worker: VmWorker,
+      btoa: globalThis.btoa,
+      atob: globalThis.atob,
+      setTimeout,
+      clearTimeout,
+      console: { debug() {}, log() {} },
+      CSS: { supports: (p) => Boolean(cssProps[p]) },
+      navigator: navObj,
+      screen: { width: screenW, height: 1080, availWidth: availW, availHeight: 1040 },
+      innerWidth: 1280,
+      innerHeight: 720,
+      devicePixelRatio: 1,
+      isSecureContext,
+      matchMedia: (q) => {
+        if (mmOverride && Object.prototype.hasOwnProperty.call(mmOverride, q)) return { matches: Boolean(mmOverride[q]) };
+        return { matches: q === "(min-resolution: 0.1dppx)" };
+      },
+      getComputedStyle: () => ({ transform: "none", zoom: "1" }),
+      document: {
+        documentElement: { hasAttribute: () => false, appendChild() {} },
+        body: { appendChild() {} },
+        createElement(t) {
+          if (t === "canvas") {
+            return {
+              width: 32,
+              height: 32,
+              getContext(kind) {
+                if (kind === "2d") {
+                  const data = new Uint8ClampedArray(32 * 32 * 4);
+                  for (let i = 0; i < data.length; i += 4) {
+                    data[i] = 128 + (canvasNoise && i === 0 ? 1 : 0);
+                    data[i + 1] = 128; data[i + 2] = 128; data[i + 3] = 255;
+                  }
+                  return { fillRect() {}, getImageData: () => ({ data }) };
+                }
+                glCalls++;
+                return {
+                  DITHER: 1, COLOR_BUFFER_BIT: 1, RGBA: 1, UNSIGNED_BYTE: 1, MAX_TEXTURE_SIZE: 3379,
+                  disable() {}, clearColor() {}, clear() {},
+                  readPixels(_x, _y, _w, _h, _f, _t, buf) { for (let i = 0; i < buf.length; i += 4) { buf[i] = 128; buf[i + 1] = 128; buf[i + 2] = 128; buf[i + 3] = 255; } },
+                  getExtension: (n) => n === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: 37446, UNMASKED_VENDOR_WEBGL: 37445 } : { loseContext() {} },
+                  getParameter: (p) => p === 37446 ? glRenderer : p === 37445 ? glVendor : 32768,
+                  getSupportedExtensions: () => Array.from({ length: 34 }, (_, i) => i === 0 ? "KHR_parallel_shader_compile" : `E${i}`),
+                };
+              },
+            };
+          }
+          return { style: {}, remove() {}, getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 50 }), offsetWidth: 100 };
+        },
+        createElementNS: () => svgMissing ? { setAttribute() {} } : { setAttribute() {}, getTotalLength: () => 210.67 },
+      },
+      ...extraWin,
+    });
+    ctx.window = ctx;
+    if (stackLimitZero) vm.runInContext("Error.stackTraceLimit = 0;", ctx);
+    if (wrapEval) vm.runInContext("globalThis.eval = function wrappedEval(x) { return x; };", ctx);
+    if (lockPrepareStackTrace) vm.runInContext("Object.defineProperty(Error, 'prepareStackTrace', { get() { return undefined; }, configurable: true });", ctx);
+    vm.runInContext(webClientSrc, ctx);
+    return { api: mod.exports, getGlCalls: () => glCalls };
+  };
+
+  // Static hardware probe caching: concurrent calls run WebGL probe ONCE while producing distinct ticket-bound digests!
+  const cachedVm = runSuiteBrowserVm();
+  const [c1, c2] = await Promise.all([
+    cachedVm.api.collectStealthAttestation({ mode: "strict", ticket: "t-cache-1", publicKey: "p1" }),
+    cachedVm.api.collectStealthAttestation({ mode: "strict", ticket: "t-cache-2", publicKey: "p1" }),
+  ]);
+  assert.equal(c1.s, 0);
+  assert.equal(c2.s, 0);
+  assert.notEqual(c1.d, c2.d, "Cached static probe MUST still mint distinct ticket-bound digests");
+  assert.equal(cachedVm.getGlCalls(), 1, "Concurrent collectStealthAttestation calls MUST share one cached static WebGL probe");
+
+  // Zero-FP browser-VM controls: Snapdragon ARM64, MetaMask wrapped eval, stackTraceLimit=0, Brave plain-HTTP, Android Desktop-Site Worker, Electron/CEF, Intel Mac NVIDIA, Android Shield Tegra
+  for (const [label, opts] of [
+    ["Snapdragon X Elite Windows ARM64", {
+      ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+      platform: "Win32", uaData: { brands: [{ brand: "Chromium", version: "149" }], platform: "Windows", mobile: false },
+      glVendor: "Google Inc. (Qualcomm)", glRenderer: "ANGLE (Qualcomm, Adreno(TM) X1-85 GPU Direct3D11 vs_5_0 ps_5_0)",
+    }],
+    ["MetaMask/SES wrapped window.eval", { wrapEval: true }],
+    ["Error.stackTraceLimit = 0", { stackLimitZero: true }],
+    ["Legitimate Electron/CEF desktop app", { extraWin: { process: { versions: { electron: "33.0.0" } }, cefQuery: () => {} } }],
+    ["Brave plain-HTTP deterministic farble", { isSecureContext: false, canvasNoise: true }],
+    ["Intel Mac NVIDIA dGPU", {
+      ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+      platform: "MacIntel", uaData: { brands: [{ brand: "Chromium", version: "149" }], platform: "macOS", mobile: false },
+      glVendor: "Apple Inc.", glRenderer: "NVIDIA GeForce GT 750M OpenGL Engine",
+    }],
+    ["Android Shield Tegra", {
+      ua: "Mozilla/5.0 (Linux; Android 11; SHIELD Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+      platform: "Linux aarch64", uaData: { brands: [{ brand: "Chromium", version: "149" }], platform: "Android", mobile: false },
+      glVendor: "NVIDIA Corporation", glRenderer: "NVIDIA Tegra",
+    }],
+    ["Android Desktop-Site Worker", {
+      ua: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+      platform: "Linux x86_64", maxTouchPoints: 5,
+      uaData: { brands: [{ brand: "Chromium", version: "149" }], platform: "Linux", mobile: false },
+      workerReply: {
+        ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
+        pl: "Linux armv81", hw: 8, dm: 32, lg: "en-US", tz: "", up: "Android", es: 1, wd: false, wr: "",
+      },
+    }],
+  ]) {
+    const res = await runSuiteBrowserVm(opts).api.collectStealthAttestation({ mode: "strict", ticket: "t-ok", publicKey: "p-ok" });
+    assert.equal(res.s, 0, `${label} MUST stay 0-FP (got s=${res.s}, f=${res.f})`);
+  }
+
+  // Error.prepareStackTrace non-writable/getter bypass MUST throw AUTOMATION_DENIED
+  await assert.rejects(
+    () => runSuiteBrowserVm({ lockPrepareStackTrace: true }).api.collectStealthAttestation({ mode: "strict", ticket: "t1", publicKey: "p1" }),
+    /AUTOMATION_DENIED/,
+    "Locked Error.prepareStackTrace getter bypass MUST throw AUTOMATION_DENIED"
+  );
+
+  // Lightpanda, Patchright, iPhone spoof, Camoufox, Worker mismatch, spoofed navigator.brave, $wdc_, hex ChromeDriver, matchMedia lie, hardware spec lie all denied!
+  for (const [name, opts] of [
+    ["Lightpanda missing Blink+SVG", { cssProps: { display: true }, uaData: null, svgMissing: true }],
+    ["Patchright HeadlessChrome brand", { uaData: { brands: [{ brand: "HeadlessChrome", version: "149" }], platform: "Linux", mobile: false } }],
+    ["UA vs userAgentData Chromium major mismatch", { uaData: { brands: [{ brand: "Chromium", version: "128" }], platform: "Linux", mobile: false } }],
+    ["Chromium emulating iPhone", { ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148", uaData: { brands: [{ brand: "Chromium", version: "149" }], platform: "iOS", mobile: true } }],
+    ["Camoufox global + oscpu + media mismatch", { extraWin: { __camoufox: 1 }, oscpu: "Linux x86_64", mmOverride: { "(min-width: 1288px)": true } }],
+    ["Spoofed own navigator.brave with canvas noise", { fakeOwnBrave: true, canvasNoise: true }],
+    ["$wdc_ ChromeDriver artifact", { extraWin: { $wdc_abcdef123456: 1 } }],
+    ["Hex-patched ChromeDriver global", { extraWin: { $xyz_ABCDEFGHIJKLMNOPQR_Array: [] } }],
+    ["Worker deviceMemory/language contradiction", {
+      workerReply: {
+        ua: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        pl: "Linux x86_64", hw: 8, dm: 16, lg: "zh-CN", tz: "", up: "Linux", es: 1, wd: false, wr: "",
+      },
+    }],
+    ["Anti-detect bad deviceMemory + vendor lie", { dm: 6, glVendor: "Apple Inc.", glRenderer: "ANGLE (Direct3D11 SwiftShader)" }],
+  ]) {
+    await assert.rejects(
+      () => runSuiteBrowserVm(opts).api.collectStealthAttestation({ mode: "strict", ticket: "t1", publicKey: "p1" }),
+      /STEALTH_BROWSER_DENIED/,
+      `Browser collectStealthAttestation MUST deny ${name}`
+    );
+  }
+});

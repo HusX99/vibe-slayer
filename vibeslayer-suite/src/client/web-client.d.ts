@@ -6,6 +6,7 @@ import type {
   SuiteGrantClaims,
   SuiteProduct,
   SuiteStealthAttestation,
+  SuiteStealthFlags,
   SuiteStealthTelemetry,
 } from "./types.js";
 
@@ -17,8 +18,12 @@ export type {
   SuiteGrantClaims,
   SuiteProduct,
   SuiteStealthAttestation,
+  SuiteStealthFlags,
   SuiteStealthTelemetry,
 };
+
+export declare const STEALTH_FLAGS: Readonly<SuiteStealthFlags>;
+export declare const STEALTH_FLAG_MASK: number;
 
 export declare function parseAntiStealthMode(mode?: string): SuiteAntiStealthMode;
 export declare function collectStealthAttestation(opts?: {

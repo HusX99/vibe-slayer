@@ -3,6 +3,8 @@
 const { webcrypto } = require("node:crypto");
 const { SERVER_ONLY_GRANT_SEEDS, packVspk, parseVspkHeader, vsError } = require("../core/authority.js");
 const {
+  STEALTH_FLAGS,
+  STEALTH_FLAG_MASK,
   verifyGrantEd25519Client,
   collectStealthAttestation,
   verifyStealthAttestation,
@@ -217,6 +219,8 @@ async function unsealWebAssetWithSession({
 }
 
 module.exports = {
+  STEALTH_FLAGS,
+  STEALTH_FLAG_MASK,
   packWebAsset,
   createBrowserEphemeralSession,
   deriveNonExtractableContentKey,
