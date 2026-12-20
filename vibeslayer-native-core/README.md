@@ -1,4 +1,4 @@
-# `vibeslayer-native-core` (`v2.6.0`)
+# `vibeslayer-native-core` (`v2.7.0`)
 
 [Back to README](../README.md) | [Native Binaries & SDKs](../docs/native-binaries-and-sdks.md) | [Security Policy](../SECURITY.md)
 
@@ -13,7 +13,7 @@ The native core pairs the standalone **Rust CLI** (`vibe-slayer`) with compatibl
 
 | SDK | Path | Supported `VSPK3 v2` operations | Crypto backend |
 | :--- | :--- | :--- | :--- |
-| **Rust** | `crates/vs-vault`, `rust_core/` | Seal, unseal, inspect, random access (`AES-256-GCM` & `ChaCha20-Poly1305`) | `ring` (BoringSSL) |
+| **Rust** | `crates/vs-vault`, `crates/vs-cli` | Seal, unseal, inspect, random access (`AES-256-GCM` & `ChaCha20-Poly1305`) | `ring` (BoringSSL) |
 | **C ABI (`vs-ffi`)** | `crates/vs-ffi`, `sdk_c/vibeslayer.h` | Seal & unseal (`AES-256-GCM` & `ChaCha20-Poly1305`) + legacy `VSPK2`/`VSPK3 v1` | Single Rust `vs-vault` + `ring` core |
 | **Go (`cgo`)** | `sdk_go/vibeslayer.go` | Streaming seal & unseal (`AES-256-GCM`) + legacy `VSPK2`/`VSPK3 v1` | Single Rust `vs-ffi` + `ring` core |
 

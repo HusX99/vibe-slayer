@@ -14,7 +14,7 @@
 
 services:
   vibe-slayer:
-    image: ghcr.io/husx99/vibe-slayer:${VIBESLAYER_VERSION:-v2.6.0}
+    image: ghcr.io/husx99/vibe-slayer:${VIBESLAYER_VERSION:-v2.7.0}
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -36,7 +36,7 @@ services:
     restart: unless-stopped
 
   veilbreak:
-    image: ghcr.io/husx99/veilbreak:${VEILBREAK_VERSION:-v2.5.0}
+    image: ghcr.io/husx99/veilbreak:${VEILBREAK_VERSION:-v2.5.1}
     read_only: true
     security_opt:
       - no-new-privileges:true

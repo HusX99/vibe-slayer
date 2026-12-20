@@ -158,9 +158,13 @@ impl VeilBreakVerifier {
 }
 
 #[cfg(any(feature = "web", feature = "3d"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VeilBreakVerified;
+
+#[cfg(any(feature = "web", feature = "3d"))]
 pub(crate) async fn veilbreak_handoff_middleware(
     axum::extract::State(verifier): axum::extract::State<Arc<VeilBreakVerifier>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -190,6 +194,7 @@ pub(crate) async fn veilbreak_handoff_middleware(
     ) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
+    req.extensions_mut().insert(VeilBreakVerified);
     let mut resp = next.run(req).await;
     // Prevent shared/CDN caches from reusing VeilBreak-gated responses without re-verifying X-VeilBreak-Verified.
     let hdrs = resp.headers_mut();

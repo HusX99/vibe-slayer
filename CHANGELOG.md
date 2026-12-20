@@ -3,6 +3,20 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.7.0] - 2026-12-20
+
+### Changed
+- **Unified Workspace Layout (`crates/vs-cli`):** Relocated `vibeslayer-native-core/rust_core` to `crates/vs-cli` while preserving `package.name = "vibeslayer-core"`, `[lib] name = "vibeslayer_core"`, `[[bin]] name = "vibe-slayer"`, and `cargo-binstall` metadata for 100% backward compatibility. Updated `Cargo.toml`, `Dockerfile`, `vibeslayer-native-core/Makefile` (including nested `crates/*/src/*/*.rs` rebuild tracking), `.gitleaks.toml` (retaining historical paths alongside `crates/vs-cli/src/lib.rs`), and `.coderabbit.yaml`.
+- **Modular Sealed Web Runtime (`crates/vs-server/src/web/`):** Decomposed the 2,020-line monolithic `crates/vs-server/src/web.rs` into focused `#![forbid(unsafe_code)]` modules (`mod.rs`, `handlers.rs`, `loader.rs`, `tests.rs`) with unchanged public exports, security headers, and `.vsweb v2` session semantics.
+- **Modular Auto-Protect Suite (`vibeslayer-suite/src/auto/`):** Decomposed the 3,169-line `vibeslayer-suite/src/auto.js` into focused zero-dependency modules (`vspk3.js`, `registry.js`, `scanner.js`, `runtime.js`, `verify.js`, `protect.js`, `demo.js`) behind a 47-line `auto.js` facade preserving all public exports and `.d.ts` contracts.
+- **Single-Provider GitHub Actions CI Consolidation:** Removed redundant `.circleci/config.yml` and updated `scripts/ci-contracts.test.js`, `.coderabbit.yaml`, `.dockerignore`, and `renovate.json`, keeping all GitHub Actions CI, security, cross-platform (`ubuntu-latest`, `windows-2025`, `macos-15`), ASan/UBSan, WASM, and multi-channel release workflows intact.
+- **Docker Compose Default Versions:** Updated `docker-compose.yml` defaults to `VIBESLAYER_VERSION:-v2.7.0` and `VEILBREAK_VERSION:-v2.5.1`.
+
+### Fixed
+- **Reverse-Proxied VeilBreak Lease `Origin` Handling & Async Guard Lock (`crates/vs-server/src/web/`):** Added verified `VeilBreakVerified` request marker and trusted-proxy `X-Forwarded-Host` support so `POST /__vibeslayer/lease` behind VeilBreak (`docker-compose.yml`) accepts browser-enforced `Sec-Fetch-Site: same-origin` requests while rejecting `cross-site`, `same-site` sibling origins, `Origin: null`, and HTTP downgrades; migrated `WebServerState::guard_state` to `tokio::sync::Mutex`.
+- **Sealed Web Loader Script Fidelity (`crates/vs-server/src/web/loader.rs`):** Preserved classic script execution order (`async = false` when absent), kept non-executable `<script type="application/json|ld+json|importmap">` data blocks inline, scanned dynamic `import()` inside template literal `${...}` expressions in strict `O(N)` time, and retained single-use bearer tokens on transient `500` responses.
+- **Auto-Protect Vault & Manifest Fail-Closed Hardening (`vibeslayer-suite/src/auto/`):** Refused to overwrite corrupt existing `keys.json` vaults (`INVALID_VAULT_FILE`), ensured `.gitignore` entries always start on a fresh newline, and hardened `verifyTarget` directory checks to reject tampered `copy-public` manifest entries against vault records and SHA-256 digests.
+
 ## [2.6.0] - 2026-12-20
 
 ### Added

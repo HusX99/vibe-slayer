@@ -10,7 +10,7 @@ else
   CET_CFLAGS :=
 endif
 
-RUST_SRCS := $(wildcard $(REPO_ROOT)/Cargo.toml $(REPO_ROOT)/Cargo.lock $(REPO_ROOT)/crates/*/Cargo.toml $(REPO_ROOT)/crates/*/build.rs $(REPO_ROOT)/crates/*/src/*.rs $(ROOT_DIR)/rust_core/Cargo.toml $(ROOT_DIR)/rust_core/src/*.rs)
+RUST_SRCS := $(wildcard $(REPO_ROOT)/Cargo.toml $(REPO_ROOT)/Cargo.lock $(REPO_ROOT)/crates/*/Cargo.toml $(REPO_ROOT)/crates/*/build.rs $(REPO_ROOT)/crates/*/src/*.rs $(REPO_ROOT)/crates/*/src/*/*.rs)
 
 .PHONY: all windows cross test bench clean
 

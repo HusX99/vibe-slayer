@@ -40,6 +40,7 @@ regexes = [
 description = "Static PEM header detection signature in Vibe-Slayer built-in secret scanner"
 condition = "AND"
 paths = [
+    '''^crates/vs-cli/src/lib\.rs$''',
     '''^vibeslayer-native-core/rust_core/src/lib\.rs$''',
 ]
 regexTarget = "match"

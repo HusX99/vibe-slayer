@@ -3,7 +3,6 @@
 /target/
 crates/vs-web-wasm/target/
 vibeslayer-native-core/bin/
-vibeslayer-native-core/rust_core/target/
 *.vstmp
 vibeslayer-suite/dist_bin/
 node_modules/

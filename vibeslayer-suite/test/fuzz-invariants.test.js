@@ -179,14 +179,14 @@ test("3. Deterministic fuzzing of VSPK/spatial3d & zero false accusation on unwa
   assert.equal(traceNoisy.leakerRecord, null);
 });
 
-test("4. Auto unseal containment rejects symlink/traversal & web.rs loader.js import scanner is syntax-aware and ReDoS-free", () => {
-  // Extract scanRelativeImportSpans from crates/vs-server/src/web.rs and verify O(N) runtime + syntax safety
-  const webRsPath = path.resolve(__dirname, "../../crates/vs-server/src/web.rs");
-  if (fs.existsSync(webRsPath)) {
-    const src = fs.readFileSync(webRsPath, "utf8");
+test("4. Auto unseal containment rejects symlink/traversal & web/loader.rs loader.js import scanner is syntax-aware and ReDoS-free", () => {
+  // Extract scanRelativeImportSpans from crates/vs-server/src/web/loader.rs and verify O(N) runtime + syntax safety
+  const loaderRsPath = path.resolve(__dirname, "../../crates/vs-server/src/web/loader.rs");
+  if (fs.existsSync(loaderRsPath)) {
+    const src = fs.readFileSync(loaderRsPath, "utf8");
     const startIdx = src.indexOf("const scanRelativeImportSpans = (code) => {");
     const endIdx = src.indexOf("const rewriteRelativeImports = async", startIdx);
-    assert.ok(startIdx > 0 && endIdx > startIdx, "Expected scanRelativeImportSpans in crates/vs-server/src/web.rs");
+    assert.ok(startIdx > 0 && endIdx > startIdx, "Expected scanRelativeImportSpans in crates/vs-server/src/web/loader.rs");
     const fnSrc = src.slice(startIdx, endIdx).trim();
     const scanRelativeImportSpans = new Function(`${fnSrc}\nreturn scanRelativeImportSpans;`)();
 
@@ -214,10 +214,55 @@ test("4. Auto unseal containment rejects symlink/traversal & web.rs loader.js im
     // Strings, template literals, comments, and property accesses MUST NEVER be rewritten
     const nonImports = [
       'export const label = "from \'./theme.js\'";',
-      "const msg = `import './fake.js'; export * from './fake2.js'`;",
+      "const msg = `import './fake.js'; export * from './fake2.js'; \\${import('./escaped.js')}`;",
       "// import './commented.js'\n/* export { a } from './block.js' */\nobj.import('./method.js');",
     ].join("\n");
     assert.deepEqual(scanRelativeImportSpans(nonImports), []);
+
+    // Dynamic imports inside template literal `${...}` expressions (including nested templates, object literals, regexes & division) MUST be handled cleanly
+    const tmplWithImports = [
+      "const a = `prefix ${(await import('./tpl-dep.js')).x} suffix`;",
+      "const b = `${({ k: (await import('./obj-dep.js')).v }).k} ${`inner ${(await import('./nested-dep.js')).z} import './fake-inner.js'`}`;",
+      'const label = `${/[{]/.test("x")} import("./fake-after-regex.js")`;',
+      'const reBt = /[`]/g; const ratio = (a / b) / 2;',
+      'const of = 4; const ofDiv = of / 2; import "./after-of-div.js";',
+      'for (const ch of /[`]/.source) {} import "./after-for-of-regex.js";',
+      'for (let of = 0; of / 2 < 1; of++) {} import "./after-for-of-ident.js";',
+      'label: {} /[`]/.test("x"); import "./after-labeled-block.js";',
+      'switch (k) { case 1: {} /[`]/.test("x"); break; default: {} /[`]/.test("y"); } import "./after-case-block.js";',
+      'const objDiv = {} / 2; const ternDiv = ok ? 1 : {} / 2; const propDiv = { k: {} / 2 }; import "./after-obj-div.js";',
+      'const ternPropDiv = ok ? { k: 1 } : {} / 2; import "./after-tern-prop-div.js";',
+      'const ternDecDiv = ok?.5:{} / 2; const optChain = obj?.field / 2; import "./after-tern-dec-div.js";',
+      'const tmplObjDiv = `${{} / 2 + (await import("./tmpl-obj-div.js")).x}`;',
+      'if (ok) { run(); } /[`]/.test("x"); import "./after-block-regex.js";',
+      'const divExpr = `${ratio / 2 + (await import("./div-dep.js")).n}`;',
+      'import "./real.js";',
+    ].join("\n");
+    assert.deepEqual(
+      scanRelativeImportSpans(tmplWithImports).map((s) => s.spec),
+      [
+        "./tpl-dep.js",
+        "./obj-dep.js",
+        "./nested-dep.js",
+        "./after-of-div.js",
+        "./after-for-of-regex.js",
+        "./after-for-of-ident.js",
+        "./after-labeled-block.js",
+        "./after-case-block.js",
+        "./after-obj-div.js",
+        "./after-tern-prop-div.js",
+        "./after-tern-dec-div.js",
+        "./tmpl-obj-div.js",
+        "./after-block-regex.js",
+        "./div-dep.js",
+        "./real.js",
+      ]
+    );
+
+    // Ensure loader preserves classic script order (async = false) and keeps non-JS data script blocks intact
+    assert.match(src, /if \(!oldScript\.hasAttribute\('async'\)\)\s*\{\s*nextScript\.async = false;/);
+    assert.match(src, /if \(!isExecutableScript\(bodyScript\)\) continue;/);
+    assert.match(src, /if \(!isExecutableScript\(headScript\)\)\s*\{\s*document\.head\.appendChild\(headScript\.cloneNode\(true\)\);/);
   }
 
   // Verify autoProtect.unsealTarget rejects path-traversal AND dangling symlink manifest entries

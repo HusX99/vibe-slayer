@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -842,6 +843,85 @@ test("auto: file vault helpers prefer native vibe-slayer binary and stay wire-co
       fs.readFileSync(snapOut)
     );
     assert.deepEqual(recoveredSnap, snapshotBytes);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auto: vault corruption fails closed, gitignore keeps newline separation, and copy-public manifest tamper is rejected", async () => {
+  const auto = require("../src/auto.js");
+  const tmp = makeTempDir("vs-auto-reg-verify-");
+  try {
+    // 1. Corrupt existing keys.json MUST throw INVALID_VAULT_FILE and preserve existing bytes untouched
+    const corruptKeys = path.join(tmp, "corrupt-keys.json");
+    const sentinelVault = "{corrupt-do-not-overwrite";
+    fs.writeFileSync(corruptKeys, sentinelVault, "utf8");
+    const sampleFile = path.join(tmp, "secret.js");
+    fs.writeFileSync(sampleFile, "export const secret = 42;\n", "utf8");
+    await assert.rejects(
+      () => auto.protectTarget(sampleFile, { outPath: path.join(tmp, "secret.js.vspk3"), keysFile: corruptKeys }),
+      /INVALID_VAULT_FILE/
+    );
+    assert.equal(fs.readFileSync(corruptKeys, "utf8"), sentinelVault);
+
+    // 2. Existing .gitignore with header and NO trailing newline must not glue new entries onto the last line
+    const projDir = path.join(tmp, "proj");
+    fs.mkdirSync(path.join(projDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, ".gitignore"),
+      "# Vibe-Slayer automatic key & registry protection\n.vibeslayer/",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(projDir, "README.md"), "# Public Readme\n", "utf8");
+    fs.writeFileSync(path.join(projDir, "src", "app.js"), "export const token = 'top-secret';\n", "utf8");
+
+    const outDir = path.join(tmp, "proj-protected");
+    const prot = await auto.protectTarget(projDir, { outPath: outDir });
+    assert.equal(prot.ok, true);
+    const gitignoreLines = fs.readFileSync(path.join(projDir, ".gitignore"), "utf8").split("\n");
+    assert.ok(gitignoreLines.includes(".vibeslayer/"));
+    assert.ok(gitignoreLines.includes("*.vibeslayer.keys.json"));
+    assert.ok(gitignoreLines.includes(".env"));
+
+    // 3a. Flipping a sealed artifact to copy-public in vibeslayer.manifest.json MUST fail verifyTarget
+    const manifestPath = path.join(outDir, "vibeslayer.manifest.json");
+    const origManifest = fs.readFileSync(manifestPath, "utf8");
+    const tampered1 = JSON.parse(origManifest);
+    const sealedRec = tampered1.files.find((f) => f.outRelPath === "src/app.js.vspk3");
+    assert.ok(sealedRec);
+    sealedRec.engine = "copy-public";
+    fs.writeFileSync(manifestPath, JSON.stringify(tampered1, null, 2));
+    const rep1 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(rep1.ok, false);
+    assert.equal(
+      rep1.files.find((f) => f.relPath === "src/app.js.vspk3")?.error,
+      "COPY_PUBLIC_VAULT_CONFLICT"
+    );
+
+    // 3b. Replacing the sealed file bytes AND rewriting its manifest outputSha256 STILL fails via vault.byPath
+    const sealedPath = path.join(outDir, "src/app.js.vspk3");
+    const origSealedBytes = fs.readFileSync(sealedPath);
+    const spoofBytes = Buffer.from("spoofed plaintext");
+    fs.writeFileSync(sealedPath, spoofBytes);
+    sealedRec.outputSha256 = crypto.createHash("sha256").update(spoofBytes).digest("hex");
+    fs.writeFileSync(manifestPath, JSON.stringify(tampered1, null, 2));
+    const rep2 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(rep2.ok, false);
+    assert.equal(
+      rep2.files.find((f) => f.relPath === "src/app.js.vspk3")?.error,
+      "COPY_PUBLIC_VAULT_CONFLICT"
+    );
+
+    // Restore sealed file & manifest, then mutate a legitimate copy-public file -> MUST fail integrity check
+    fs.writeFileSync(sealedPath, origSealedBytes);
+    fs.writeFileSync(manifestPath, origManifest);
+    fs.writeFileSync(path.join(outDir, "README.md"), "# Tampered Readme\n", "utf8");
+    const rep3 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(rep3.ok, false);
+    assert.equal(
+      rep3.files.find((f) => f.relPath === "README.md")?.error,
+      "COPY_PUBLIC_INTEGRITY_MISMATCH"
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

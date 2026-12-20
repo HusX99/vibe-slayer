@@ -56,7 +56,8 @@ How `VSPK3 v2` works in plain terms:
 | `vs-server` | `crates/vs-server` | Async Tokio/Axum `.vsweb` web server and multi-SKU 3D streaming server |
 | `vs-nl` | `crates/vs-nl` | Offline plain-English translator (`explain` / `ask`) |
 | `vs-web-wasm` | [`crates/vs-web-wasm`](../crates/vs-web-wasm/README.md) | Independent browser WebAssembly (`wasm32-unknown-unknown`) in-WASM AES-256-GCM key vault |
-| `vibeslayer-native-core` | [`vibeslayer-native-core/`](../vibeslayer-native-core/README.md) | `vibe-slayer` CLI binary plus Go and C99 `VSPK3` SDKs |
+| `vibeslayer-core` | `crates/vs-cli` | Standalone `vibe-slayer` CLI binary and Rust library facade |
+| `vibeslayer-native-core` | [`vibeslayer-native-core/`](../vibeslayer-native-core/README.md) | Makefile wrapper, Go and C99 `VSPK3` SDKs, and polyglot interop tests |
 | `vibeslayer-suite` | [`vibeslayer-suite/`](../vibeslayer-suite/README.md) | Zero-dependency Node.js toolkit for Web, WASM, 3D, Native Linux, Desktop, Mobile, and 64 KiB random-access `.vsra` AI weights |
 | `vibeslayer-policy-kit` | [`vibeslayer-policy-kit/`](../vibeslayer-policy-kit/README.md) | Zero-dependency Node.js policy gateway (`server-only`, `public-preview`, `client-sealed`) |
 | `skills/vibe-slayer` | [`skills/vibe-slayer/SKILL.md`](../skills/vibe-slayer/SKILL.md) | Coding-agent skill for choosing and verifying the VibeSlayer stack |

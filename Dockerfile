@@ -12,7 +12,6 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates ./crates
-COPY vibeslayer-native-core/rust_core ./vibeslayer-native-core/rust_core
 
 RUN set -eux; \
     ARCH="${TARGETARCH:-$(uname -m)}"; \
@@ -29,7 +28,7 @@ RUN set -eux; \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-ARG VERSION="2.6.0"
+ARG VERSION="2.7.0"
 ARG REVISION=""
 ARG CREATED=""
 

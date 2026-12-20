@@ -275,16 +275,55 @@ test("security.yml runs single-pass Trivy SARIF HIGH,CRITICAL gate, Gitleaks his
   assert.match(supply, /vibeslayer-native-core\/sdk_go\/go\.mod/);
 });
 
-test("CircleCI config preserves 5-distro smoke matrix, SHA-256 nFPM verification, and thin-LTO caching", () => {
-  const cci = read(".circleci/config.yml");
-  for (const image of ["rust:1-alpine3.22", "rust:1-slim-bookworm", "debian:13-slim", "ubuntu:24.04", "fedora:42", "rockylinux:9", "alpine:3.21"]) {
-    assert.ok(cci.includes(image), `CircleCI must include ${image}`);
+test("Repository enforces single-provider GitHub Actions CI, crates/vs-cli layout, and modular web/auto decomposition", () => {
+  assert.equal(
+    fs.existsSync(path.join(ROOT, ".circleci", "config.yml")),
+    false,
+    ".circleci/config.yml must be absent (single-provider GitHub Actions CI)"
+  );
+  assert.equal(fs.existsSync(path.join(ROOT, ".circleci")), false, ".circleci directory must be removed");
+
+  assert.equal(
+    fs.existsSync(path.join(ROOT, "crates", "vs-cli", "Cargo.toml")),
+    true,
+    "crates/vs-cli/Cargo.toml must exist"
+  );
+  assert.equal(
+    fs.existsSync(path.join(ROOT, "vibeslayer-native-core", "rust_core")),
+    false,
+    "Legacy vibeslayer-native-core/rust_core path must be absent"
+  );
+
+  const cliCargo = read("crates/vs-cli/Cargo.toml");
+  assert.match(cliCargo, /^name = "vibeslayer-core"$/m, "crates/vs-cli/Cargo.toml must preserve package.name = vibeslayer-core");
+  assert.match(cliCargo, /^name = "vibeslayer_core"$/m, "crates/vs-cli/Cargo.toml must preserve lib name vibeslayer_core");
+  assert.match(cliCargo, /^name = "vibe-slayer"$/m, "crates/vs-cli/Cargo.toml must preserve bin name vibe-slayer");
+
+  assert.equal(
+    fs.existsSync(path.join(ROOT, "crates", "vs-server", "src", "web.rs")),
+    false,
+    "Monolithic crates/vs-server/src/web.rs must be replaced by crates/vs-server/src/web/"
+  );
+  for (const modFile of ["mod.rs", "handlers.rs", "loader.rs", "tests.rs"]) {
+    assert.equal(
+      fs.existsSync(path.join(ROOT, "crates", "vs-server", "src", "web", modFile)),
+      true,
+      `Missing modular web server file crates/vs-server/src/web/${modFile}`
+    );
   }
-  assert.match(cci, /CARGO_PROFILE_RELEASE_LTO:\s*thin/);
-  assert.match(cci, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*"16"/);
-  assert.match(cci, /sha256sum -c -/);
-  assert.match(cci, /static\(ally\|-pie\)\? linked/);
-  assert.doesNotMatch(cci, /\b(?:python3(?:\b|$)|pip3?\s+install|pytest\b)\b/i);
+
+  assert.equal(fs.existsSync(path.join(ROOT, "vibeslayer-suite", "src", "auto.js")), true, "vibeslayer-suite/src/auto.js facade must exist");
+  for (const autoFile of ["vspk3.js", "registry.js", "scanner.js", "runtime.js", "verify.js", "protect.js", "demo.js"]) {
+    assert.equal(
+      fs.existsSync(path.join(ROOT, "vibeslayer-suite", "src", "auto", autoFile)),
+      true,
+      `Missing modular auto-protect file vibeslayer-suite/src/auto/${autoFile}`
+    );
+  }
+
+  const mk = read("vibeslayer-native-core/Makefile");
+  assert.ok(mk.includes("$(REPO_ROOT)/crates/*/src/*/*.rs"), "Makefile RUST_SRCS must track nested crates/*/src/*/*.rs sources");
+  assert.doesNotMatch(mk, /\brust_core\b/, "Makefile must not reference legacy rust_core path");
 });
 
 test("Makefile builds CLI + vs-ffi in a single pass with portable Make syntax and C99 hardening", () => {
@@ -325,6 +364,10 @@ test("Workspace manifests, Dockerfiles, flake.nix, JS SDKs, and CHANGELOG stay i
   assert.ok(read("Dockerfile").includes(`ARG VERSION="${ver}"`), "Dockerfile version drift");
   assert.ok(read("packaging/Dockerfile.oci").includes(`ARG VERSION="${ver}"`), "packaging/Dockerfile.oci version drift");
   assert.ok(read("flake.nix").includes(`version = "${ver}";`), "flake.nix version drift");
+  assert.ok(read("docker-compose.yml").includes(`VIBESLAYER_VERSION:-v${ver}`), "docker-compose.yml version drift");
+  assert.ok(read("vibeslayer-policy-kit/src/index.js").includes(`VERSION: "${ver}"`), "vibeslayer-policy-kit/src/index.js version drift");
+  assert.ok(read("vibeslayer-suite/src/core/authority.js").includes(`VERSION: "${ver}"`), "vibeslayer-suite/src/core/authority.js version drift");
+  assert.ok(read("SECURITY.md").includes(`v${ver}`), "SECURITY.md version drift");
   assert.ok(read("CHANGELOG.md").includes(`## [${ver}] - `), "CHANGELOG.md missing version section");
 });
 

@@ -72,7 +72,7 @@
       "groupSlug": "github-actions"
     },
     {
-      "description": "Group Docker base images across Dockerfiles, GitHub Actions, and CircleCI",
+      "description": "Group Docker base images across Dockerfiles and GitHub Actions",
       "matchDatasources": [
         "docker"
       ],
@@ -80,7 +80,6 @@
         "debian",
         "alpine",
         "fedora",
-        "rockylinux",
         "ubuntu",
         "gcr.io/distroless/static-debian12"
       ],
