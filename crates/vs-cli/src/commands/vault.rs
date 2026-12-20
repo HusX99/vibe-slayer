@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use vibeslayer_core::{pack_vspk2, unseal_vspk2};
-use vs_crypto::{sha256, AeadAlg, SecretKey32};
+use vs_crypto::{sha256, AeadAlg, SecretKey32, Sha256Stream};
 use vs_vault::{
     seal_vspk3_v1, seal_vspk3_v2_stream, unseal_vspk3_v1, unseal_vspk3_v2_stream,
     verify_vspk3_v1_header_commitment, verify_vspk3_v2_header_commitment, Vspk3V2RandomAccess,
@@ -175,6 +175,37 @@ fn cipher_display(alg: AeadAlg) -> &'static str {
     }
 }
 
+struct Sha256Reader<R> {
+    inner: R,
+    hasher: Sha256Stream,
+    bytes: u64,
+}
+
+impl<R: Read> Sha256Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256Stream::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> ([u8; 32], u64) {
+        (self.hasher.finish(), self.bytes)
+    }
+}
+
+impl<R: Read> Read for Sha256Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes = self.bytes.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vault_seal_cmd(
     in_path: &Path,
@@ -192,6 +223,7 @@ fn vault_seal_cmd(
         let pb = ui.progress_bytes("Seal", in_size, false);
         let plain =
             read_bounded_file_with_progress(in_path, MAX_V1_FALLBACK_BYTES, Some(pb.counter()))?;
+        let plain_sha256 = hex::encode(sha256(&plain));
         let sealed =
             seal_vspk3_v1(key, domain, asset_id, context, &plain).map_err(|e| e.to_string())?;
         write_atomic_0600(out_path, &sealed)?;
@@ -201,6 +233,7 @@ fn vault_seal_cmd(
                 "ok": true,
                 "format": "vspk3-v1",
                 "inputBytes": plain.len(),
+                "plainSha256": plain_sha256,
                 "outputBytes": sealed.len(),
                 "sha256": hex::encode(sha256(&sealed)),
             }),
@@ -212,9 +245,13 @@ fn vault_seal_cmd(
     let (tmp_guard, output) = create_unique_sibling_temp(out_path)?;
     let mut writer = BufWriter::new(output);
     let pb = ui.progress_bytes("Seal", actual_size, false);
-    let reader = BufReader::new(ProgressReader::new(input, pb.counter()));
-    let written = seal_vspk3_v2_stream(key, alg, domain, asset_id, context, reader, &mut writer)
-        .map_err(|e| e.to_string())?;
+    let mut sha_reader = Sha256Reader::new(ProgressReader::new(input, pb.counter()));
+    let written = {
+        let reader = BufReader::new(&mut sha_reader);
+        seal_vspk3_v2_stream(key, alg, domain, asset_id, context, reader, &mut writer)
+            .map_err(|e| e.to_string())?
+    };
+    let (plain_digest, plain_bytes) = sha_reader.finish();
     writer.flush().map_err(|e| format!("flush failed: {e}"))?;
     let inner = writer
         .into_inner()
@@ -229,6 +266,8 @@ fn vault_seal_cmd(
             "format": "vspk3-v2-stream",
             "cipher": format!("{alg:?}"),
             "chunkSize": VSPK3_V2_CHUNK_PLAIN,
+            "inputBytes": plain_bytes,
+            "plainSha256": hex::encode(plain_digest),
             "outputBytes": written,
         }),
         elapsed,

@@ -396,3 +396,106 @@ test("4. Fuzzing GLB preview parser + cyclic redactResult + fail-closed CORS", a
   assert.equal(json2.data.internalSecret, undefined);
   assert.equal(json2.data.nested.internalSecret, undefined);
 });
+
+test("5. Deterministic fuzzing of client-sealed ECDH, base64url canonicality, AAD escaping & zero leaseKey leakage", async () => {
+  const secret = crypto.randomBytes(32);
+  const policy = kit.definePolicy({
+    enabled: true,
+    signingSecret: secret,
+    actions: {
+      "vault.item": {
+        mode: "client-sealed",
+        allowedOrigins: [],
+        maxUses: 100,
+        rateLimit: { max: 200, windowMs: 60_000 },
+        handler: async ({ origin }) => ({ assetBytes: Buffer.from(`SEALED:${origin}`, "utf8") }),
+      },
+    },
+  });
+  const gw = kit.createGateway(policy);
+  const handler = kit.createFetchHandler(gw);
+  const singleUseLease = gw.issueLease({ subject: "fuzz_u", action: "vault.item", maxUses: 1 });
+  const rand = mulberry32(0xecdf2026);
+
+  // 1. Fuzz 51 malformed/off-curve clientPubKeyB64 values against a single-use lease ->
+  //    all MUST fail closed 400 WITHOUT consuming the single-use lease!
+  const malformedPubs = [
+    "",
+    "   ",
+    null,
+    42,
+    {},
+    "short",
+    "A".repeat(87),
+    "!".repeat(87),
+    Buffer.alloc(65, 0x02).toString("base64url"),
+    Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 0xff)]).toString("base64url"),
+    Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 0x00)]).toString("base64url"),
+  ];
+  for (let i = 0; i < 40; i++) {
+    const raw = Buffer.alloc(65);
+    raw[0] = 0x04;
+    for (let j = 1; j < 65; j++) raw[j] = Math.floor(rand() * 256);
+    malformedPubs.push(raw.toString("base64url"));
+  }
+  for (const badPub of malformedPubs) {
+    const resp = await handler(
+      new Request("http://127.0.0.1/v1/action/vault.item", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${singleUseLease}`,
+          "x-vs-origin": "https://app.example",
+        },
+        body: JSON.stringify({ params: {}, clientPubKeyB64: badPub }),
+      })
+    );
+    assert.equal(resp.status, 400);
+    const errJson = await resp.json();
+    assert.ok(
+      errJson.code === "CLIENT_PUBKEY_REQUIRED" || errJson.code === "INVALID_CLIENT_PUBKEY",
+      `Unexpected error code ${errJson.code} for bad pubkey`
+    );
+  }
+
+  // 2. Valid ECDH calls with delimiter-heavy origins MUST escape AAD cleanly, omit leaseKey, and unseal identically.
+  //    First valid call reuses `singleUseLease` (proving none of the 51 rejected requests consumed it).
+  const trickyOrigins = [
+    "https://app.example",
+    "https://x.example;act=other;jti=fake",
+    "https://a=b;c=d",
+  ];
+  for (let idx = 0; idx < trickyOrigins.length; idx++) {
+    const org = trickyOrigins[idx];
+    const activeLease =
+      idx === 0
+        ? singleUseLease
+        : gw.issueLease({ subject: "fuzz_u", action: "vault.item", maxUses: 1 });
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.generateKeys();
+    const pubB64 = ecdh.getPublicKey().toString("base64url");
+    const resp = await handler(
+      new Request("http://127.0.0.1/v1/action/vault.item", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${activeLease}`,
+          "x-vs-origin": org,
+        },
+        body: JSON.stringify({ params: {}, clientPubKeyB64: pubB64 }),
+      })
+    );
+    assert.equal(resp.status, 200);
+    const wire = await resp.json();
+    assert.equal("leaseKey" in wire, false);
+    assert.equal(wire.aad.split(";").length, 4, "Percent-encoded AAD must always have exactly 4 segments");
+    const plain = kit.unsealClientSealedEnvelope(wire, ecdh, wire.aad);
+    assert.equal(plain.toString("utf8"), `SEALED:${org}`);
+
+    // Fuzz corrupted envelope fields -> must fail closed
+    assert.throws(() => kit.unsealClientSealedEnvelope({ ...wire, iv: `${wire.iv}!!` }, ecdh));
+    assert.throws(() => kit.unsealClientSealedEnvelope({ ...wire, tag: `${wire.tag} ` }, ecdh));
+    assert.throws(() => kit.unsealClientSealedEnvelope({ ...wire, ciphertext: `${wire.ciphertext}*` }, ecdh));
+    assert.throws(() => kit.unsealClientSealedEnvelope({ ...wire, hkdfSalt: `${wire.hkdfSalt}=` }, ecdh));
+  }
+});

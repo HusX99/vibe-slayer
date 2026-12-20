@@ -53,7 +53,7 @@ reviews:
         - Verify SHA-256 digests match GitHub Release `SHA256SUMS.txt`, packaging versions follow distro semver rules (nFPM/APK/AUR), and OCI assembly images remain non-root distroless.
     - path: "Dockerfile"
       instructions: |
-        - Enforce multi-stage `alpine:3.21` static musl Rust builds (`+crt-static`) copied into `gcr.io/distroless/static-debian12:nonroot` with explicit non-root `USER`, OCI labels, and minimal attack surface.
+        - Enforce multi-stage `rust:1-alpine3.22` static musl Rust builds (`+crt-static`) copied into `gcr.io/distroless/static-debian12:nonroot` with explicit non-root `USER`, OCI labels, and minimal attack surface.
     - path: "deny.toml"
       instructions: |
         - Keep strict supply-chain rules for `[advisories]`, permissive SPDX `[licenses]`, `[bans]` (`wildcards = "deny"`), and crates.io-only `[sources]` without silently weakening security checks.

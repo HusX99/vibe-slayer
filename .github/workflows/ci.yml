@@ -49,6 +49,13 @@ jobs:
       - name: Rust workspace formatting check (rustfmt)
         run: cargo fmt --all -- --check
 
+      - name: Verify publishable crate manifests & file lists (cargo package --list)
+        run: |
+          set -euo pipefail
+          for c in vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vibeslayer-core; do
+            cargo package --locked --list -p "$c" >/dev/null
+          done
+
       - name: Rust workspace clippy (--locked, -D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

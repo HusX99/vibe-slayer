@@ -120,20 +120,30 @@ async function runBeginnerDemo(opts = {}) {
     throw new Error(`Demo protected executable failed: status=${runRes.status}`);
   }
 
-  const wmPosPath = path.join(outDir, "alice_positions.bin");
-  const wmRes = watermarkModel(path.join(outDir, "assets/character.glb.vs3d"), {
-    buyer: "alice@demo.local",
-    outPath: wmPosPath,
-    keysFile: protectedRes.keysFile,
-    registryPath: opts.registryPath,
-  });
-  const traceRes = traceLeakedPositions(wmPosPath, {
-    modelPath: path.join(outDir, "assets/character.glb.vs3d"),
-    keysFile: protectedRes.keysFile,
-    registryPath: opts.registryPath,
-  });
-  if (traceRes.buyer !== "alice@demo.local" || traceRes.decodedWatermarkIdHex !== wmRes.wmIdHex) {
-    throw new Error("Demo watermark/trace mismatch");
+  const wmWorkDir = baseTmp ? null : fs.mkdtempSync(path.join(os.tmpdir(), "vs-demo-wm-"));
+  const wmPosPath = baseTmp
+    ? path.join(baseTmp, "alice_positions.bin")
+    : path.join(wmWorkDir, "alice_positions.bin");
+  let traceRes;
+  try {
+    const wmRes = watermarkModel(path.join(outDir, "assets/character.glb.vs3d"), {
+      buyer: "alice@demo.local",
+      outPath: wmPosPath,
+      keysFile: protectedRes.keysFile,
+      registryPath: opts.registryPath,
+    });
+    traceRes = traceLeakedPositions(wmPosPath, {
+      modelPath: path.join(outDir, "assets/character.glb.vs3d"),
+      keysFile: protectedRes.keysFile,
+      registryPath: opts.registryPath,
+    });
+    if (traceRes.buyer !== "alice@demo.local" || traceRes.decodedWatermarkIdHex !== wmRes.wmIdHex) {
+      throw new Error("Demo watermark/trace mismatch");
+    }
+  } finally {
+    if (wmWorkDir) {
+      fs.rmSync(wmWorkDir, { recursive: true, force: true });
+    }
   }
 
   const unsealRes = unsealTarget(outDir, {

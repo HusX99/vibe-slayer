@@ -2,8 +2,10 @@
 name = "vs-ffi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 publish = false
 description = "Single-source-of-truth C ABI (cdylib/staticlib) exposing vs-vault and vs-crypto (backed by audited ring primitives) to C, Go, and native enclaves"
 

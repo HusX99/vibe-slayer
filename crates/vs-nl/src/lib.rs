@@ -7,7 +7,8 @@
 //! - Strips extracted path tokens BEFORE whole-word verb classification, trims trailing sentence
 //!   punctuation (`"run demo."`), and avoids CWD-filename hijacking.
 //! - Emits canonical v2 CLI invocations (`serve-3d --bind`, `trace-3d`, `vault seal/unseal/inspect`,
-//!   `website`, `serve`, `token mint`, `scan`, `demo`) guaranteed to parse cleanly in `vibe-slayer`.
+//!   `website`, `serve`, `token mint`, `keygen`, `doctor`, `scan`, `audit-ux`, `demo`) guaranteed
+//!   to parse cleanly in `vibe-slayer`.
 
 #![forbid(unsafe_code)]
 
@@ -37,7 +38,7 @@ fn shell_quote(arg: &str) -> String {
 
 impl NaturalPlan {
     pub fn display_command(&self) -> String {
-        let mut out = String::from("./vibe-slayer");
+        let mut out = String::from("vibe-slayer");
         for arg in &self.argv {
             out.push(' ');
             out.push_str(&shell_quote(arg));
@@ -96,6 +97,7 @@ fn is_path_token(w: &str) -> bool {
             ".jpeg",
             ".webp",
             ".bin",
+            ".key",
         ]
         .iter()
         .any(|ext| clean.to_ascii_lowercase().ends_with(ext))
@@ -175,6 +177,137 @@ fn has_unnegated_public_anon(words: &[String]) -> bool {
     saw_positive
 }
 
+enum ProbeParse {
+    Loopback(String),
+    Rejected(String),
+    None,
+}
+
+fn extract_loopback_probe(tokens: &[String]) -> ProbeParse {
+    for raw in tokens {
+        let trimmed =
+            raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.' | '!' | '?'));
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(scheme_pos) = lower.find("://") {
+            if &lower[..scheme_pos] != "http" {
+                return ProbeParse::Rejected(trimmed.to_string());
+            }
+            let rest = &trimmed[scheme_pos + 3..];
+            if rest.bytes().any(|b| {
+                b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'?' | b'#')
+            }) {
+                return ProbeParse::Rejected(trimmed.to_string());
+            }
+            let authority = rest
+                .strip_suffix("/healthz")
+                .or_else(|| rest.strip_suffix('/'))
+                .unwrap_or(rest);
+            if authority.is_empty() || authority.contains('/') {
+                return ProbeParse::Rejected(trimmed.to_string());
+            }
+            if let Some((host, port_str)) = authority.rsplit_once(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port >= 1
+                        && (host.eq_ignore_ascii_case("localhost")
+                            || host == "127.0.0.1"
+                            || host == "[::1]")
+                    {
+                        let normalized_host = if host.eq_ignore_ascii_case("localhost") {
+                            "localhost"
+                        } else {
+                            host
+                        };
+                        return ProbeParse::Loopback(format!("{normalized_host}:{port}"));
+                    }
+                }
+            }
+            return ProbeParse::Rejected(trimmed.to_string());
+        }
+
+        let candidate = trimmed
+            .strip_suffix("/healthz")
+            .or_else(|| trimmed.strip_suffix('/'))
+            .unwrap_or(trimmed);
+        if candidate.contains('/') || candidate.contains('\\') {
+            continue;
+        }
+        if let Some((host, port_str)) = candidate.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if !host.is_empty() && !host.chars().any(char::is_whitespace) {
+                    let valid_host = host.eq_ignore_ascii_case("localhost")
+                        || host == "127.0.0.1"
+                        || host == "[::1]";
+                    if port >= 1 && valid_host {
+                        let normalized_host = if host.eq_ignore_ascii_case("localhost") {
+                            "localhost"
+                        } else {
+                            host
+                        };
+                        return ProbeParse::Loopback(format!("{normalized_host}:{port}"));
+                    }
+                    return ProbeParse::Rejected(trimmed.to_string());
+                }
+            }
+        }
+    }
+    ProbeParse::None
+}
+
+fn is_non_key_asset_path(p: &str) -> bool {
+    let lower = p.to_ascii_lowercase();
+    p == "."
+        || p == ".."
+        || p.ends_with('/')
+        || [
+            ".glb",
+            ".vspk3",
+            ".vsp3",
+            ".vsweb",
+            ".safetensors",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".bin",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn pick_keygen_out_path(raw_tokens: &[String], paths: &[String]) -> String {
+    if let Some(key_path) = paths
+        .iter()
+        .find(|p| p.to_ascii_lowercase().ends_with(".key"))
+    {
+        return key_path.clone();
+    }
+    for p in paths {
+        if is_non_key_asset_path(p) {
+            continue;
+        }
+        // Reject paths preceded by "for", "of", "in", or "website" (e.g. "generate key for website ./dist")
+        let idx = raw_tokens.iter().position(|t| {
+            t.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')')) == p.as_str()
+        });
+        let preceded_by_target_prep = idx.is_some_and(|i| {
+            let start = i.saturating_sub(2);
+            raw_tokens[start..i].iter().any(|prev| {
+                let w = prev
+                    .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.'))
+                    .to_ascii_lowercase();
+                matches!(w.as_str(), "for" | "of" | "in" | "website" | "site" | "dir")
+            })
+        });
+        if !preceded_by_target_prep {
+            return p.clone();
+        }
+    }
+    "./vault.key".to_string()
+}
+
 fn extract_port(words: &[String], default_port: u16) -> u16 {
     for w in words.windows(2) {
         if w[0].eq_ignore_ascii_case("port") || w[0].eq_ignore_ascii_case("on") {
@@ -204,7 +337,7 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
     let raw_tokens = tokenize_shell_like(trimmed);
     let mut paths = Vec::new();
     let mut prose_words = Vec::new();
-    for tok in raw_tokens {
+    for tok in &raw_tokens {
         let path_clean = tok
             .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')'))
             .to_string();
@@ -220,7 +353,7 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
         }
     }
 
-    // 1. Explicit `audit-ux` command takes priority before generic keyword matching
+    // 1. Explicit `audit-ux`, `keygen`, or `doctor` command names take priority
     let explicit_audit_ux = has_word(&prose_words, &["audit-ux", "audit_ux"]);
     if explicit_audit_ux {
         let target = paths.first().cloned().unwrap_or_else(|| ".".to_string());
@@ -236,6 +369,89 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
             ],
             next_command: None,
         });
+    }
+
+    let build_keygen_plan = |out: String| {
+        NaturalPlan {
+        input: trimmed.into(),
+        intent: "keygen".into(),
+        goal: format!("Generate a fresh CSPRNG 256-bit key file with 0600 permissions -> {out}"),
+        argv: vec!["keygen".into(), "-o".into(), out],
+        reasons: vec![
+            "Creates key file with O_EXCL/create_new + 0600 permissions without printing secret bytes to stdout".into(),
+        ],
+        next_command: None,
+    }
+    };
+
+    if has_word(&prose_words, &["keygen"]) {
+        return Ok(build_keygen_plan(pick_keygen_out_path(&raw_tokens, &paths)));
+    }
+
+    let build_doctor_plan = || -> Result<NaturalPlan, String> {
+        let probe = match extract_loopback_probe(&raw_tokens) {
+            ProbeParse::Loopback(addr) => Some(addr),
+            ProbeParse::Rejected(bad) => {
+                return Err(format!(
+                    "doctor --probe only supports loopback targets (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>); refusing '{bad}'"
+                ));
+            }
+            ProbeParse::None => prose_words.windows(2).find_map(|w| {
+                if w[0].eq_ignore_ascii_case("port") || w[0].eq_ignore_ascii_case("on") {
+                    w[1].trim_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p >= 80)
+                        .map(|p| format!("127.0.0.1:{p}"))
+                } else {
+                    None
+                }
+            }),
+        };
+        let key_path = paths
+            .iter()
+            .find(|p| p.to_ascii_lowercase().ends_with(".key"))
+            .cloned();
+        let bundle_path = paths
+            .iter()
+            .find(|p| p.to_ascii_lowercase().ends_with(".vsweb"))
+            .cloned();
+        let mut argv = vec!["doctor".into()];
+        let mut parts = Vec::new();
+        if let Some(ref kp) = key_path {
+            argv.push("--key-file".into());
+            argv.push(kp.clone());
+            parts.push(format!("key {kp}"));
+        }
+        if let Some(ref bp) = bundle_path {
+            argv.push("--bundle".into());
+            argv.push(bp.clone());
+            parts.push(format!("bundle {bp}"));
+        }
+        if let Some(ref addr) = probe {
+            argv.push("--probe".into());
+            argv.push(addr.clone());
+            parts.push(format!("/healthz probe at {addr}"));
+        }
+        let goal = if parts.is_empty() {
+            "Run local VibeSlayer key, bundle, and environment diagnostics".to_string()
+        } else {
+            format!("Run VibeSlayer doctor checks ({})", parts.join(", "))
+        };
+        Ok(NaturalPlan {
+            input: trimmed.into(),
+            intent: "doctor".into(),
+            goal,
+            argv,
+            reasons: vec![
+                "Runs zero-dependency loopback-only /healthz probe and strict 0600 key/bundle checks".into(),
+            ],
+            next_command: None,
+        })
+    };
+
+    if has_word(&prose_words, &["doctor"]) {
+        return build_doctor_plan();
     }
 
     // 2. Token minting before generic verbs so "mint token for ./hero.glb" routes to `token mint` (Loop 3 MED-15)
@@ -325,6 +541,66 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
             reasons: vec!["Read-only static secret & key audit across source files".into()],
             next_command: None,
         });
+    }
+
+    // 3b. Heuristic `keygen` (only when no other primary action verb like bundle/seal/serve/stream/trace is present)
+    let has_other_primary_action = has_word(
+        &prose_words,
+        &[
+            "seal",
+            "encrypt",
+            "unseal",
+            "decrypt",
+            "restore",
+            "inspect",
+            "bundle",
+            "website",
+            "pack-site",
+            "serve",
+            "stream",
+            "trace",
+            "attribute",
+        ],
+    );
+    if !has_other_primary_action
+        && has_word(&prose_words, &["generate", "create", "new"])
+        && has_word(&prose_words, &["key", "keyfile"])
+    {
+        return Ok(build_keygen_plan(pick_keygen_out_path(&raw_tokens, &paths)));
+    }
+
+    // 3c. Heuristic `doctor` / loopback `/healthz` probe (route plain site-dir "check health of ./site" to `audit-ux`)
+    if has_word(&prose_words, &["health", "healthz", "probe"]) {
+        let has_doctor_target = !matches!(extract_loopback_probe(&raw_tokens), ProbeParse::None)
+            || prose_words.windows(2).any(|w| {
+                (w[0].eq_ignore_ascii_case("port") || w[0].eq_ignore_ascii_case("on"))
+                    && w[1]
+                        .trim_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<u16>()
+                        .ok()
+                        .is_some_and(|p| p >= 80)
+            })
+            || paths.iter().any(|p| {
+                let l = p.to_ascii_lowercase();
+                l.ends_with(".key") || l.ends_with(".vsweb")
+            });
+        if !has_doctor_target && !paths.is_empty() && !has_word(&prose_words, &["healthz", "probe"])
+        {
+            let target = paths[0].clone();
+            return Ok(NaturalPlan {
+                input: trimmed.into(),
+                intent: "audit-ux".into(),
+                goal: format!(
+                    "Audit {target} for silent-UX shield hygiene, cross-page session continuity, clean routes, and WCAG hero contrast"
+                ),
+                argv: vec!["audit-ux".into(), target],
+                reasons: vec![
+                    "Catches blocking cursor/tap prompts, missing session cookies, `.html` link leaks, and tablet contrast regressions".into(),
+                ],
+                next_command: None,
+            });
+        }
+        return build_doctor_plan();
     }
 
     // 3. Blind forensic watermark tracing (only trigger on bare "watermark" if NOT streaming/serving 3D)
@@ -442,6 +718,11 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
         } else {
             format!("{trimmed_dir}.vsweb")
         };
+        let key_out = if trimmed_dir.is_empty() || trimmed_dir == "." || trimmed_dir == ".." {
+            "site.key".to_string()
+        } else {
+            format!("{trimmed_dir}.key")
+        };
         let auth_suffix = if is_public_anon {
             "--allow-anonymous-public-site"
         } else {
@@ -453,13 +734,21 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
             goal: format!(
                 "Bundle web directory {dir} into authenticated .vsweb v2 archive -> {out}"
             ),
-            argv: vec!["website".into(), dir, "--out".into(), out.clone()],
+            argv: vec![
+                "website".into(),
+                dir,
+                "--out".into(),
+                out.clone(),
+                "--key-out".into(),
+                key_out.clone(),
+            ],
             reasons: vec![
-                "Per-asset HKDF AES-256-GCM sealing + HMAC-SHA256 manifest authenticator".into(),
+                "Per-asset HKDF AES-256-GCM sealing + HMAC-SHA256 manifest authenticator + 0600 key file".into(),
             ],
             next_command: Some(format!(
-                "./vibe-slayer serve {} --bind 127.0.0.1:8080 {auth_suffix}",
-                shell_quote(&out)
+                "vibe-slayer serve {} --bind 127.0.0.1:8080 --key-file {} {auth_suffix}",
+                shell_quote(&out),
+                shell_quote(&key_out)
             )),
         });
     }
@@ -491,7 +780,7 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
                 "Reads key from VIBESLAYER_KEY env or pass --key-file <path>".into(),
             ],
             next_command: Some(format!(
-                "./vibe-slayer vault unseal {} -o {}",
+                "vibe-slayer vault unseal {} -o {}",
                 shell_quote(&out),
                 shell_quote(&format!("{out}.verified"))
             )),
@@ -518,12 +807,17 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
                 target,
                 "--bind".into(),
                 format!("127.0.0.1:{port}"),
+                "--key-out".into(),
+                "./wm.key".into(),
             ],
             reasons: vec![
                 "Async Tokio/Axum multi-SKU PBR stream server (geometry, UVs, and shaders stay on the server)".into(),
-                "Includes crop/scale-resilient 32-bit-MAC watermark + spherical anti-3DGS view budget".into(),
+                "Includes crop/scale-resilient 32-bit-MAC watermark + spherical anti-3DGS view budget + 0600 watermark key".into(),
+                format!("Inspect active models at http://127.0.0.1:{port}/v1/models"),
             ],
-            next_command: Some(format!("Open http://127.0.0.1:{port}/v1/models")),
+            next_command: Some(
+                "vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key".to_string(),
+            ),
         });
     }
 
@@ -543,6 +837,8 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
 
     Err(format!(
         "Could not classify request '{trimmed}'. Try:\n  \
+         - explain \"generate key ./vault.key\"\n  \
+         - explain \"doctor probe 127.0.0.1:8080\"\n  \
          - explain \"stream ./hero.glb on port 8790\"\n  \
          - explain \"trace watermark in ./leaked.png\"\n  \
          - explain \"seal ./weights.safetensors\"\n  \
@@ -563,8 +859,85 @@ mod tests {
         assert_eq!(p1.intent, "serve-3d");
         assert_eq!(
             p1.argv,
-            vec!["serve-3d", "./hero.glb", "--bind", "127.0.0.1:9090"]
+            vec![
+                "serve-3d",
+                "./hero.glb",
+                "--bind",
+                "127.0.0.1:9090",
+                "--key-out",
+                "./wm.key"
+            ]
         );
+        assert!(p1.display_command().starts_with("vibe-slayer serve-3d "));
+
+        let p_key = translate("generate key ./site.key").unwrap();
+        assert_eq!(p_key.intent, "keygen");
+        assert_eq!(p_key.argv, vec!["keygen", "-o", "./site.key"]);
+
+        let p_key_for_asset = translate("generate key for ./weights.safetensors").unwrap();
+        assert_eq!(p_key_for_asset.intent, "keygen");
+        assert_eq!(p_key_for_asset.argv, vec!["keygen", "-o", "./vault.key"]);
+
+        let p_key_dir = translate("keygen .").unwrap();
+        assert_eq!(p_key_dir.intent, "keygen");
+        assert_eq!(p_key_dir.argv, vec!["keygen", "-o", "./vault.key"]);
+
+        let p_scan_new_key = translate("scan for new key leaks ./repo").unwrap();
+        assert_eq!(p_scan_new_key.intent, "scan");
+        assert_eq!(p_scan_new_key.argv, vec!["scan", "./repo"]);
+
+        let p_web_with_key = translate("create a new bundle website ./dist with key").unwrap();
+        assert_eq!(p_web_with_key.intent, "website");
+        assert_eq!(
+            p_web_with_key.argv,
+            vec![
+                "website",
+                "./dist",
+                "--out",
+                "./dist.vsweb",
+                "--key-out",
+                "./dist.key"
+            ]
+        );
+
+        let p_doc = translate("doctor probe on port 8080").unwrap();
+        assert_eq!(p_doc.intent, "doctor");
+        assert_eq!(p_doc.argv, vec!["doctor", "--probe", "127.0.0.1:8080"]);
+
+        let p_doc_host = translate("doctor probe 127.0.0.1:8080").unwrap();
+        assert_eq!(p_doc_host.intent, "doctor");
+        assert_eq!(p_doc_host.argv, vec!["doctor", "--probe", "127.0.0.1:8080"]);
+
+        assert!(translate("doctor probe 169.254.169.254:80").is_err());
+        assert!(translate("probe example.com:443").is_err());
+
+        let p_doc_local = translate("healthz localhost:8780").unwrap();
+        assert_eq!(p_doc_local.intent, "doctor");
+        assert_eq!(
+            p_doc_local.argv,
+            vec!["doctor", "--probe", "localhost:8780"]
+        );
+
+        let p_doc_files = translate("doctor ./site.key ./site.vsweb").unwrap();
+        assert_eq!(p_doc_files.intent, "doctor");
+        assert_eq!(
+            p_doc_files.argv,
+            vec![
+                "doctor",
+                "--key-file",
+                "./site.key",
+                "--bundle",
+                "./site.vsweb"
+            ]
+        );
+
+        let p_audit_health = translate("audit website health and contrast ./site").unwrap();
+        assert_eq!(p_audit_health.intent, "audit-ux");
+        assert_eq!(p_audit_health.argv, vec!["audit-ux", "./site"]);
+
+        let p_check_health_site = translate("check health of ./site").unwrap();
+        assert_eq!(p_check_health_site.intent, "audit-ux");
+        assert_eq!(p_check_health_site.argv, vec!["audit-ux", "./site"]);
 
         let p2 = translate("seal ./model.safetensors").unwrap();
         assert_eq!(p2.intent, "vault-seal");
@@ -662,12 +1035,30 @@ mod tests {
         }
         let p_root_dir = translate("bundle website ./").unwrap();
         assert_eq!(p_root_dir.argv[3], "site.vsweb");
+        assert_eq!(p_root_dir.argv[5], "site.key");
         let p_dot_dir = translate("bundle website .").unwrap();
-        assert_eq!(p_dot_dir.argv, vec!["website", ".", "--out", "site.vsweb"]);
+        assert_eq!(
+            p_dot_dir.argv,
+            vec![
+                "website",
+                ".",
+                "--out",
+                "site.vsweb",
+                "--key-out",
+                "site.key"
+            ]
+        );
         let p_dotdot_dir = translate("bundle website ..").unwrap();
         assert_eq!(
             p_dotdot_dir.argv,
-            vec!["website", "..", "--out", "site.vsweb"]
+            vec![
+                "website",
+                "..",
+                "--out",
+                "site.vsweb",
+                "--key-out",
+                "site.key"
+            ]
         );
         let p_pub_unrelated_neg =
             translate("serve public website ./app.vsweb without logging").unwrap();
@@ -708,5 +1099,29 @@ mod tests {
         let p_scan_mob = translate("scan mobile app for secrets ./mobile-app").unwrap();
         assert_eq!(p_scan_mob.intent, "scan");
         assert_eq!(p_scan_mob.argv, vec!["scan", "./mobile-app"]);
+
+        // Unsupported explicit probe targets (single-label, userinfo, non-HTTP schemes, bad paths/ports) MUST be rejected rather than silently downgraded to bare doctor
+        assert!(translate("doctor probe intranet:8080").is_err());
+        assert!(translate("doctor probe 169.254.169.254:80").is_err());
+        assert!(translate("doctor probe http://user@example.com:8080").is_err());
+        assert!(translate("doctor probe user@127.0.0.1:8080").is_err());
+        assert!(translate("doctor probe https://127.0.0.1:8080").is_err());
+        assert!(translate("doctor probe http://example.com").is_err());
+        assert!(translate("doctor probe http://127.0.0.1:8080/admin").is_err());
+        assert!(translate("doctor probe 127.0.0.1:0").is_err());
+        assert_eq!(
+            translate("doctor probe localhost:8080").unwrap().argv,
+            vec!["doctor", "--probe", "localhost:8080"]
+        );
+        assert_eq!(
+            translate("doctor probe http://127.0.0.1:8080/healthz")
+                .unwrap()
+                .argv,
+            vec!["doctor", "--probe", "127.0.0.1:8080"]
+        );
+        assert_eq!(
+            translate("doctor probe [::1]:8780").unwrap().argv,
+            vec!["doctor", "--probe", "[::1]:8780"]
+        );
     }
 }

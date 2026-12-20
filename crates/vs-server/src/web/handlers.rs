@@ -2,28 +2,84 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
-    X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH,
+    ORIGIN, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use vs_crypto::{
-    ecdh_p256_agree_ephemeral, hkdf_sha256_32, mint_session_grant, now_unix_secs, random_bytes,
+    ecdh_p256_agree_ephemeral, mint_session_grant, now_unix_secs, random_bytes, sha256,
     verify_session_grant, AeadAlg, SecretKey32, SessionAead, SessionGrantClaims,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::loader::{build_loader_js, build_shell_html, SHELL_CSP};
-use super::{encode_asset_info, GuardMode, WebServerState, MAX_RESUME_TTL_SECS, MAX_WEB_USED_JTIS};
+use super::loader::{build_loader_js, SHELL_CSP};
+use super::{GuardMode, WebServerState, MAX_RESUME_TTL_SECS, MAX_WEB_USED_JTIS};
+
+const PUBLIC_ASSET_CSP: &str = "default-src 'none'; sandbox";
+
+/// RFC 9110 `If-None-Match` matcher supporting `*`, comma-separated lists, and `W/` weak prefixes.
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let target_raw = current_etag.trim();
+    let target = target_raw.strip_prefix("W/").unwrap_or(target_raw);
+    if target.is_empty() {
+        return false;
+    }
+    for hv in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            let mut in_quote = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' {
+                    in_quote = !in_quote;
+                    i += 1;
+                } else if b == b',' && !in_quote {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let token = raw[start..i].trim();
+            if token == "*" {
+                return true;
+            }
+            let candidate = token.strip_prefix("W/").unwrap_or(token);
+            if candidate == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn loader_js_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| {
+        let d = sha256(build_loader_js().as_bytes());
+        format!("\"{}\"", hex::encode(&d[..12]))
+    })
+}
 
 #[derive(Deserialize)]
 pub(super) struct LeaseRequest {
@@ -33,15 +89,15 @@ pub(super) struct LeaseRequest {
 }
 
 #[derive(Serialize)]
-struct LeaseAssetEntry {
-    path: String,
-    content_type: String,
-    etag: String,
+struct LeaseAssetEntry<'a> {
+    path: &'a str,
+    content_type: &'a str,
+    etag: &'a str,
     asset_key_b64: String,
-    aad_b64: String,
+    aad_b64: &'a str,
 }
 
-impl Drop for LeaseAssetEntry {
+impl Drop for LeaseAssetEntry<'_> {
     fn drop(&mut self) {
         self.asset_key_b64.zeroize();
     }
@@ -65,18 +121,22 @@ pub(super) struct AssetVersionQuery {
 }
 
 pub(super) async fn handle_shell(State(st): State<WebServerState>) -> impl IntoResponse {
-    let html = build_shell_html(&st.bundle.site_id);
     let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SHELL_CSP));
-    (StatusCode::OK, headers, Html(html))
+    (StatusCode::OK, headers, st.shell_html.clone())
 }
 
 pub(super) async fn handle_asset(
     State(st): State<WebServerState>,
     Path(asset_path): Path<String>,
     Query(query): Query<AssetVersionQuery>,
+    req_headers: HeaderMap,
 ) -> Response {
     let key = asset_path.trim_start_matches('/');
     let Some(asset) = st.bundle.assets.get(key) else {
@@ -96,10 +156,6 @@ pub(super) async fn handle_asset(
         }
     }
     let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         CACHE_CONTROL,
@@ -110,8 +166,15 @@ pub(super) async fn handle_asset(
         },
     );
     if let Ok(ev) = HeaderValue::from_str(&asset.etag) {
-        headers.insert(axum::http::header::ETAG, ev);
+        headers.insert(ETAG, ev);
     }
+    if if_none_match_matches(&req_headers, &asset.etag) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     (StatusCode::OK, headers, asset.blob.clone()).into_response()
 }
 
@@ -335,7 +398,7 @@ pub(super) async fn handle_lease(
         }
     }
 
-    // Offload P-256 ECDH + per-asset HKDF + manifest sealing to spawn_blocking under bounded semaphore.
+    // Offload P-256 ECDH + manifest sealing (using pre-derived asset keys) to spawn_blocking under bounded semaphore.
     let permit = tokio::time::timeout(Duration::from_secs(5), st.lease_sem.clone().acquire_owned())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -368,26 +431,39 @@ pub(super) async fn handle_lease(
             .map(|p| p.trim_start_matches('/'))
             .collect();
 
-        let mut entries = Vec::new();
-        for asset in bundle.assets.values() {
-            if let Some(ref only_asset) = allowed_asset_filter {
-                if asset.path != *only_asset {
-                    continue;
+        let cap = if allowed_asset_filter.is_some() {
+            1
+        } else if !requested_set.is_empty() {
+            requested_set.len().min(bundle.assets.len())
+        } else {
+            bundle.assets.len()
+        };
+        let mut entries: Vec<LeaseAssetEntry<'_>> = Vec::with_capacity(cap);
+        if let Some(ref only_asset) = allowed_asset_filter {
+            if let Some(asset) = bundle.assets.get(only_asset.as_str()) {
+                if requested_set.is_empty() || requested_set.contains(asset.path.as_str()) {
+                    entries.push(LeaseAssetEntry {
+                        path: asset.path.as_str(),
+                        content_type: asset.content_type.as_str(),
+                        etag: asset.etag.as_str(),
+                        asset_key_b64: B64.encode(asset.asset_key.as_bytes()),
+                        aad_b64: asset.aad_b64.as_str(),
+                    });
                 }
             }
-            if !requested_set.is_empty() && !requested_set.contains(asset.path.as_str()) {
-                continue;
+        } else {
+            for asset in bundle.assets.values() {
+                if !requested_set.is_empty() && !requested_set.contains(asset.path.as_str()) {
+                    continue;
+                }
+                entries.push(LeaseAssetEntry {
+                    path: asset.path.as_str(),
+                    content_type: asset.content_type.as_str(),
+                    etag: asset.etag.as_str(),
+                    asset_key_b64: B64.encode(asset.asset_key.as_bytes()),
+                    aad_b64: asset.aad_b64.as_str(),
+                });
             }
-            let info = encode_asset_info(&bundle.site_id, &asset.path, &asset.content_type);
-            let asset_key = hkdf_sha256_32(bundle.master_key.as_bytes(), &asset.asset_salt, &info)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            entries.push(LeaseAssetEntry {
-                path: asset.path.clone(),
-                content_type: asset.content_type.clone(),
-                etag: asset.etag.clone(),
-                asset_key_b64: B64.encode(asset_key.as_bytes()),
-                aad_b64: B64.encode(&info),
-            });
         }
 
         let manifest_bytes = Zeroizing::new(
@@ -464,18 +540,25 @@ pub(super) async fn handle_lease(
     ))
 }
 
-pub(super) async fn handle_loader_js() -> impl IntoResponse {
+pub(super) async fn handle_loader_js(req_headers: HeaderMap) -> Response {
+    let etag = loader_js_etag();
     let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
-    );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
     );
-    (StatusCode::OK, headers, build_loader_js())
+    if let Ok(ev) = HeaderValue::from_str(etag) {
+        headers.insert(ETAG, ev);
+    }
+    if if_none_match_matches(&req_headers, etag) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, build_loader_js()).into_response()
 }
 
 pub(super) async fn handle_web_health() -> impl IntoResponse {
@@ -486,7 +569,81 @@ pub(super) async fn handle_web_health() -> impl IntoResponse {
     }))
 }
 
-pub(super) async fn handle_spa_fallback(State(st): State<WebServerState>) -> Response {
+fn decode_public_asset_rel_path(raw: &str) -> Option<String> {
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let bytes = seg.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let s = String::from_utf8(decoded).ok()?;
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains('\0')
+        {
+            return None;
+        }
+        segs.push(s);
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
+pub(super) async fn handle_spa_fallback(
+    State(st): State<WebServerState>,
+    uri: Uri,
+    req_headers: HeaderMap,
+) -> Response {
+    let rel_path = uri.path().trim_start_matches('/');
+    if !rel_path.is_empty() {
+        let lookup = st.public_assets.get(rel_path).or_else(|| {
+            decode_public_asset_rel_path(rel_path).and_then(|dec| st.public_assets.get(&dec))
+        });
+        if let Some(pub_asset) = lookup {
+            let mut headers = HeaderMap::new();
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            headers.insert(
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(PUBLIC_ASSET_CSP),
+            );
+            headers.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            );
+            if let Ok(ev) = HeaderValue::from_str(&pub_asset.etag) {
+                headers.insert(ETAG, ev);
+            }
+            if if_none_match_matches(&req_headers, &pub_asset.etag) {
+                return (StatusCode::NOT_MODIFIED, headers).into_response();
+            }
+            let ct = HeaderValue::from_str(&pub_asset.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            headers.insert(CONTENT_TYPE, ct);
+            return (StatusCode::OK, headers, pub_asset.body.clone()).into_response();
+        }
+    }
     if st.spa_fallback {
         handle_shell(State(st)).await.into_response()
     } else {

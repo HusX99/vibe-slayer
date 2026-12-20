@@ -713,6 +713,8 @@ export interface Vspk3FileDelegationResult {
   backend: "native-cli" | "js-fallback";
   binaryPath: string | null;
   outputPath: string;
+  plainSha256?: string;
+  plainBytes?: number;
 }
 
 export interface AutoProtectModule {

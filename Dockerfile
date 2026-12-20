@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-alpine3.21 AS builder
+FROM rust:1-alpine3.22 AS builder
 
 ARG TARGETARCH
 
 RUN apk add --no-cache file
 
-ENV RUSTFLAGS="-C target-feature=+crt-static"
+ENV CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 
 WORKDIR /src
 
@@ -14,6 +15,7 @@ COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates ./crates
 
 RUN set -eux; \
+    touch README.md; \
     ARCH="${TARGETARCH:-$(uname -m)}"; \
     case "${ARCH}" in \
       amd64|x86_64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
@@ -28,7 +30,7 @@ RUN set -eux; \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-ARG VERSION="2.7.0"
+ARG VERSION="2.8.0"
 ARG REVISION=""
 ARG CREATED=""
 
@@ -47,5 +49,7 @@ COPY --from=builder --chmod=0755 /out/vibe-slayer /usr/local/bin/vibe-slayer
 COPY --from=builder --chmod=0644 /src/LICENSE /usr/share/licenses/vibe-slayer/LICENSE
 
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+      CMD ["/usr/local/bin/vibe-slayer", "doctor", "--probe", "auto"]
 ENTRYPOINT ["/usr/local/bin/vibe-slayer"]
 CMD ["--help"]

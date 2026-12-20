@@ -3,8 +3,14 @@ name = "vs-server"
 description = "Async Tokio/Axum hardened .vsweb v2 asset server and optional multi-SKU server-rendered 3D streaming module"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vs-server"
+keywords = ["web", "server", "axum", "security", "anti-scraping"]
+categories = ["web-programming::http-server", "cryptography"]
 
 [lints]
 workspace = true

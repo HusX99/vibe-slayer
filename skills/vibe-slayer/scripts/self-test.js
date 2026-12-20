@@ -72,8 +72,8 @@ assert.ok(toolMatrixMd.includes("<=95ms"), "tool-matrix.md fortress GPU timing m
 
   const ai3d = buildRecommendation({ targets: ["ai-model", "3d"], exposure: "authenticated", uxPriority: "silent" });
   assert.equal(ai3d.hardness.preset, "strict");
-  assert.ok(ai3d.commands.some((c) => c.includes("set -C") && c.includes("umask 077") && c.includes("./vault.key")));
-  assert.ok(ai3d.commands.some((c) => c.includes("set -C") && c.includes("umask 077") && c.includes("./auth.key")));
+  assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer keygen -o ./vault.key")));
+  assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer keygen -o ./auth.key")));
   assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer vault seal") && c.includes("--key-file ./vault.key")));
   assert.ok(!ai3d.commands.some((c) => c.includes("vault seal") && c.includes("--key-out")));
   assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer vault inspect") && c.includes("--key-file ./vault.key")));
@@ -214,20 +214,23 @@ try {
 let flagsVerified = 0;
 if (hasNativeAudit) {
   const helpOut = execFileSync(vs.bin, ["--help"], { encoding: "utf8" });
-  for (const sub of ["website", "serve", "vault", "serve-3d", "trace-3d", "token", "scan", "audit-ux", "explain", "ask", "demo"]) {
+  for (const sub of ["website", "serve", "vault", "serve-3d", "trace-3d", "token", "keygen", "doctor", "scan", "audit-ux", "explain", "ask", "demo"]) {
     assert.ok(helpOut.includes(sub), `vibe-slayer --help missing documented subcommand '${sub}'`);
   }
 
   const flagChecks = [
-    [["website", "--help"], ["--out", "--key-out", "--site-id"]],
+    [["website", "--help"], ["--out", "--key-out", "--site-id", "--public-meta", "--public-assets", "--include-sourcemaps"]],
     [["serve", "--help"], ["--bind", "--key-file", "--auth-key-file", "--allow-anonymous-public-site", "--require-veilbreak-key"]],
     [["vault", "seal", "--help"], ["--out", "--key-file", "--asset-id"]],
     [["vault", "inspect", "--help"], ["--key-file", "--asset-id"]],
     [["vault", "unseal", "--help"], ["--out", "--key-file", "--asset-id"]],
-    [["serve-3d", "--help"], ["--bind", "--key-out", "--auth-key-file", "--allow-origin", "--max-sphere-coverage", "--require-veilbreak-key"]],
-    [["trace-3d", "--help"], ["--image", "--key-file"]],
+    [["serve-3d", "--help"], ["--bind", "--key-out", "--auth-key-file", "--allow-origin", "--max-sphere-coverage", "--require-veilbreak-key", "--audit-log"]],
+    [["trace-3d", "--help"], ["--image", "--key-file", "--audit-log"]],
     [["token", "mint", "--help"], ["--key-file", "--subject", "--origin", "--asset-id", "--scope", "--ttl"]],
-    [["audit-ux", "--help"], ["--json", "--strict"]],
+    [["keygen", "--help"], ["--out"]],
+    [["doctor", "--help"], ["--probe", "--key-file", "--bundle", "--check-veilbreak-env"]],
+    [["scan", "--help"], ["--format"]],
+    [["audit-ux", "--help"], ["--json", "--strict", "--format"]],
   ];
   for (const [args, requiredFlags] of flagChecks) {
     const out = execFileSync(vs.bin, args, { encoding: "utf8" });

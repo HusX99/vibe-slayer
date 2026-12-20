@@ -9,8 +9,10 @@ const { CONFIG } = require("../core/authority.js");
 const nativeProduct = require("../products/native.js");
 const spatial3dProduct = require("../products/spatial3d.js");
 const {
+  copyFileAtomicWithStats,
   ensureNativeBinary,
   fileStatsSha256AndEntropy,
+  readFileHeaderPeek,
   sealVspk3V2File,
   sha256Buf,
   shannonEntropy,
@@ -19,21 +21,72 @@ const {
 const {
   buildAuthorityFromVault,
   ensureExternalVaultReference,
+  flushVaultAndRegistry,
   loadOrCreateVault,
   loadWorkspaceRegistry,
   recordArtifact,
   resolveDefaultKeysPath,
+  signManifestEd25519,
+  withVaultLock,
 } = require("./registry.js");
 const {
   classifyFile,
+  createStreamingSecretScanner,
   defaultSingleFileOutPath,
   deriveAssetId,
   deriveNativeAssetId,
   isDirectoryCaseInsensitive,
+  isNativeBinaryCandidate,
   isSameFilesystemTarget,
+  scanSecretsInFileStreaming,
   walkRepoFiles,
 } = require("./scanner.js");
 const { testProtectedTarget } = require("./verify.js");
+
+const MAX_TEXT_SECRET_SCAN_BYTES = 2 * 1024 * 1024;
+const MAX_NATIVE_BIN_CLASSIFY_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Classify a file using a bounded 64 KiB header peek so arbitrarily large (>2 GiB) AI weights
+ * and archives never hit Node's 2 GiB Buffer cap or OOM during directory planning.
+ * Full-file reads occur transiently ONLY for small text files (<= 2 MiB) or native binaries.
+ */
+function classifyFileStreaming(filePath, relPath, fileSize, opts) {
+  const peek = readFileHeaderPeek(filePath, 65536);
+  const baseName = path.basename(filePath);
+  let sample = peek;
+  if (
+    fileSize > peek.length &&
+    isNativeBinaryCandidate(peek, baseName.toLowerCase()) !== null &&
+    fileSize <= MAX_NATIVE_BIN_CLASSIFY_BYTES
+  ) {
+    sample = fs.readFileSync(filePath);
+  } else if (
+    fileSize > peek.length &&
+    fileSize <= MAX_TEXT_SECRET_SCAN_BYTES &&
+    !peek.subarray(0, Math.min(peek.length, 1024)).includes(0)
+  ) {
+    sample = fs.readFileSync(filePath);
+  }
+  const classifyOpts =
+    fileSize > MAX_NATIVE_BIN_CLASSIFY_BYTES
+      ? { ...opts, nativeElf: false, nativeBin: false }
+      : opts;
+  const cls = classifyFile(filePath, relPath, sample, classifyOpts);
+  // Fail-closed: never publish a large (>2 MiB) text-like file verbatim as `copy-public`
+  // without streaming-scanning the full file for embedded secrets past the 64 KiB peek.
+  if (
+    cls.engine === "copy-public" &&
+    fileSize > sample.length &&
+    !peek.subarray(0, Math.min(peek.length, 1024)).includes(0)
+  ) {
+    const streamSecrets = scanSecretsInFileStreaming(filePath, relPath);
+    if (streamSecrets.length > 0) {
+      return { engine: "vspk3", domain: "secrets", secrets: streamSecrets };
+    }
+  }
+  return cls;
+}
 
 function protectOneFile({
   inFile,
@@ -47,14 +100,60 @@ function protectOneFile({
   context,
   standalone,
   hardening,
-  snapshotBuf,
   nativeCliBin,
   preferNative,
+  deferSave = false,
 }) {
-  const plainBuf = Buffer.isBuffer(snapshotBuf) ? snapshotBuf : fs.readFileSync(inFile);
-  const originalSha = sha256Buf(plainBuf);
   const assetId = deriveAssetId(relPath);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  if (cls.engine === "copy-public") {
+    // Revalidate streamed bytes inline before atomic rename so a concurrent edit cannot inject
+    // a secret into a public-scaffold file between planning and copy.
+    const liveScan = createStreamingSecretScanner(relPath, { maxFindings: 1 });
+    const stats = copyFileAtomicWithStats(inFile, outPath, {
+      mode: 0o644,
+      onChunk(slice) {
+        if (liveScan.feed(slice) > 0) {
+          throw new Error(
+            `COPY_PUBLIC_SECRET_DETECTED: ${relPath} was modified to contain secret material during copy`
+          );
+        }
+      },
+      onFinish() {
+        if (liveScan.finish().length > 0) {
+          throw new Error(
+            `COPY_PUBLIC_SECRET_DETECTED: ${relPath} was modified to contain secret material during copy`
+          );
+        }
+      },
+    });
+    return {
+      relPath,
+      assetId,
+      domain: cls.domain,
+      context,
+      originalName: path.basename(inFile),
+      originalSha256: stats.sha256,
+      inputBytes: stats.bytes,
+      secretWarnings: cls.secrets,
+      engine: "copy-public",
+      outRelPath: path.basename(outPath),
+      absOutPath: path.resolve(outPath),
+      outputBytes: stats.bytes,
+      outputSha256: stats.sha256,
+      entropyBitsPerByte: stats.entropyBitsPerByte,
+    };
+  }
+
+  const needsInMemoryPlain =
+    cls.engine === "native-vault" ||
+    cls.engine === "native-elf" ||
+    cls.engine === "native-bin" ||
+    cls.engine === "glb-dual";
+  const plainBuf = needsInMemoryPlain ? fs.readFileSync(inFile) : null;
+  let originalSha = plainBuf ? sha256Buf(plainBuf) : null;
+  let inputBytes = plainBuf ? plainBuf.length : null;
 
   const common = {
     relPath,
@@ -63,22 +162,9 @@ function protectOneFile({
     context,
     originalName: path.basename(inFile),
     originalSha256: originalSha,
-    inputBytes: plainBuf.length,
+    inputBytes,
     secretWarnings: cls.secrets,
   };
-
-  if (cls.engine === "copy-public") {
-    writeAtomicPrivate(outPath, plainBuf, 0o644);
-    return {
-      ...common,
-      engine: "copy-public",
-      outRelPath: path.basename(outPath),
-      absOutPath: path.resolve(outPath),
-      outputBytes: plainBuf.length,
-      outputSha256: originalSha,
-      entropyBitsPerByte: shannonEntropy(plainBuf),
-    };
-  }
 
   if (cls.engine === "native-vault") {
     const outDir = path.dirname(outPath);
@@ -146,7 +232,7 @@ function protectOneFile({
       outputSha256: outputSha,
       entropyBitsPerByte: shannonEntropy(outBuf),
     };
-    recordArtifact(vault, keysPath, registry, meta);
+    recordArtifact(vault, keysPath, registry, meta, { deferSave });
     return meta;
   }
 
@@ -191,7 +277,7 @@ function protectOneFile({
       outputSha256: outputSha,
       entropyBitsPerByte: shannonEntropy(outBuf),
     };
-    recordArtifact(vault, keysPath, registry, meta);
+    recordArtifact(vault, keysPath, registry, meta, { deferSave });
     return meta;
   }
 
@@ -210,7 +296,7 @@ function protectOneFile({
       context,
       inFile,
       vspkOutPath,
-      { nativeCliBin, preferNative, plainBuf }
+      { plainBuf }
     );
     const vspkStats = fileStatsSha256AndEntropy(vspkOutPath);
     const vspkMeta = {
@@ -223,7 +309,7 @@ function protectOneFile({
       outputSha256: vspkStats.sha256,
       entropyBitsPerByte: vspkStats.entropyBitsPerByte,
     };
-    recordArtifact(vault, keysPath, registry, vspkMeta);
+    recordArtifact(vault, keysPath, registry, vspkMeta, { deferSave });
 
     const cooked = spatial3dProduct.cookGlbToProtectedStream({
       authority,
@@ -257,7 +343,7 @@ function protectOneFile({
       outputSha256: vs3dSha,
       entropyBitsPerByte: shannonEntropy(cooked.vspkBytes),
     };
-    recordArtifact(vault, keysPath, registry, vs3dMeta);
+    recordArtifact(vault, keysPath, registry, vs3dMeta, { deferSave });
     return {
       ...vspkMeta,
       companionVs3d: vs3dMeta,
@@ -276,11 +362,13 @@ function protectOneFile({
     context,
     inFile,
     outPath,
-    { nativeCliBin, preferNative, plainBuf }
+    { nativeCliBin, preferNative }
   );
   const outStats = fileStatsSha256AndEntropy(outPath);
   const meta = {
     ...common,
+    originalSha256: sealRes.plainSha256,
+    inputBytes: sealRes.plainBytes,
     engine: cls.engine === "vspk3-exec" ? "vspk3-exec" : "vspk3",
     vaultBackend: sealRes.backend,
     standalone: false,
@@ -289,7 +377,7 @@ function protectOneFile({
     outputSha256: outStats.sha256,
     entropyBitsPerByte: outStats.entropyBitsPerByte,
   };
-  recordArtifact(vault, keysPath, registry, meta);
+  recordArtifact(vault, keysPath, registry, meta, { deferSave });
   return meta;
 }
 
@@ -303,19 +391,24 @@ async function protectTarget(inputPath, opts = {}) {
       "STANDALONE_UNSUPPORTED: VSPK3 v2 sealed executables require key material via 'vs run'; remove --standalone."
     );
   }
-  const st = fs.statSync(absIn);
+  let st;
+  try {
+    st = fs.lstatSync(absIn);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      throw new Error(`Input path does not exist: ${absIn}`);
+    }
+    throw err;
+  }
+  if (st.isSymbolicLink() || (!st.isDirectory() && !st.isFile())) {
+    throw new Error(`NOT_A_REGULAR_FILE: ${absIn}`);
+  }
   const isDir = st.isDirectory();
   const context = opts.context !== undefined ? opts.context : "vibeslayer:auto";
   const standalone = false;
 
   const keysPath = resolveDefaultKeysPath(absIn, opts);
   const projectRoot = isDir ? absIn : path.dirname(absIn);
-  const vault = loadOrCreateVault(keysPath, projectRoot, {
-    ...opts,
-    createGitignore: isDir,
-  });
-  const authority = buildAuthorityFromVault(vault);
-  const registry = loadWorkspaceRegistry(opts);
   const nativeCliBin =
     opts.preferNative === false
       ? null
@@ -324,43 +417,72 @@ async function protectTarget(inputPath, opts = {}) {
         : ensureNativeBinary(opts);
 
   if (!isDir) {
-    const plainBuf = fs.readFileSync(absIn);
-    const cls = classifyFile(absIn, path.basename(absIn), plainBuf, {
-      isDirectoryMode: false,
-      sealAll: true,
-      forceVault: Boolean(opts.forceVault),
-      nativeElf: Boolean(opts.nativeElf),
-      nativeBin: Boolean(opts.nativeBin),
-    });
-    const outPath = opts.outPath
-      ? path.resolve(opts.outPath)
-      : defaultSingleFileOutPath(absIn, cls.engine);
-    if (isSameFilesystemTarget(absIn, outPath)) {
-      throw new Error("Refusing to overwrite input file in-place; choose a different --out path.");
-    }
-    const res = protectOneFile({
-      inFile: absIn,
-      relPath: path.basename(absIn),
-      outPath,
-      cls,
-      vault,
-      authority,
+    const { res, outPath, registry } = withVaultLock(
       keysPath,
-      registry,
-      context,
-      standalone,
-      hardening: opts.hardening,
-      snapshotBuf: plainBuf,
-      nativeCliBin,
-      preferNative: opts.preferNative,
-    });
-    ensureExternalVaultReference(res.absOutPath, keysPath, false);
-    if (res.companionVs3d?.absOutPath) {
-      ensureExternalVaultReference(res.companionVs3d.absOutPath, keysPath, false);
-    }
+      () => {
+        const vault = loadOrCreateVault(keysPath, projectRoot, {
+          ...opts,
+          createGitignore: false,
+          deferSave: true,
+        });
+        const authority = buildAuthorityFromVault(vault);
+        const registry = loadWorkspaceRegistry(opts);
+        const cls = classifyFileStreaming(absIn, path.basename(absIn), st.size, {
+          isDirectoryMode: false,
+          sealAll: true,
+          forceVault: Boolean(opts.forceVault),
+          nativeElf: Boolean(opts.nativeElf),
+          nativeBin: Boolean(opts.nativeBin),
+        });
+        const outPath = opts.outPath
+          ? path.resolve(opts.outPath)
+          : defaultSingleFileOutPath(absIn, cls.engine);
+        if (isSameFilesystemTarget(absIn, outPath)) {
+          throw new Error("Refusing to overwrite input file in-place; choose a different --out path.");
+        }
+        const initialArtifactsCount = Object.keys(vault.artifacts || {}).length;
+        let flushed = false;
+        let res;
+        try {
+          res = protectOneFile({
+            inFile: absIn,
+            relPath: path.basename(absIn),
+            outPath,
+            cls,
+            vault,
+            authority,
+            keysPath,
+            registry,
+            context,
+            standalone,
+            hardening: opts.hardening,
+            nativeCliBin,
+            preferNative: opts.preferNative,
+            deferSave: true,
+          });
+          flushVaultAndRegistry(vault, keysPath, registry, opts);
+          flushed = true;
+        } finally {
+          if (!flushed && Object.keys(vault.artifacts || {}).length > initialArtifactsCount) {
+            try {
+              flushVaultAndRegistry(vault, keysPath, registry, opts);
+            } catch {}
+          }
+        }
+        ensureExternalVaultReference(res.absOutPath, keysPath, false);
+        if (res.companionVs3d?.absOutPath) {
+          ensureExternalVaultReference(res.companionVs3d.absOutPath, keysPath, false);
+        }
+        return { res, outPath, registry };
+      },
+      opts
+    );
+
     const selfCheck = await testProtectedTarget(outPath, {
       keysFile: keysPath,
       registryPath: registry.regPath,
+      nativeCliBin,
+      preferNative: opts.preferNative,
     });
     if (!selfCheck.ok) {
       throw new Error(`Auto-verification failed for ${outPath}`);
@@ -387,153 +509,192 @@ async function protectTarget(inputPath, opts = {}) {
   if (outDir === absIn) {
     throw new Error("Output directory must differ from input directory.");
   }
-  fs.mkdirSync(outDir, { recursive: true });
-  const excluded = new Set([fs.realpathSync(outDir)]);
-  const entries = walkRepoFiles(absIn, excluded);
 
-  const manifestFiles = [];
-  const allSecretWarnings = [];
-  const counts = {
-    total: 0,
-    vspk3: 0,
-    vspk3Exec: 0,
-    nativeElf: 0,
-    nativeBin: 0,
-    nativeVault: 0,
-    vs3d: 0,
-    publicCopied: 0,
-  };
-
-  /* Plan all directory outputs and verify zero destination or file-vs-directory conflicts BEFORE writing. */
-  const foldCase = isDirectoryCaseInsensitive(outDir);
-  const normDestKey = (p) => (foldCase ? path.resolve(p).toLowerCase() : path.resolve(p));
-  const rootOutKey = normDestKey(outDir);
-  const planned = [];
-  const fileDestKeys = new Set();
-  const dirPrefixKeys = new Set();
-  for (const ent of entries) {
-    const buf = fs.readFileSync(ent.fullPath);
-    const cls = classifyFile(ent.fullPath, ent.relPath, buf, {
-      isDirectoryMode: true,
-      sealAll: Boolean(opts.sealAll),
-      forceVault: false,
-      nativeElf: Boolean(opts.nativeElf),
-      nativeBin: Boolean(opts.nativeBin),
-    });
-    allSecretWarnings.push(...cls.secrets);
-
-    let destPath = path.join(outDir, ent.relPath);
-    if (cls.engine === "vspk3" || cls.engine === "glb-dual") destPath = `${destPath}.vspk3`;
-    else if (cls.engine !== "copy-public") destPath = defaultSingleFileOutPath(destPath, cls.engine);
-
-    const reserveOutputPath = (targetOut) => {
-      const destKey = normDestKey(targetOut);
-      if (fileDestKeys.has(destKey) || dirPrefixKeys.has(destKey)) {
-        throw new Error(`DUPLICATE_OUTPUT_PATH: multiple inputs map to or collide with ${targetOut}`);
-      }
-      let cur = path.dirname(path.resolve(targetOut));
-      while (cur && cur !== path.dirname(cur)) {
-        const k = normDestKey(cur);
-        if (k === rootOutKey) break;
-        if (fileDestKeys.has(k)) {
-          throw new Error(`DUPLICATE_OUTPUT_PATH: output directory prefix collides with file ${cur}`);
-        }
-        dirPrefixKeys.add(k);
-        cur = path.dirname(cur);
-      }
-      fileDestKeys.add(destKey);
-    };
-
-    reserveOutputPath(destPath);
-    if (cls.engine === "glb-dual") {
-      const vs3dDest = destPath.endsWith(".vspk3") ? `${destPath.slice(0, -6)}.vs3d` : `${destPath}.vs3d`;
-      reserveOutputPath(vs3dDest);
-    }
-    planned.push({ ent, buf, cls, destPath });
-  }
-
-  for (const { ent, buf, cls, destPath } of planned) {
-    const res = protectOneFile({
-      inFile: ent.fullPath,
-      relPath: ent.relPath,
-      outPath: destPath,
-      cls,
-      vault,
-      authority,
-      keysPath,
-      registry,
-      context,
-      standalone,
-      hardening: opts.hardening,
-      snapshotBuf: buf,
-      nativeCliBin,
-      preferNative: opts.preferNative,
-    });
-
-    counts.total++;
-    if (res.engine === "copy-public") counts.publicCopied++;
-    else if (res.engine === "vspk3-exec") counts.vspk3Exec++;
-    else if (res.engine === "native-elf") counts.nativeElf++;
-    else if (res.engine === "native-bin") counts.nativeBin++;
-    else if (res.engine === "native-vault") counts.nativeVault++;
-    else counts.vspk3++;
-
-    manifestFiles.push({
-      relPath: ent.relPath,
-      outRelPath: path.relative(outDir, res.absOutPath).replace(/\\/g, "/"),
-      engine: res.engine,
-      domain: res.domain,
-      assetId: res.assetId,
-      context,
-      standalone: Boolean(res.standalone),
-      inputBytes: res.inputBytes,
-      outputBytes: res.outputBytes,
-      outputSha256: res.outputSha256,
-      entropyBitsPerByte: res.entropyBitsPerByte,
-    });
-
-    if (res.companionVs3d) {
-      counts.vs3d++;
-      manifestFiles.push({
-        relPath: ent.relPath,
-        outRelPath: path.relative(outDir, res.companionVs3d.absOutPath).replace(/\\/g, "/"),
-        engine: res.companionVs3d.engine,
-        domain: res.companionVs3d.domain,
-        assetId: res.companionVs3d.assetId,
-        context,
-        inputBytes: res.companionVs3d.inputBytes,
-        outputBytes: res.companionVs3d.outputBytes,
-        outputSha256: res.companionVs3d.outputSha256,
-        entropyBitsPerByte: res.companionVs3d.entropyBitsPerByte,
+  const { manifestPath, counts, allSecretWarnings, registry } = withVaultLock(
+    keysPath,
+    () => {
+      const vault = loadOrCreateVault(keysPath, projectRoot, {
+        ...opts,
+        createGitignore: true,
+        deferSave: true,
       });
-    }
-  }
+      const authority = buildAuthorityFromVault(vault);
+      const registry = loadWorkspaceRegistry(opts);
 
-  const manifestPath = path.join(outDir, "vibeslayer.manifest.json");
-  fs.writeFileSync(
-    manifestPath,
-    JSON.stringify(
-      {
-        version: CONFIG.VERSION,
-        generatedAt: new Date().toISOString(),
-        context,
-        standalone,
-        counts,
-        files: manifestFiles,
-      },
-      null,
-      2
-    )
+      fs.mkdirSync(outDir, { recursive: true });
+      const excluded = new Set([fs.realpathSync(outDir)]);
+      const entries = walkRepoFiles(absIn, excluded);
+
+      const manifestFiles = [];
+      const allSecretWarnings = [];
+      const counts = {
+        total: 0,
+        vspk3: 0,
+        vspk3Exec: 0,
+        nativeElf: 0,
+        nativeBin: 0,
+        nativeVault: 0,
+        vs3d: 0,
+        publicCopied: 0,
+      };
+
+      /* Plan all directory outputs via bounded 64 KiB header peek and verify zero conflicts BEFORE writing. */
+      const foldCase = isDirectoryCaseInsensitive(outDir);
+      const normDestKey = (p) => (foldCase ? path.resolve(p).toLowerCase() : path.resolve(p));
+      const rootOutKey = normDestKey(outDir);
+      const planned = [];
+      const fileDestKeys = new Set();
+      const dirPrefixKeys = new Set();
+      for (const ent of entries) {
+        const cls = classifyFileStreaming(ent.fullPath, ent.relPath, ent.size, {
+          isDirectoryMode: true,
+          sealAll: Boolean(opts.sealAll),
+          forceVault: false,
+          nativeElf: Boolean(opts.nativeElf),
+          nativeBin: Boolean(opts.nativeBin),
+        });
+        allSecretWarnings.push(...cls.secrets);
+
+        let destPath = path.join(outDir, ent.relPath);
+        if (cls.engine === "vspk3" || cls.engine === "glb-dual") destPath = `${destPath}.vspk3`;
+        else if (cls.engine !== "copy-public") destPath = defaultSingleFileOutPath(destPath, cls.engine);
+
+        const reserveOutputPath = (targetOut) => {
+          const destKey = normDestKey(targetOut);
+          if (fileDestKeys.has(destKey) || dirPrefixKeys.has(destKey)) {
+            throw new Error(`DUPLICATE_OUTPUT_PATH: multiple inputs map to or collide with ${targetOut}`);
+          }
+          let cur = path.dirname(path.resolve(targetOut));
+          while (cur && cur !== path.dirname(cur)) {
+            const k = normDestKey(cur);
+            if (k === rootOutKey) break;
+            if (fileDestKeys.has(k)) {
+              throw new Error(`DUPLICATE_OUTPUT_PATH: output directory prefix collides with file ${cur}`);
+            }
+            dirPrefixKeys.add(k);
+            cur = path.dirname(cur);
+          }
+          fileDestKeys.add(destKey);
+        };
+
+        reserveOutputPath(destPath);
+        if (cls.engine === "glb-dual") {
+          const vs3dDest = destPath.endsWith(".vspk3") ? `${destPath.slice(0, -6)}.vs3d` : `${destPath}.vs3d`;
+          reserveOutputPath(vs3dDest);
+        }
+        planned.push({ ent, cls, destPath });
+      }
+
+      const initialArtifactsCount = Object.keys(vault.artifacts || {}).length;
+      let flushed = false;
+      try {
+        for (const { ent, cls, destPath } of planned) {
+          const res = protectOneFile({
+            inFile: ent.fullPath,
+            relPath: ent.relPath,
+            outPath: destPath,
+            cls,
+            vault,
+            authority,
+            keysPath,
+            registry,
+            context,
+            standalone,
+            hardening: opts.hardening,
+            nativeCliBin,
+            preferNative: opts.preferNative,
+            deferSave: true,
+          });
+
+          counts.total++;
+          if (res.engine === "copy-public") counts.publicCopied++;
+          else if (res.engine === "vspk3-exec") counts.vspk3Exec++;
+          else if (res.engine === "native-elf") counts.nativeElf++;
+          else if (res.engine === "native-bin") counts.nativeBin++;
+          else if (res.engine === "native-vault") counts.nativeVault++;
+          else counts.vspk3++;
+
+          manifestFiles.push({
+            relPath: ent.relPath,
+            outRelPath: path.relative(outDir, res.absOutPath).replace(/\\/g, "/"),
+            engine: res.engine,
+            domain: res.domain,
+            assetId: res.assetId,
+            context,
+            standalone: Boolean(res.standalone),
+            inputBytes: res.inputBytes,
+            outputBytes: res.outputBytes,
+            outputSha256: res.outputSha256,
+            entropyBitsPerByte: res.entropyBitsPerByte,
+          });
+
+          if (res.companionVs3d) {
+            counts.vs3d++;
+            manifestFiles.push({
+              relPath: ent.relPath,
+              outRelPath: path.relative(outDir, res.companionVs3d.absOutPath).replace(/\\/g, "/"),
+              engine: res.companionVs3d.engine,
+              domain: res.companionVs3d.domain,
+              assetId: res.companionVs3d.assetId,
+              context,
+              inputBytes: res.companionVs3d.inputBytes,
+              outputBytes: res.companionVs3d.outputBytes,
+              outputSha256: res.companionVs3d.outputSha256,
+              entropyBitsPerByte: res.companionVs3d.entropyBitsPerByte,
+            });
+          }
+        }
+
+        // Single batched atomic flush of keys.json & workspace registry for the entire directory run.
+        flushVaultAndRegistry(vault, keysPath, registry, opts);
+        flushed = true;
+      } finally {
+        // Persist recovery state for any completed outputs if a later file fails mid-directory.
+        if (!flushed && Object.keys(vault.artifacts || {}).length > initialArtifactsCount) {
+          try {
+            flushVaultAndRegistry(vault, keysPath, registry, opts);
+            ensureExternalVaultReference(outDir, keysPath, true);
+          } catch {}
+        }
+      }
+
+      const manifestPath = path.join(outDir, "vibeslayer.manifest.json");
+      const signedManifest = signManifestEd25519(
+        {
+          version: CONFIG.VERSION,
+          generatedAt: new Date().toISOString(),
+          context,
+          standalone,
+          counts,
+          files: manifestFiles,
+        },
+        vault.signingPrivateKeyPem
+      );
+      writeAtomicPrivate(manifestPath, Buffer.from(JSON.stringify(signedManifest, null, 2), "utf8"), 0o644);
+      ensureExternalVaultReference(outDir, keysPath, true);
+
+      return { manifestPath, counts, allSecretWarnings, registry };
+    },
+    opts
   );
-
-  ensureExternalVaultReference(outDir, keysPath, true);
 
   const selfCheck = await testProtectedTarget(outDir, {
     keysFile: keysPath,
     registryPath: registry.regPath,
+    nativeCliBin,
+    preferNative: opts.preferNative,
   });
   if (!selfCheck.ok) {
-    throw new Error(`Auto-verification failed for directory ${outDir}`);
+    const failedSummary = selfCheck.error
+      ? selfCheck.error
+      : (selfCheck.files || [])
+          .filter((f) => !f.ok)
+          .slice(0, 5)
+          .map((f) => `${f.relPath}: ${f.error || "failed"}`)
+          .join("; ");
+    throw new Error(
+      `Auto-verification failed for directory ${outDir}${failedSummary ? ` (${failedSummary})` : ""}`
+    );
   }
 
   return {

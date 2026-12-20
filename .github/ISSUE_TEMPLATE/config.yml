@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/HusX99/vibe-slayer/security/advisories/new
+    about: Privately report cryptographic, server, or SDK security issues
+  - name: Documentation
+    url: https://vibeslayer.temperature0.org
+    about: Guides, CLI reference, and architecture docs

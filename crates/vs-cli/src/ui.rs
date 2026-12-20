@@ -673,10 +673,34 @@ impl Ui {
         self.write_stderr(&line);
     }
 
-    pub fn finish_error(&self, msg: &str, had_banner: bool) {
-        if self.stderr_tty && !self.json_mode {
+    pub fn finish_error_detail(
+        &self,
+        code: u8,
+        msg: &str,
+        hint: Option<&str>,
+        had_banner: bool,
+        emit_json_error: bool,
+    ) {
+        if emit_json_error {
+            let payload = match hint {
+                Some(h) => serde_json::json!({
+                    "ok": false,
+                    "code": code,
+                    "error": msg,
+                    "hint": h,
+                }),
+                None => serde_json::json!({
+                    "ok": false,
+                    "code": code,
+                    "error": msg,
+                }),
+            };
+            eprintln!("{payload}");
+        } else if self.stderr_tty && !self.json_mode {
             let mut out = String::new();
-            out.push_str("\r\x1b[K");
+            if self.is_animated() {
+                out.push_str("\r\x1b[K");
+            }
             if !had_banner {
                 out.push('\n');
             }
@@ -690,6 +714,23 @@ impl Ui {
                 msg,
                 self.c_reset()
             );
+            if let Some(h) = hint {
+                let wrap_limit = self.cols.saturating_sub(14).max(24);
+                for (idx, line) in wrap_words(h, wrap_limit).into_iter().enumerate() {
+                    let prefix = if idx == 0 { "hint: " } else { "      " };
+                    let _ = writeln!(
+                        out,
+                        "  {}{}{}  {}{}{}{}",
+                        self.c_rail(),
+                        self.sym_bar(),
+                        self.c_reset(),
+                        self.c_dim(),
+                        prefix,
+                        line,
+                        self.c_reset()
+                    );
+                }
+            }
             let _ = writeln!(
                 out,
                 "  {}{}{}\n",
@@ -700,6 +741,9 @@ impl Ui {
             self.write_stderr(&out);
         } else {
             eprintln!("error: {msg}");
+            if let Some(h) = hint {
+                eprintln!("hint: {h}");
+            }
         }
     }
 
@@ -1481,13 +1525,29 @@ fn detect_utf8() -> bool {
     }
 }
 
+fn clamp_cols(cols: usize) -> Option<usize> {
+    if cols >= 40 {
+        Some(cols.min(200))
+    } else {
+        None
+    }
+}
+
 fn detect_cols() -> usize {
-    env::var("COLUMNS")
+    if let Some(env_cols) = env::var("COLUMNS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&c| c >= 40)
-        .map(|c| c.min(200))
-        .unwrap_or(80)
+        .and_then(clamp_cols)
+    {
+        return env_cols;
+    }
+    let tty_cols = terminal_size::terminal_size_of(io::stderr())
+        .and_then(|(terminal_size::Width(w), _)| clamp_cols(usize::from(w)))
+        .or_else(|| {
+            terminal_size::terminal_size_of(io::stdout())
+                .and_then(|(terminal_size::Width(w), _)| clamp_cols(usize::from(w)))
+        });
+    tty_cols.unwrap_or(80)
 }
 
 #[cfg(test)]
@@ -1589,5 +1649,14 @@ mod tests {
         let pb = ui.progress_bytes("Seal", 1024, false);
         pb.set_position(512);
         let _ = pb.finish_ok(None);
+    }
+
+    #[test]
+    fn clamp_cols_enforces_sane_bounds() {
+        assert_eq!(clamp_cols(0), None);
+        assert_eq!(clamp_cols(39), None);
+        assert_eq!(clamp_cols(40), Some(40));
+        assert_eq!(clamp_cols(120), Some(120));
+        assert_eq!(clamp_cols(400), Some(200));
     }
 }

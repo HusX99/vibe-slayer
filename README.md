@@ -66,11 +66,11 @@ vibe-slayer audit-ux ./dist --strict --json
 vibe-slayer website ./dist --out ./site.vsweb --key-out ./site.key --site-id my-app
 vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --allow-anonymous-public-site
 # (For private apps, create a 0600 signing key once and swap --allow-anonymous-public-site:)
-# (umask 077; set -C; openssl rand -hex 32 > ./auth.key)
+# vibe-slayer keygen -o ./auth.key
 # vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8080 --key-file ./site.key --auth-key-file ./auth.key
 
 # Encrypt a large AI model or binary file (creates 0600 key once; fails if key already exists)
-(umask 077; set -C; openssl rand -hex 32 > ./vault.key)
+vibe-slayer keygen -o ./vault.key
 vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 --key-file ./vault.key --asset-id model-v1
 ```
 
@@ -106,8 +106,8 @@ vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 --key-file ./vaul
       Keep proprietary pricing formulas on your server (<code>vibeslayer-policy-kit</code>) and stream rendered 3D views instead of shipping raw <code>.glb</code> meshes, with invisible leak watermarks.
     </td>
     <td width="50%" valign="top">
-      <strong>AI agent skill &amp; secret scanner</strong><br />
-      Scan repos for leaked keys (<code>vibe-slayer scan</code>) and use the bundled coding-agent skill (<code>skills/vibe-slayer/</code>) to choose and verify the right stack.
+      <strong>AI agent skill, SARIF &amp; ops</strong><br />
+      Scan repos for leaked keys (<code>vibe-slayer scan . --format sarif</code>), probe containers with <code>vibe-slayer doctor --probe 127.0.0.1:8080</code>, and use the bundled skill (<code>skills/vibe-slayer/</code>). Native <code>desktop</code> &amp; <code>mobile</code> exports in <code>vibeslayer-suite</code> are provided as <strong>Reference Kits</strong>.
     </td>
   </tr>
 </table>
@@ -128,6 +128,8 @@ vibe-slayer vault seal ./weights.safetensors -o ./weights.vsp3 --key-file ./vaul
 | Seal 256 MiB file | 1,856 to 2,085 MiB/s (~1.8 to 2.0 GiB/s) | ~13 MiB |
 | Unseal 256 MiB file | 1,991 to 2,106 MiB/s (~1.9 to 2.1 GiB/s) | ~13 MiB |
 | Vault + watermark self-test (`demo`) | ~6 ms | Constant |
+
+Reproduce vault streaming benchmarks locally with `node benchmarks/run-vault-bench.js` (latest measured baseline in [`benchmarks/results.json`](benchmarks/results.json)).
 
 </details>
 

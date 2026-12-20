@@ -32,7 +32,7 @@ Quick decision matrix (full breakdown in [references/tool-matrix.md](references/
 
 | Asset / Threat | Primary Tool | Companion Tool | Recommended Posture |
 |---|---|---|---|
-| Static site / SPA / docs against AI scraping & view-source cloning | `vibe-slayer website` + `serve` (`.vsweb v2` AES-256-GCM + WASM worker) | `proxysnare/polymorphic` blind shield (`--hardness hardened`) | **Silent boot** (`requireHumanKinematics: false` + domain-separated cross-route session cookie, e.g. `__Host-vs_s`) |
+| Static site / SPA / docs against AI scraping & view-source cloning | `vibe-slayer website` + `serve` (`.vsweb v2` WebCrypto `SubtleCrypto` AES-256-GCM + ECDH P-256; standalone browser WASM vault available in `crates/vs-web-wasm`) | `proxysnare/polymorphic` blind shield (`--hardness hardened`) | **Silent boot** (`requireHumanKinematics: false` + domain-separated cross-route session cookie, e.g. `__Host-vs_s`) |
 | HTTP API against Burp/Caido Repeater, MITM replay & header tampering | `proxysnare protect` (`PS_ECDH_V2` + honey-canary) | `veilbreak` via `proxysnare/unified` middleware or `proxysnare bundle --unified` | `--mode strict` (or `balanced` if third-party DevTools/extensions must work) |
 | Web app against Playwright, Puppeteer, Firecrawl & anti-detect browsers | `veilbreak protect` (`VB_ATTEST_V2` tickets + progressive IP/subnet bans; `VB_HS_V4` via `proxysnare/unified`) | `proxysnare/unified` for replay-proof API requests & blind server-side telemetry | `--hardness hardened --stealth --no-debug-headers` (hides client globals & debug headers) |
 | AI model weights (`.onnx`, `.safetensors`, `.gguf`) or sensitive binaries | `vibe-slayer vault seal` (`VSPK3 v2` 64-bit STREAM AEAD) | Rust / Go / C99 / Node SDKs | Keep 32-byte key in `0600` `--key-file` or `VIBESLAYER_KEY` env (never `--key` argv in prod) |
@@ -51,22 +51,23 @@ vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8780 --key-file ./site.key --all
 #  when fronted by VeilBreak, set VS_VEILBREAK_KEY / --require-veilbreak-key to require X-VeilBreak-Verified)
 
 # Seal, inspect & unseal AI model weights / binaries (VSPK3 v2 STREAM AEAD)
-[ -e ./vault.key ] || (set -C; umask 077; openssl rand -hex 32 > ./vault.key)
+vibe-slayer keygen -o ./vault.key
 vibe-slayer vault seal ./model.safetensors --out ./model.vsp3 --key-file ./vault.key --asset-id model-v1
 vibe-slayer vault inspect ./model.vsp3 --key-file ./vault.key --asset-id model-v1
 vibe-slayer vault unseal ./model.vsp3 --out ./model.restored --key-file ./vault.key --asset-id model-v1
 
 # Stream 3D .glb assets without shipping raw geometry + trace leaked screenshots
-[ -e ./auth.key ] || (set -C; umask 077; openssl rand -hex 32 > ./auth.key)
-vibe-slayer serve-3d ./models --bind 127.0.0.1:8090 --key-out ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example
-vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key
+vibe-slayer keygen -o ./auth.key
+vibe-slayer serve-3d ./models --bind 127.0.0.1:8090 --key-out ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example --audit-log ./3d-audit.jsonl
+vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key --audit-log ./3d-audit.jsonl
 
-# Mint scoped HMAC-SHA256 bearer grants (for serve / serve-3d) & scan repos for leaked secrets
+# Mint scoped HMAC-SHA256 bearer grants (for serve / serve-3d), run health diagnostics & SARIF scans
 vibe-slayer token mint --key-file ./auth.key --subject buyer-42 --origin my-site --scope web:lease --ttl 300
 vibe-slayer token mint --key-file ./auth.key --subject buyer-42 --origin https://app.example --asset-id hero --scope stream:3d --ttl 300
-vibe-slayer scan .
+vibe-slayer doctor --key-file ./site.key --bundle ./site.vsweb --probe 127.0.0.1:8780
+vibe-slayer scan . --format sarif
 
-# Deterministic Silent-UX, Shield & WCAG Contrast Audit (catches cursor prompts & tablet contrast flaws!)
+# Deterministic Silent-UX, Shield, WCAG Contrast & .vsweb SHELL_CSP Audit
 vibe-slayer audit-ux ./site --strict --json
 
 # Protect an HTTP origin against Burp/Caido Repeater & AI scrapers (use separate --ban-file paths per daemon!)

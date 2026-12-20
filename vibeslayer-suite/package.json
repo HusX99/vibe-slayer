@@ -1,9 +1,20 @@
 {
   "name": "vibeslayer-suite",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "license": "Apache-2.0",
-  "repository": "https://github.com/HusX99/vibe-slayer",
-  "homepage": "https://github.com/HusX99/vibe-slayer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HusX99/vibe-slayer.git",
+    "directory": "vibeslayer-suite"
+  },
+  "bugs": {
+    "url": "https://github.com/HusX99/vibe-slayer/issues"
+  },
+  "homepage": "https://vibeslayer.temperature0.org",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "description": "Multi-asset anti-reverse-engineering protection suite against AI reversing agents (Web, WASM, Data/AI Weights, 3D Spatial, plus Native/Desktop/Mobile reference kits)",
   "keywords": [
     "anti-reverse-engineering",
@@ -19,8 +30,8 @@
     "anti-scraping"
   ],
   "bin": {
-    "vs": "./cli/vs.js",
-    "vibeslayer-auto": "./cli/vs.js"
+    "vs": "cli/vs.js",
+    "vibeslayer-auto": "cli/vs.js"
   },
   "main": "./src/index.js",
   "types": "./src/index.d.ts",

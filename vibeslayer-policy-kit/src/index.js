@@ -6,7 +6,7 @@ const http = require("node:http");
 const VEILBREAK_VERIFIED_AT_SYM = Symbol("vibeslayer.veilbreakVerifiedAt");
 
 const CONFIG = Object.freeze({
-  VERSION: "2.7.0",
+  VERSION: "2.8.0",
   DEFAULT_ENABLED: false,
   DEFAULT_LEASE_TTL_MS: 30_000,
   DEFAULT_REPLAY_WINDOW_MS: 30_000,
@@ -583,6 +583,189 @@ function sealAssetAes256Gcm(plainBytes, keyBytes, aadText = "") {
   return { iv, tag, ciphertext, aad: aadText };
 }
 
+const SEALED_KEY_EXCHANGE_V1 = "ecdh-p256-hkdf-sha256-v1";
+const SEALED_HKDF_INFO_PREFIX = Buffer.from("VS_PK_SEALED_V1|", "utf8");
+const SEALED_HKDF_MAX_INFO_BYTES = 1024;
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_A = P256_P - 3n;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+
+function isValidP256UncompressedPoint(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length !== 65 || buf[0] !== 0x04) return false;
+  const x = BigInt(`0x${buf.subarray(1, 33).toString("hex")}`);
+  const y = BigInt(`0x${buf.subarray(33, 65).toString("hex")}`);
+  if (x >= P256_P || y >= P256_P) return false;
+  const lhs = (y * y) % P256_P;
+  const x2 = (x * x) % P256_P;
+  const x3 = (x2 * x) % P256_P;
+  const ax = (P256_A * x) % P256_P;
+  const rhs = (x3 + ax + P256_B) % P256_P;
+  return lhs === rhs;
+}
+
+function decodeCanonicalBase64Url(raw, expectedBytes, code, fieldLabel) {
+  if (typeof raw !== "string") {
+    throw policyError(code, 400, `${fieldLabel} must be a canonical base64url string`);
+  }
+  if (raw.length % 4 === 1 || !/^[A-Za-z0-9_-]*$/.test(raw)) {
+    throw policyError(code, 400, `${fieldLabel} contains invalid base64url characters`);
+  }
+  const buf = Buffer.from(raw, "base64url");
+  if (buf.toString("base64url") !== raw) {
+    throw policyError(code, 400, `${fieldLabel} must use canonical base64url encoding`);
+  }
+  if (expectedBytes !== null && buf.length !== expectedBytes) {
+    throw policyError(code, 400, `${fieldLabel} must decode to exactly ${expectedBytes} bytes`);
+  }
+  return buf;
+}
+
+function parseP256PubKey(rawB64, code = "INVALID_CLIENT_PUBKEY", fieldLabel = "clientPubKeyB64") {
+  if (typeof rawB64 !== "string") {
+    throw policyError(code, 400, `${fieldLabel} must be a canonical base64/base64url-encoded 65-byte P-256 public key`);
+  }
+  let buf;
+  if (/^[A-Za-z0-9_-]{87}$/.test(rawB64)) {
+    buf = Buffer.from(rawB64, "base64url");
+    if (buf.length !== 65 || buf.toString("base64url") !== rawB64) {
+      throw policyError(code, 400, `${fieldLabel} must use canonical base64url encoding`);
+    }
+  } else if (/^[A-Za-z0-9+/]{87}=?$/.test(rawB64)) {
+    const padded = rawB64.length === 87 ? `${rawB64}=` : rawB64;
+    buf = Buffer.from(padded, "base64");
+    const canon = buf.toString("base64");
+    if (buf.length !== 65 || (canon !== padded && canon.replace(/=+$/, "") !== rawB64)) {
+      throw policyError(code, 400, `${fieldLabel} must use canonical base64 encoding`);
+    }
+  } else {
+    throw policyError(code, 400, `${fieldLabel} must be a canonical base64/base64url-encoded 65-byte P-256 public key`);
+  }
+  if (!isValidP256UncompressedPoint(buf)) {
+    throw policyError(code, 400, `${fieldLabel} must be a valid uncompressed NIST P-256 point`);
+  }
+  return buf;
+}
+
+function buildClientSealedAad(version, actionName, jti, originHeader) {
+  return `v=${encodeURIComponent(String(version || ""))}`
+    + `;act=${encodeURIComponent(String(actionName || ""))}`
+    + `;jti=${encodeURIComponent(String(jti || ""))}`
+    + `;org=${encodeURIComponent(String(originHeader || ""))}`;
+}
+
+function parseClientSealedAad(aad) {
+  if (typeof aad !== "string" || aad.length === 0) return null;
+  const parts = aad.split(";");
+  if (parts.length !== 4) return null;
+  const keys = ["v", "act", "jti", "org"];
+  const out = {};
+  for (let i = 0; i < 4; i++) {
+    const prefix = `${keys[i]}=`;
+    if (!parts[i].startsWith(prefix)) return null;
+    try {
+      out[keys[i]] = decodeURIComponent(parts[i].slice(prefix.length));
+    } catch {
+      return null;
+    }
+  }
+  return out;
+}
+
+function extractLeaseJtiUnverified(leaseToken) {
+  if (typeof leaseToken !== "string") return null;
+  const dot = leaseToken.indexOf(".");
+  if (dot <= 0) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(leaseToken.slice(0, dot), "base64url").toString("utf8"));
+    return typeof claims?.jti === "string" && claims.jti.length > 0 ? claims.jti : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildClientSealedHkdfInfo(aad, clientPubBuf, serverPubBuf) {
+  const aadBuf = Buffer.from(String(aad || ""), "utf8");
+  const totalLen = SEALED_HKDF_INFO_PREFIX.length + 4 + aadBuf.length + 65 + 65;
+  if (totalLen > SEALED_HKDF_MAX_INFO_BYTES) {
+    throw policyError(
+      "INVALID_SEALED_ENVELOPE",
+      400,
+      `client-sealed HKDF info (${totalLen} bytes) exceeds interoperable ${SEALED_HKDF_MAX_INFO_BYTES}-byte limit`
+    );
+  }
+  const out = Buffer.allocUnsafe(totalLen);
+  let off = 0;
+  SEALED_HKDF_INFO_PREFIX.copy(out, off);
+  off += SEALED_HKDF_INFO_PREFIX.length;
+  out.writeUInt32BE(aadBuf.length, off);
+  off += 4;
+  aadBuf.copy(out, off);
+  off += aadBuf.length;
+  clientPubBuf.copy(out, off);
+  off += 65;
+  serverPubBuf.copy(out, off);
+  return out;
+}
+
+function validateSealedEnvelopeCore(envelope, expectedAad) {
+  if (!envelope || typeof envelope !== "object") {
+    throw policyError("INVALID_SEALED_ENVELOPE", 400, "Malformed client-sealed response envelope");
+  }
+  if (envelope.keyExchange !== SEALED_KEY_EXCHANGE_V1) {
+    throw policyError("UNSUPPORTED_KEY_EXCHANGE", 400, "Unsupported client-sealed keyExchange algorithm");
+  }
+  if (typeof envelope.aad !== "string" || envelope.aad.length === 0) {
+    throw policyError("INVALID_SEALED_ENVELOPE", 400, "Missing AAD in client-sealed envelope");
+  }
+  if (expectedAad !== undefined && envelope.aad !== expectedAad) {
+    throw policyError("AAD_MISMATCH", 400, "Client-sealed envelope AAD does not match expected value");
+  }
+  const serverPubBuf = parseP256PubKey(envelope.serverPubKeyB64, "INVALID_SEALED_ENVELOPE", "serverPubKeyB64");
+  const saltBuf = decodeCanonicalBase64Url(envelope.hkdfSalt, 32, "INVALID_SEALED_ENVELOPE", "hkdfSalt");
+  const ivBuf = decodeCanonicalBase64Url(envelope.iv, 12, "INVALID_SEALED_ENVELOPE", "iv");
+  const tagBuf = decodeCanonicalBase64Url(envelope.tag, 16, "INVALID_SEALED_ENVELOPE", "tag");
+  const ctBuf = decodeCanonicalBase64Url(envelope.ciphertext, null, "INVALID_SEALED_ENVELOPE", "ciphertext");
+  return { serverPubBuf, saltBuf, ivBuf, tagBuf, ctBuf };
+}
+
+function unsealClientSealedEnvelope(envelope, clientEcdh, expectedAad) {
+  const { serverPubBuf, saltBuf, ivBuf, tagBuf, ctBuf } = validateSealedEnvelopeCore(envelope, expectedAad);
+  if (!clientEcdh || typeof clientEcdh.computeSecret !== "function" || typeof clientEcdh.getPublicKey !== "function") {
+    throw policyError("INVALID_CLIENT_ECDH", 400, "Expected an active Node crypto.ECDH('prime256v1') instance");
+  }
+  let clientPubBuf;
+  try {
+    const rawPub = clientEcdh.getPublicKey();
+    clientPubBuf = Buffer.isBuffer(rawPub) ? rawPub : Buffer.from(rawPub);
+  } catch {
+    throw policyError("INVALID_CLIENT_ECDH", 400, "Client ECDH keypair is not initialized");
+  }
+  if (!isValidP256UncompressedPoint(clientPubBuf)) {
+    throw policyError("INVALID_CLIENT_ECDH", 400, "Client ECDH key must be an uncompressed NIST P-256 point");
+  }
+  let sharedSecret;
+  let keyBuf;
+  try {
+    try {
+      sharedSecret = clientEcdh.computeSecret(serverPubBuf);
+    } catch {
+      throw policyError("INVALID_SEALED_ENVELOPE", 400, "Failed P-256 ECDH key agreement with serverPubKeyB64");
+    }
+    const infoBuf = buildClientSealedHkdfInfo(envelope.aad, clientPubBuf, serverPubBuf);
+    keyBuf = Buffer.from(crypto.hkdfSync("sha256", sharedSecret, saltBuf, infoBuf, 32));
+    return unsealAssetAes256Gcm({ iv: ivBuf, tag: tagBuf, ciphertext: ctBuf }, keyBuf, envelope.aad);
+  } finally {
+    if (sharedSecret) sharedSecret.fill(0);
+    if (keyBuf) keyBuf.fill(0);
+  }
+}
+
+async function unsealClientSealedEnvelopeWebCrypto(envelope, clientKeyPair, expectedAad, subtleImpl = globalThis.crypto?.subtle) {
+  const { unsealClientSealedEnvelopeWebCrypto: browserUnseal } = await import("./browser.mjs");
+  const plain = await browserUnseal(envelope, clientKeyPair, expectedAad, subtleImpl);
+  return Buffer.from(plain.buffer, plain.byteOffset, plain.byteLength);
+}
+
 function unsealAssetAes256Gcm(envelope, keyBytes, expectedAadText = "") {
   if (!envelope || typeof envelope !== "object") {
     throw policyError("BAD_ENVELOPE", 400, "Missing AES-256-GCM envelope");
@@ -993,7 +1176,7 @@ function createGateway(policy) {
         res.writeHead(204, {
           "access-control-allow-origin": reqOrigin,
           "access-control-allow-methods": "POST, OPTIONS",
-          "access-control-allow-headers": "content-type, authorization, x-vs-origin, x-vs-attest",
+          "access-control-allow-headers": "content-type, authorization, x-vs-origin, x-vs-attest, x-vs-client-pub",
           "access-control-max-age": "600",
           vary: "Origin",
         });
@@ -1079,12 +1262,69 @@ function createGateway(policy) {
         // never break request handling from user telemetry hook
       }
     }
-    let rawParamCandidate = body && typeof body === "object" && body.params !== undefined ? body.params : body;
-    if (body && typeof body === "object" && body.params === undefined && Object.prototype.hasOwnProperty.call(body, "attest")) {
-      const { attest: _ignoredAttest, ...restParams } = body;
-      rawParamCandidate = restParams;
+    let rawParamCandidate =
+      body && typeof body === "object" && !Array.isArray(body) && body.params !== undefined
+        ? body.params
+        : body;
+    if (body && typeof body === "object" && !Array.isArray(body) && body.params === undefined) {
+      const stripAttest = Object.prototype.hasOwnProperty.call(body, "attest");
+      const stripClientPub =
+        action.mode === "client-sealed" && Object.prototype.hasOwnProperty.call(body, "clientPubKeyB64");
+      if (stripAttest || stripClientPub) {
+        const cleaned = { ...body };
+        if (stripAttest) delete cleaned.attest;
+        if (stripClientPub) delete cleaned.clientPubKeyB64;
+        rawParamCandidate = cleaned;
+      }
     }
     const cleanParams = validateActionParams(action.params, rawParamCandidate);
+
+    // For client-sealed actions, validate presence, canonical encoding, and P-256 curve membership
+    // (pure BigInt <5us, zero keygen) BEFORE lease auth, rate limits, or single-use jti consumption.
+    let sealedClientPub = null;
+    if (action.mode === "client-sealed") {
+      const hasBodyPub =
+        body &&
+        typeof body === "object" &&
+        !Array.isArray(body) &&
+        Object.prototype.hasOwnProperty.call(body, "clientPubKeyB64") &&
+        body.clientPubKeyB64 !== undefined;
+      const hdrPub = req.headers["x-vs-client-pub"];
+      const hasHdrPub = hdrPub !== undefined;
+      if (!hasBodyPub && !hasHdrPub) {
+        throw policyError(
+          "CLIENT_PUBKEY_REQUIRED",
+          400,
+          "client-sealed actions require a 65-byte uncompressed P-256 clientPubKeyB64 (body field or x-vs-client-pub header)"
+        );
+      }
+      if (hasBodyPub && typeof body.clientPubKeyB64 !== "string") {
+        throw policyError("INVALID_CLIENT_PUBKEY", 400, "clientPubKeyB64 must be a canonical base64/base64url string");
+      }
+      if (hasHdrPub && typeof hdrPub !== "string") {
+        throw policyError("INVALID_CLIENT_PUBKEY", 400, "x-vs-client-pub header must be a single base64/base64url string");
+      }
+      const bodyPub = hasBodyPub ? body.clientPubKeyB64 : "";
+      const headerPub = hasHdrPub ? hdrPub : "";
+      if (hasBodyPub && bodyPub.length === 0) {
+        throw policyError(
+          "CLIENT_PUBKEY_REQUIRED",
+          400,
+          "client-sealed actions require a 65-byte uncompressed P-256 clientPubKeyB64 (body field or x-vs-client-pub header)"
+        );
+      }
+      if (hasHdrPub && headerPub.length === 0 && !hasBodyPub) {
+        throw policyError(
+          "CLIENT_PUBKEY_REQUIRED",
+          400,
+          "client-sealed actions require a 65-byte uncompressed P-256 clientPubKeyB64 (body field or x-vs-client-pub header)"
+        );
+      }
+      if (bodyPub && headerPub && bodyPub !== headerPub) {
+        throw policyError("INVALID_CLIENT_PUBKEY", 400, "Conflicting clientPubKeyB64 body and x-vs-client-pub header");
+      }
+      sealedClientPub = parseP256PubKey(bodyPub || headerPub, "INVALID_CLIENT_PUBKEY", "clientPubKeyB64");
+    }
 
     let claims = { sub: "anonymous", jti: "public" };
     let pendingLease = null;
@@ -1094,6 +1334,22 @@ function createGateway(policy) {
       pendingLease = validateLeaseForAction(action, token, originHeader, now);
       claims = pendingLease.claims;
     }
+
+    // Validate interoperable <= 1024-byte HKDF info length BEFORE rate-limit/lease consumption or handler execution
+    // (Node 20 caps crypto.hkdfSync info at 1024 bytes).
+    let sealedAad = null;
+    if (action.mode === "client-sealed") {
+      sealedAad = buildClientSealedAad(policy.version, action.name, claims.jti, originHeader);
+      const hkdfInfoLen = SEALED_HKDF_INFO_PREFIX.length + 4 + Buffer.byteLength(sealedAad, "utf8") + 130;
+      if (hkdfInfoLen > SEALED_HKDF_MAX_INFO_BYTES) {
+        throw policyError(
+          "SEALED_METADATA_TOO_LARGE",
+          400,
+          `client-sealed HKDF info (${hkdfInfoLen} bytes) exceeds interoperable ${SEALED_HKDF_MAX_INFO_BYTES}-byte limit`
+        );
+      }
+    }
+
     // Never fall back to attacker-controlled Origin/X-Vs-Origin for rate-limit bucketing (Loop 3 HIGH-4)
     const clientIp = String(req.socket?.remoteAddress || req.ip || "anon").replace(/^::ffff:/i, "");
     const rateSubject = action.mode === "public-preview" ? `ip:${clientIp}` : (claims.sub || clientIp);
@@ -1124,27 +1380,34 @@ function createGateway(policy) {
       const assetBytes = Buffer.isBuffer(rawOut?.assetBytes)
         ? rawOut.assetBytes
         : Buffer.from(JSON.stringify(redactResult(rawOut, action.redactFields)), "utf8");
-      const aad = `v=${policy.version};act=${action.name};jti=${claims.jti};org=${originHeader}`;
-      const contentKey = crypto.hkdfSync(
-        "sha256",
-        gatewaySecret,
-        Buffer.from(claims.jti, "utf8"),
-        Buffer.from(aad, "utf8"),
-        32
-      );
-      const keyBuf = Buffer.from(contentKey);
-      const env = sealAssetAes256Gcm(assetBytes, keyBuf, aad);
-      const resp = {
-        ok: true,
-        mode: "client-sealed",
-        aad,
-        leaseKey: keyBuf.toString("base64url"),
-        iv: env.iv.toString("base64url"),
-        tag: env.tag.toString("base64url"),
-        ciphertext: env.ciphertext.toString("base64url"),
-      };
-      keyBuf.fill(0);
-      const respJson = JSON.stringify(resp);
+      const aad = sealedAad;
+      const serverEcdh = crypto.createECDH("prime256v1");
+      serverEcdh.generateKeys();
+      const sealedServerPub = serverEcdh.getPublicKey();
+      let sealedSharedSecret;
+      let keyBuf;
+      let respJson;
+      try {
+        sealedSharedSecret = serverEcdh.computeSecret(sealedClientPub);
+        const hkdfSalt = crypto.randomBytes(32);
+        const infoBuf = buildClientSealedHkdfInfo(aad, sealedClientPub, sealedServerPub);
+        keyBuf = Buffer.from(crypto.hkdfSync("sha256", sealedSharedSecret, hkdfSalt, infoBuf, 32));
+        const env = sealAssetAes256Gcm(assetBytes, keyBuf, aad);
+        respJson = JSON.stringify({
+          ok: true,
+          mode: "client-sealed",
+          keyExchange: SEALED_KEY_EXCHANGE_V1,
+          aad,
+          serverPubKeyB64: sealedServerPub.toString("base64url"),
+          hkdfSalt: hkdfSalt.toString("base64url"),
+          iv: env.iv.toString("base64url"),
+          tag: env.tag.toString("base64url"),
+          ciphertext: env.ciphertext.toString("base64url"),
+        });
+      } finally {
+        if (sealedSharedSecret) sealedSharedSecret.fill(0);
+        if (keyBuf) keyBuf.fill(0);
+      }
       res.writeHead(200, { ...corsHdrs, "content-type": "application/json", "cache-control": "no-store" });
       res.end(respJson);
       return;
@@ -1252,6 +1515,16 @@ function createClient({
   fetchImpl = globalThis.fetch,
 }) {
   const stealthMode = normalizeAntiStealth(antiStealth);
+  let extraOrigin = "";
+  let extraVsOrigin = "";
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      const low = String(k).toLowerCase();
+      if (low === "origin" && typeof v === "string") extraOrigin = v;
+      else if (low === "x-vs-origin" && typeof v === "string") extraVsOrigin = v;
+    }
+  }
+  const effectiveOrigin = origin || extraOrigin || extraVsOrigin || "";
   function headers() {
     const h = { "content-type": "application/json", ...extraHeaders };
     if (origin) h["x-vs-origin"] = origin;
@@ -1259,13 +1532,16 @@ function createClient({
     return h;
   }
 
-  async function postRaw(actionName, params) {
+  async function postRaw(actionName, params, extraPayload = null) {
     const payload = { params };
+    if (extraPayload && typeof extraPayload === "object") {
+      Object.assign(payload, extraPayload);
+    }
     if (stealthMode !== "off") {
       payload.attest = buildStealthAttestation({
         mode: stealthMode,
         actionName,
-        origin,
+        origin: effectiveOrigin,
         telemetry: telemetry || {},
       });
     }
@@ -1295,14 +1571,25 @@ function createClient({
       return Buffer.from(await res.arrayBuffer());
     },
     async invokeSealed(actionName, params = {}) {
-      const res = await postRaw(actionName, params);
+      const ecdh = crypto.createECDH("prime256v1");
+      ecdh.generateKeys();
+      const clientPubKeyB64 = ecdh.getPublicKey().toString("base64url");
+      const res = await postRaw(actionName, params, { clientPubKeyB64 });
       const body = await res.json();
-      const key = Buffer.from(body.leaseKey, "base64url");
-      try {
-        return unsealAssetAes256Gcm(body, key, body.aad);
-      } finally {
-        key.fill(0);
+      if (body?.mode !== "client-sealed") {
+        throw policyError("INVALID_SEALED_ENVELOPE", 502, "Response is not a client-sealed envelope");
       }
+      const parsedAad = parseClientSealedAad(body?.aad);
+      const expectedJti = extractLeaseJtiUnverified(leaseToken);
+      if (
+        !parsedAad ||
+        parsedAad.act !== actionName ||
+        parsedAad.org !== effectiveOrigin ||
+        (expectedJti && parsedAad.jti !== expectedJti)
+      ) {
+        throw policyError("AAD_MISMATCH", 502, "Client-sealed response AAD does not match invoked action, origin, or lease");
+      }
+      return unsealClientSealedEnvelope(body, ecdh);
     },
   };
 }
@@ -1552,4 +1839,6 @@ module.exports = {
   buildBoundingBoxPreviewGlb,
   sealAssetAes256Gcm,
   unsealAssetAes256Gcm,
+  unsealClientSealedEnvelope,
+  unsealClientSealedEnvelopeWebCrypto,
 };

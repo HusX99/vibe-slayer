@@ -2,9 +2,9 @@
 
 [Back to README](../README.md)
 
-Every tagged GitHub Release (`v*`) publishes portable binaries and native packages for Linux (`amd64` and `arm64`), Windows (`x86_64`), and macOS (`arm64`), licensed under Apache License 2.0.
+Every tagged GitHub Release (`v*`) publishes reproducible, signed binaries, native Linux packages, and multi-arch OCI container images for Linux (`amd64` and `arm64`), Windows (`x86_64`), and macOS (`arm64`), licensed under Apache License 2.0.
 
-## 1. Release artifacts
+## Release artifacts
 
 | Artifact | Compatibility |
 | :--- | :--- |
@@ -14,16 +14,29 @@ Every tagged GitHub Release (`v*`) publishes portable binaries and native packag
 | `vibe-slayer-v<ver>-x86_64-pc-windows-msvc.zip` | Windows `vibe-slayer.exe` + `vibeslayer.dll` (+ `vibeslayer.dll.lib`) + `vibeslayer.h` |
 | `vibe-slayer-v<ver>-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon `vibe-slayer` + `libvibeslayer.dylib` + `vibeslayer.h` |
 | `.deb`, `.rpm`, `.apk` (`amd64` / `arm64`) | Native distro packages installing `/usr/bin/vibe-slayer`, `/usr/include/vibeslayer.h`, and docs in `/usr/share/doc/vibe-slayer/` |
+| `ghcr.io/husx99/vibe-slayer:v<ver>` | Multi-arch (`linux/amd64`, `linux/arm64`) distroless static OCI image (`USER 65532:65532`, built-in `doctor --probe` `HEALTHCHECK`) |
+| `vibe-slayer-sbom.cdx.json` | CycloneDX SBOM generated during the release build |
 
-## 2. Verify downloads
+## Verify downloads & provenance
 
-Always check release files against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/HusX99/vibe-slayer/releases):
+Verify checksums, keyless OIDC Cosign signatures, and SLSA build provenance from [GitHub Releases](https://github.com/HusX99/vibe-slayer/releases):
 
 ```bash
+# Verify archive checksums
 sha256sum --ignore-missing -c SHA256SUMS.txt
+
+# Verify keyless OIDC Cosign signature on SHA256SUMS.txt
+cosign verify-blob \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/HusX99/vibe-slayer/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  SHA256SUMS.txt
+
+# Verify GitHub SLSA build provenance attestation
+gh attestation verify ./vibe-slayer-v<ver>-x86_64-unknown-linux-musl.tar.gz --repo HusX99/vibe-slayer
 ```
 
-## 3. Install by platform
+## Install by platform
 
 ### Debian & Ubuntu (`.deb`)
 
@@ -52,7 +65,7 @@ vibe-slayer --version
 
 ### Arch Linux (AUR)
 
-Package template: [`packaging/aur/PKGBUILD`](../packaging/aur/PKGBUILD).
+Package template: [`packaging/aur/PKGBUILD`](../packaging/aur/PKGBUILD) (checksums are synced from `SHA256SUMS.txt` on release, or populated locally with `updpkgsums`).
 
 ```bash
 updpkgsums
@@ -79,10 +92,19 @@ nix run github:HusX99/vibe-slayer -- demo
 nix profile install github:HusX99/vibe-slayer
 ```
 
-### Rust (`cargo-binstall`)
+### Rust (`crates.io` & `cargo-binstall`)
 
 ```bash
 cargo binstall vibeslayer-core
+# Or install from crates.io:
+cargo install --locked vibeslayer-core
+```
+
+### Node.js SDKs (`npm`)
+
+```bash
+npm install vibeslayer-suite
+npm install vibeslayer-policy-kit
 ```
 
 ### Windows (Scoop)
@@ -95,38 +117,44 @@ scoop install husx99/vibe-slayer
 vibe-slayer --version
 ```
 
-## 4. Building Linux packages locally
+### Docker / OCI & `systemd`
+
+The distroless OCI image includes a built-in zero-dependency loopback health probe (`vibe-slayer doctor --probe 127.0.0.1:8080`):
+
+```bash
+docker run --rm ghcr.io/husx99/vibe-slayer:latest --version
+```
+
+For Linux servers running `.vsweb` directly under `systemd`, see the hardened template unit [`packaging/systemd/vibe-slayer@.service`](../packaging/systemd/vibe-slayer@.service) (`DynamicUser=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes`, `LoadCredential`).
+
+## Building Linux packages locally
 
 Requires Docker and pinned `nFPM v2.49.0` (`packaging/nfpm.yaml`):
 
 ```bash
-# 1. Download and verify nFPM v2.49.0
+# Download and verify nFPM v2.49.0
 NFPM_URL="https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz"
 NFPM_SHA256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
 curl -fsSL "$NFPM_URL" -o /tmp/nfpm.tar.gz
 echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
 tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
 
-# 2. Build static musl CLI in Alpine 3.21
+# Build static musl CLI in rust:1-alpine3.22 (aligned with Dockerfile and release.yml)
 docker run --rm -v "$PWD:/work:ro" -v /tmp/vs-musl-target:/target -w /work \
-  -e CARGO_TARGET_DIR=/target -e RUSTFLAGS="-C target-feature=+crt-static" \
-  alpine:3.21 sh -euxc '
-    apk add --no-cache musl-dev gcc build-base curl ca-certificates
-    curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-    export PATH="$HOME/.cargo/bin:$PATH"
+  -e CARGO_TARGET_DIR=/target \
+  -e CARGO_INCREMENTAL=0 \
+  -e RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/work=/src --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup" \
+  rust:1-alpine3.22 sh -euxc '
     cargo build --locked --release --target x86_64-unknown-linux-musl --bin vibe-slayer
   '
 
-# 3. Package .deb, .rpm, and .apk (normalizes prerelease suffix for APK like release.yml)
+# Package .deb, .rpm, and .apk
 mkdir -p /tmp/vs-pkg
 export VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
-APK_VERSION="$(printf '%s' "$VERSION" | sed 's/-\([a-zA-Z]*\)\.\([0-9]\)/-\1\2/')"
 export ARCH="amd64"
 export BIN_PATH="/tmp/vs-musl-target/x86_64-unknown-linux-musl/release/vibe-slayer"
 envsubst < packaging/nfpm.yaml > /tmp/vs-pkg/nfpm.rendered.yaml
-for fmt in deb rpm; do
+for fmt in deb rpm apk; do
   /tmp/nfpm package --config /tmp/vs-pkg/nfpm.rendered.yaml --packager "$fmt" --target /tmp/vs-pkg/
 done
-VERSION="$APK_VERSION" envsubst < packaging/nfpm.yaml > /tmp/vs-pkg/nfpm-apk.rendered.yaml
-/tmp/nfpm package --config /tmp/vs-pkg/nfpm-apk.rendered.yaml --packager apk --target /tmp/vs-pkg/
 ```

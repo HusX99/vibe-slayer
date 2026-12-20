@@ -5,13 +5,13 @@
 FROM gcr.io/distroless/static-debian12:nonroot
 
 ARG TARGETARCH
-ARG VERSION="2.7.0"
+ARG VERSION="2.8.0"
 ARG REVISION=""
 ARG CREATED=""
 
 LABEL org.opencontainers.image.title="vibe-slayer" \
       org.opencontainers.image.description="Anti-vibe-RE CLI: ring-backed AEAD vaults, sealed web/3D servers, and blind leak tracing" \
-      org.opencontainers.image.url="https://github.com/HusX99/vibe-slayer" \
+      org.opencontainers.image.url="https://vibeslayer.temperature0.org" \
       org.opencontainers.image.source="https://github.com/HusX99/vibe-slayer" \
       org.opencontainers.image.documentation="https://github.com/HusX99/vibe-slayer#readme" \
       org.opencontainers.image.vendor="HusX99" \
@@ -24,5 +24,7 @@ COPY --chmod=0755 ${TARGETARCH}/vibe-slayer /usr/local/bin/vibe-slayer
 COPY --chmod=0644 LICENSE /usr/share/licenses/vibe-slayer/LICENSE
 
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+      CMD ["/usr/local/bin/vibe-slayer", "doctor", "--probe", "auto"]
 ENTRYPOINT ["/usr/local/bin/vibe-slayer"]
 CMD ["--help"]

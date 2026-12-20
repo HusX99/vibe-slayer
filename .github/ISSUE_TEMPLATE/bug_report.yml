@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a reproducible bug in VibeSlayer CLI, server, vault, or SDKs
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you believe you found a **security vulnerability**, please do **not** open a public issue. Report it privately via [GitHub Security Advisories](https://github.com/HusX99/vibe-slayer/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: VibeSlayer version
+      description: Output of `vibe-slayer --version` or npm package version
+      placeholder: e.g. 2.8.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS & architecture
+      placeholder: e.g. Linux x86_64 (Debian 13), macOS arm64, Windows 11 x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal commands or code snippet to reproduce the issue
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

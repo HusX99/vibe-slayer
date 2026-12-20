@@ -14,7 +14,7 @@
 
 services:
   vibe-slayer:
-    image: ghcr.io/husx99/vibe-slayer:${VIBESLAYER_VERSION:-v2.7.0}
+    image: ghcr.io/husx99/vibe-slayer:${VIBESLAYER_VERSION:-v2.8.0}
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -31,6 +31,12 @@ services:
       - --bind
       - 0.0.0.0:8080
       - --allow-anonymous-public-site
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/vibe-slayer", "doctor", "--probe", "127.0.0.1:8080"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     networks:
       - internal
     restart: unless-stopped
@@ -63,7 +69,8 @@ services:
     ports:
       - "127.0.0.1:8081:8081"
     depends_on:
-      - vibe-slayer
+      vibe-slayer:
+        condition: service_healthy
     networks:
       - internal
       - edge

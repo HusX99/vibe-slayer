@@ -7,19 +7,31 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use commands::security::{self, TokenCommands};
+use commands::security::{self, DoctorArgs, TokenCommands};
 use commands::stream3d::{self, Serve3dArgs, Trace3dArgs};
 use commands::vault::{self, PackArgs, PackV3Args, UnsealArgs, UnsealV3Args, VaultCommands};
 use commands::web::{self, ServeArgs, WebsiteArgs};
-use commands::{CmdResult, RunCtx};
+use commands::{oracle_safe_error_hint, CmdResult, OutputFormat, RunCtx};
 use ui::Ui;
 use vibeslayer_core::VERSION;
+
+const CLI_AFTER_HELP: &str = "\
+Command Groups:
+  Web & .vsweb         website, serve, audit-ux
+  Vaults & AI Models   vault (seal, inspect, unseal)
+  3D & Forensics       serve-3d, trace-3d
+  Security & Ops       keygen, doctor, token, scan, demo, version
+  Natural Language     explain, ask
+
+Tip: Pass --json for machine-readable output (and structured JSON errors on stderr),
+or --no-anim / VIBESLAYER_NO_ANIM=1 to disable interactive terminal animations.";
 
 #[derive(Parser)]
 #[command(
     name = "vibe-slayer",
     version = VERSION,
-    about = "Anti-vibe-RE CLI: AEAD vaults, sealed web/3D servers, and blind leak tracing"
+    about = "Anti-vibe-RE CLI: AEAD vaults, sealed web/3D servers, and blind leak tracing",
+    after_help = CLI_AFTER_HELP
 )]
 pub(crate) struct Cli {
     /// Emit machine-readable JSON output (disables interactive terminal animations)
@@ -66,21 +78,37 @@ enum Commands {
         action: TokenCommands,
     },
 
+    /// Generate a fresh CSPRNG 256-bit key file with 0600 permissions (never prints secret to stdout)
+    Keygen {
+        /// Output key file path (fails closed if the file already exists)
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+    },
+
+    /// Run offline key/bundle/env diagnostics or distroless loopback `/healthz` probes
+    Doctor(DoctorArgs),
+
     /// Scan a file or directory for accidental hardcoded secrets and private keys
     Scan {
         /// File or directory to audit
         path: PathBuf,
+        /// Output format (text, json, sarif)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
     },
 
-    /// Audit a web/shield directory for blocking cursor prompts, session continuity, clean URLs & WCAG contrast
+    /// Audit a web/shield directory for blocking cursor prompts, session continuity, clean URLs, WCAG contrast & .vsweb CSP readiness
     #[command(name = "audit-ux", alias = "audit_ux")]
     AuditUx {
         /// Site or sealed-deployment directory to audit
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Treat warnings (e.g. missing cross-route session cookie) as non-zero failures
+        /// Treat warnings (e.g. missing cross-route session cookie or .vsweb CSP readiness notes) as non-zero failures
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// Output format (text, json, sarif)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
     },
 
     /// Preview the exact CLI command for a plain-English request without executing it
@@ -97,16 +125,16 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// [Compat] Seal a file into legacy VSPK2 container (audited ring ChaCha20-Poly1305)
+    /// [Compat, deprecated in v3.0 — use `vault seal`] Seal a file into legacy VSPK2 container
     Pack(PackArgs),
 
-    /// [Compat] Unseal a legacy VSPK2 container
+    /// [Compat, deprecated in v3.0 — use `vault unseal`] Unseal a legacy VSPK2 container
     Unseal(UnsealArgs),
 
-    /// [Compat] Seal a file into VSPK3 (defaults to v1 for C/Go interop; pass --v2 for 64-bit STREAM)
+    /// [Compat, deprecated in v3.0 — use `vault seal`] Seal a file into VSPK3 (defaults to v1; pass --v2 for 64-bit STREAM)
     PackV3(PackV3Args),
 
-    /// [Compat] Unseal VSPK3 v1 or VSPK3 v2 STREAM (auto-detected)
+    /// [Compat, deprecated in v3.0 — use `vault unseal`] Unseal VSPK3 v1 or VSPK3 v2 STREAM (auto-detected)
     UnsealV3(UnsealV3Args),
 }
 
@@ -133,8 +161,14 @@ pub(crate) async fn run_async(
         Commands::Website(args) => web::run_website(args, &mut ctx),
         Commands::Serve(args) => web::run_serve(args, &mut ctx).await,
         Commands::Token { action } => security::run_token(action, &mut ctx),
-        Commands::Scan { path } => security::run_scan(path, &mut ctx),
-        Commands::AuditUx { path, strict } => web::run_audit_ux(path, strict, &mut ctx),
+        Commands::Keygen { out } => security::run_keygen(out, &mut ctx),
+        Commands::Doctor(args) => security::run_doctor(args, &mut ctx),
+        Commands::Scan { path, format } => security::run_scan(path, format, &mut ctx),
+        Commands::AuditUx {
+            path,
+            strict,
+            format,
+        } => web::run_audit_ux(path, strict, format, &mut ctx),
         Commands::Explain { sentence } => security::run_explain(sentence, &mut ctx),
         Commands::Ask { sentence, dry_run } => security::run_ask(sentence, dry_run, &mut ctx).await,
         Commands::Pack(args) => vault::run_pack(args, &mut ctx),
@@ -148,19 +182,43 @@ pub(crate) async fn run_async(
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("warn,vs_server::audit=info")
+            }),
         )
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
-    let ui = Ui::detect(cli.json, cli.no_anim);
+    let emit_json_error = cli.json
+        || matches!(
+            cli.command,
+            Commands::Scan {
+                format: Some(OutputFormat::Json),
+                ..
+            } | Commands::AuditUx {
+                format: Some(OutputFormat::Json),
+                ..
+            }
+        );
+    let machine_output = emit_json_error
+        || matches!(
+            cli.command,
+            Commands::Scan {
+                format: Some(OutputFormat::Sarif),
+                ..
+            } | Commands::AuditUx {
+                format: Some(OutputFormat::Sarif),
+                ..
+            }
+        );
+    let ui = Ui::detect(machine_output, cli.no_anim);
     let mut banner_shown = false;
     match run_async(cli, &ui, false, &mut banner_shown).await {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
-            ui.finish_error(&msg, banner_shown);
+            let hint = oracle_safe_error_hint(&msg);
+            ui.finish_error_detail(code, &msg, hint, banner_shown, emit_json_error);
             ExitCode::from(code)
         }
     }
@@ -176,6 +234,18 @@ mod tests {
     fn every_vs_nl_plan_parses_cleanly_in_clap_cli() {
         let samples = [
             "run demo",
+            "generate key ./vault.key",
+            "generate key for ./weights.safetensors",
+            "keygen .",
+            "doctor probe 127.0.0.1:8080",
+            "healthz localhost:8780",
+            "doctor ./site.key ./site.vsweb",
+            "doctor health check on port 8080",
+            "doctor check",
+            "check health of ./site",
+            "audit website health and contrast ./site",
+            "scan for new key leaks ./repo",
+            "create a new bundle website ./dist with key",
             "stream ./hero.glb on port 8790",
             "trace watermark in ./leaked.png",
             "seal ./weights.safetensors",
@@ -239,6 +309,11 @@ mod tests {
         let cases: &[&[&str]] = &[
             &["vibe-slayer", "version"],
             &["vibe-slayer", "demo"],
+            &["vibe-slayer", "keygen", "-o", "./site.key"],
+            &["vibe-slayer", "doctor"],
+            &["vibe-slayer", "doctor", "--probe", "127.0.0.1:8080"],
+            &["vibe-slayer", "scan", ".", "--format", "sarif"],
+            &["vibe-slayer", "audit-ux", "./site", "--format", "sarif"],
             &["vibe-slayer", "serve3d", "./hero.glb"],
             &["vibe-slayer", "trace3d", "-i", "./leak.png"],
             &["vibe-slayer", "audit_ux", "./site", "--strict"],

@@ -3,8 +3,14 @@ name = "vs-3d"
 description = "Spec-compliant glTF 2.0 scene-graph ingestion, anti-3DGS camera defense, spherical view-coverage budgets, and multi-SKU server-side PBR rendering"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vs-3d"
+keywords = ["gltf", "3d", "rendering", "pbr", "security"]
+categories = ["rendering", "graphics"]
 
 [lints]
 workspace = true

@@ -1,9 +1,20 @@
 {
   "name": "vibeslayer-policy-kit",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "license": "Apache-2.0",
-  "repository": "https://github.com/HusX99/vibe-slayer",
-  "homepage": "https://github.com/HusX99/vibe-slayer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HusX99/vibe-slayer.git",
+    "directory": "vibeslayer-policy-kit"
+  },
+  "bugs": {
+    "url": "https://github.com/HusX99/vibe-slayer/issues"
+  },
+  "homepage": "https://vibeslayer.temperature0.org",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "description": "Source-configured anti-reverse-engineering API policy gateway with server-only execution, strict param schemas, field redaction, opt-in antiStealth, and AES-256-GCM lease sealing",
   "keywords": [
     "anti-reverse-engineering",
@@ -21,6 +32,12 @@
     ".": {
       "types": "./src/index.d.ts",
       "default": "./src/index.js"
+    },
+    "./browser": {
+      "types": "./src/browser.d.ts",
+      "browser": "./src/browser.mjs",
+      "import": "./src/browser.mjs",
+      "default": "./src/browser.mjs"
     },
     "./package.json": "./package.json"
   },

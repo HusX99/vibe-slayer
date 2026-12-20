@@ -263,16 +263,61 @@ test("4. Auto unseal containment rejects symlink/traversal & web/loader.rs loade
     assert.match(src, /if \(!oldScript\.hasAttribute\('async'\)\)\s*\{\s*nextScript\.async = false;/);
     assert.match(src, /if \(!isExecutableScript\(bodyScript\)\) continue;/);
     assert.match(src, /if \(!isExecutableScript\(headScript\)\)\s*\{\s*document\.head\.appendChild\(headScript\.cloneNode\(true\)\);/);
+
+    // Verify multi-page HTML entry resolver (resolveEntryHtmlPath) handles nested static pages, .html paths, traversal & SPA fallback
+    const resStart = src.indexOf("function resolveEntryHtmlPath(keys) {");
+    const resEnd = src.indexOf("function copySafeElementAttrs(", resStart);
+    assert.ok(resStart > 0 && resEnd > resStart, "Expected resolveEntryHtmlPath in loader.rs");
+    const resolveEntryHtmlPath = new Function(
+      "location",
+      `${src.slice(resStart, resEnd)}\nreturn resolveEntryHtmlPath;`
+    );
+    const keyMap = new Map([
+      ["index.html", {}],
+      ["about/index.html", {}],
+      ["pricing.html", {}],
+      ["docs/guide/index.html", {}],
+    ]);
+    assert.equal(resolveEntryHtmlPath({ pathname: "/" })(keyMap), "index.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/about" })(keyMap), "about/index.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/about/" })(keyMap), "about/index.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/pricing" })(keyMap), "pricing.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/pricing.html" })(keyMap), "pricing.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/docs/guide/" })(keyMap), "docs/guide/index.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/spa/unknown-route" })(keyMap), "index.html");
+    assert.equal(resolveEntryHtmlPath({ pathname: "/../about" })(keyMap), "about/index.html");
+
+    // Verify normalizeBundlePath percent-decodes URL segments cleanly while blocking encoded traversal
+    // and preserving canonical keys when decodeSegments=false (no double-decoding a%20b.png)
+    const normStart = src.indexOf("function normalizeBundlePath(rawPath, baseDir = '', decodeSegments = true) {");
+    const normEnd = src.indexOf("function dirnameOf(", normStart);
+    assert.ok(normStart > 0 && normEnd > normStart, "Expected normalizeBundlePath in loader.rs");
+    const normalizeBundlePath = new Function(`${src.slice(normStart, normEnd)}\nreturn normalizeBundlePath;`)();
+    assert.equal(normalizeBundlePath("./hero%20banner.png", "docs/guide"), "docs/guide/hero banner.png");
+    assert.equal(normalizeBundlePath("../caf%C3%A9.woff2", "docs/guide"), "docs/café.woff2");
+    assert.equal(normalizeBundlePath("/assets/foo%2Fbar.js", ""), null);
+    assert.equal(normalizeBundlePath("%2e%2e/secret.txt", ""), null);
+    assert.equal(normalizeBundlePath("./sub.png", "dir%20literal"), "dir%20literal/sub.png");
+    assert.equal(normalizeBundlePath("a%2520b.png", "", true), "a%20b.png");
+    assert.equal(normalizeBundlePath("a%20b.png", "", false), "a%20b.png");
   }
 
-  // Verify autoProtect.unsealTarget rejects path-traversal AND dangling symlink manifest entries
+  // Verify autoProtect.unsealTarget rejects unsigned manifests, path-traversal, AND dangling symlink manifest entries
+  const { signManifestEd25519 } = require("../src/auto/registry.js");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-fuzz-containment-"));
   try {
     const masterKeyHex = crypto.randomBytes(32).toString("hex");
+    const kp = crypto.generateKeyPairSync("ed25519");
+    const signingPrivateKeyPem = kp.privateKey.export({ type: "pkcs8", format: "pem" });
+    const signingPublicKeyPem = kp.publicKey.export({ type: "spki", format: "pem" });
     const keysDir = path.join(tmpDir, ".vibeslayer");
     fs.mkdirSync(keysDir, { recursive: true });
     const keysFile = path.join(keysDir, "keys.json");
-    fs.writeFileSync(keysFile, JSON.stringify({ masterKeyHex, entries: {} }), "utf8");
+    fs.writeFileSync(
+      keysFile,
+      JSON.stringify({ masterKeyHex, signingPrivateKeyPem, signingPublicKeyPem, artifacts: {} }),
+      "utf8"
+    );
     const vaultDir = path.join(tmpDir, "bad-protected");
     fs.mkdirSync(vaultDir, { recursive: true });
     const sealedBlob = suite.autoProtect.sealVspk3V2Buffer(
@@ -283,40 +328,61 @@ test("4. Auto unseal containment rejects symlink/traversal & web/loader.rs loade
       Buffer.from("pwned")
     );
     fs.writeFileSync(path.join(vaultDir, "entry0.vspk"), sealedBlob);
+    const traversalManifest = {
+      files: [
+        {
+          relPath: "../escape.txt",
+          outRelPath: "entry0.vspk",
+          engine: "vspk3-v2",
+          domain: "asset",
+          assetId: "../escape.txt",
+          context: "vs-auto",
+        },
+      ],
+    };
+    // Unsigned manifest MUST fail closed immediately
+    fs.writeFileSync(path.join(vaultDir, "vibeslayer.manifest.json"), JSON.stringify(traversalManifest));
+    const outDir = path.join(tmpDir, "out");
+    assert.throws(
+      () => suite.autoProtect.unsealTarget(vaultDir, { keysFile, outPath: outDir }),
+      /MANIFEST_SIGNATURE_INVALID/
+    );
+    // Even a validly signed manifest with path traversal MUST be rejected by containment
     fs.writeFileSync(
       path.join(vaultDir, "vibeslayer.manifest.json"),
-      JSON.stringify({
-        files: [
-          {
-            relPath: "../escape.txt",
-            outRelPath: "entry0.vspk",
-            engine: "vspk3-v2",
-            domain: "asset",
-            assetId: "../escape.txt",
-            context: "vs-auto",
-          },
-        ],
-      })
+      JSON.stringify(signManifestEd25519(traversalManifest, signingPrivateKeyPem))
     );
-    const outDir = path.join(tmpDir, "out");
     assert.throws(
       () => suite.autoProtect.unsealTarget(vaultDir, { keysFile, outPath: outDir }),
       /traversal|outside|escape|invalid/i
     );
     assert.equal(fs.existsSync(path.join(tmpDir, "escape.txt")), false);
 
-    // Dangling symlink inside outDir MUST also be rejected (lstatSync, not existsSync!)
+    // Dangling symlink inside outDir MUST also be rejected even on a validly signed manifest (lstatSync!)
     if (process.platform !== "win32") {
       const symOut = path.join(tmpDir, "sym-out");
       fs.mkdirSync(symOut, { recursive: true });
       const outsideNew = path.join(tmpDir, "created-outside.txt");
       fs.symlinkSync(outsideNew, path.join(symOut, "innocent.txt"));
-      fs.writeFileSync(path.join(vaultDir, "pub.txt"), "hello", "utf8");
+      const pubBytes = Buffer.from("hello", "utf8");
+      fs.writeFileSync(path.join(vaultDir, "pub.txt"), pubBytes);
       fs.writeFileSync(
         path.join(vaultDir, "vibeslayer.manifest.json"),
-        JSON.stringify({
-          files: [{ relPath: "innocent.txt", outRelPath: "pub.txt", engine: "copy-public" }],
-        })
+        JSON.stringify(
+          signManifestEd25519(
+            {
+              files: [
+                {
+                  relPath: "innocent.txt",
+                  outRelPath: "pub.txt",
+                  engine: "copy-public",
+                  outputSha256: crypto.createHash("sha256").update(pubBytes).digest("hex"),
+                },
+              ],
+            },
+            signingPrivateKeyPem
+          )
+        )
       );
       assert.throws(
         () => suite.autoProtect.unsealTarget(vaultDir, { keysFile, outPath: symOut }),

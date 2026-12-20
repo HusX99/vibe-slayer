@@ -9,6 +9,8 @@ const { spawn } = require("node:child_process");
 const { deriveAssetKey32, unpackVspk } = require("../core/authority.js");
 const spatial3dProduct = require("../products/spatial3d.js");
 const {
+  HEX_KEY_64_RE,
+  copyFileAtomicWithStats,
   ensureNativeBinary,
   sha256Buf,
   sha256File,
@@ -17,11 +19,13 @@ const {
   writeAtomicPrivate,
 } = require("./vspk3.js");
 const {
+  flushVaultAndRegistry,
   loadJsonIfExists,
+  loadRegularJsonIfExists,
   loadWorkspaceRegistry,
   resolveKnownMetadata,
-  saveWorkspaceRegistry,
-  writePrivateJson,
+  verifyManifestEd25519,
+  withVaultLock,
 } = require("./registry.js");
 const { resolveContainedPath } = require("./scanner.js");
 
@@ -349,12 +353,28 @@ function unsealTarget(targetPath, opts = {}) {
   }
 
   const manifestPath = path.join(absTarget, "vibeslayer.manifest.json");
-  const manifest = loadJsonIfExists(manifestPath);
+  let manifestLst = null;
+  try {
+    manifestLst = fs.lstatSync(manifestPath);
+  } catch {
+    manifestLst = null;
+  }
+  if (!manifestLst) {
+    throw new Error(`No vibeslayer.manifest.json found in ${absTarget}`);
+  }
+  if (manifestLst.isSymbolicLink() || !manifestLst.isFile()) {
+    throw new Error("MANIFEST_SIGNATURE_INVALID: MANIFEST_SYMLINK_OR_NON_REGULAR");
+  }
+  const manifest = loadRegularJsonIfExists(manifestPath);
   if (!manifest || !Array.isArray(manifest.files)) {
     throw new Error(`No vibeslayer.manifest.json found in ${absTarget}`);
   }
   if (!ctx.vault?.masterKeyHex) {
     throw new Error(`No keys.json found for ${absTarget}. Pass --keys <path/to/.vibeslayer/keys.json>.`);
+  }
+  const sigCheck = verifyManifestEd25519(manifest, ctx.vault.signingPublicKeyPem);
+  if (!sigCheck.valid) {
+    throw new Error(`MANIFEST_SIGNATURE_INVALID: ${sigCheck.error}`);
   }
 
   const destDir = opts.outPath
@@ -364,6 +384,7 @@ function unsealTarget(targetPath, opts = {}) {
       : `${absTarget}-unsealed`;
   fs.mkdirSync(destDir, { recursive: true });
 
+  const preloaded = { vault: ctx.vault, keysPath: ctx.keysPath, registry: ctx.registry };
   const restored = [];
   const skippedExecutables = [];
   for (const mf of manifest.files) {
@@ -372,9 +393,15 @@ function unsealTarget(targetPath, opts = {}) {
       continue;
     }
     const dstFile = resolveContainedPath(destDir, mf.relPath);
-    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
     if (mf.engine === "copy-public") {
-      fs.copyFileSync(srcFile, dstFile);
+      if (typeof mf.outputSha256 !== "string" || !HEX_KEY_64_RE.test(mf.outputSha256)) {
+        throw new Error(`COPY_PUBLIC_DIGEST_MISSING: missing valid outputSha256 for ${mf.relPath}`);
+      }
+      fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+      copyFileAtomicWithStats(srcFile, dstFile, {
+        mode: 0o644,
+        expectedSha256: mf.outputSha256,
+      });
       restored.push({ relPath: mf.relPath, status: "copied", sha256Match: true });
       continue;
     }
@@ -387,7 +414,12 @@ function unsealTarget(targetPath, opts = {}) {
       });
       continue;
     }
-    const fCtx = resolveKnownMetadata(srcFile, { ...opts, keysFile: ctx.keysPath || opts.keysFile });
+    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+    const fCtx = resolveKnownMetadata(srcFile, {
+      ...opts,
+      keysFile: ctx.keysPath || opts.keysFile,
+      preloaded,
+    });
     const outMode = mf.engine === "vspk3-exec" ? 0o700 : 0o600;
     const expectedSha = fCtx.entry?.originalSha256;
     const { actualSha } = unsealVerifiedAtomic(
@@ -481,29 +513,31 @@ function watermarkModel(vs3dPath, opts = {}) {
     writeAtomicPrivate(outPositions, outBuf, 0o600);
 
     if (buyer && ctx.keysPath) {
-      ctx.vault.buyers = ctx.vault.buyers || {};
-      ctx.vault.buyers[wmIdHex] = buyer;
-      const posSha = sha256Buf(outBuf);
-      ctx.vault.watermarks = ctx.vault.watermarks || {};
-      ctx.vault.watermarks[posSha] = {
-        assetId: ctx.entry.assetId,
-        ownerRefPath: ctx.entry.ownerRefPath,
-        wmIdHex,
-        buyer,
-        coords: emb.positionsInt16.length,
-      };
-      writePrivateJson(ctx.keysPath, ctx.vault);
-      if (ctx.registry && ctx.registry.regPath) {
-        ctx.registry.data.watermarks[posSha] = {
-          keysFile: ctx.keysPath,
+      withVaultLock(ctx.keysPath, () => {
+        const latestVault = loadRegularJsonIfExists(ctx.keysPath) || ctx.vault;
+        latestVault.buyers = latestVault.buyers || {};
+        latestVault.buyers[wmIdHex] = buyer;
+        const posSha = sha256Buf(outBuf);
+        latestVault.watermarks = latestVault.watermarks || {};
+        latestVault.watermarks[posSha] = {
           assetId: ctx.entry.assetId,
           ownerRefPath: ctx.entry.ownerRefPath,
           wmIdHex,
           buyer,
           coords: emb.positionsInt16.length,
         };
-        saveWorkspaceRegistry(ctx.registry.regPath, ctx.registry.data);
-      }
+        if (ctx.registry && ctx.registry.regPath) {
+          ctx.registry.data.watermarks[posSha] = {
+            keysFile: ctx.keysPath,
+            assetId: ctx.entry.assetId,
+            ownerRefPath: ctx.entry.ownerRefPath,
+            wmIdHex,
+            buyer,
+            coords: emb.positionsInt16.length,
+          };
+        }
+        flushVaultAndRegistry(latestVault, ctx.keysPath, ctx.registry, opts);
+      }, opts);
     }
 
     return {

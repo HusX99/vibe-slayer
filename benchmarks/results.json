@@ -1,13 +1,51 @@
 {
-  "version": "1.0.0-beta.3",
-  "timestamp": "2026-11-24T20:49:32Z",
-  "methodology": "Identical real inputs run on the same Linux x86_64 host. Node JS tools run in a single warm process so V8 startup is not billed to esbuild/terser; Vibe-Slayer web rows report both per-asset .vsweb size and shared loader.js overhead.",
+  "version": "2.8.0",
+  "timestamp": "2026-12-20T19:52:21Z",
+  "harness": "benchmarks/run-vault-bench.js",
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "AMD Ryzen 9 7945HX with Radeon Graphics",
+    "logicalCores": 32
+  },
+  "methodology": "Live release binary measured via `node benchmarks/run-vault-bench.js` (VSPK3 v2 STREAM seal/unseal + SHA-256 verification across medians of repeated runs; historical JS/ELF64/AI comparison tables preserved below for context).",
+  "demoMedianMs": 7.56,
+  "vault_stream": [
+    {
+      "cipher": "aes-gcm",
+      "sizeMiB": 256,
+      "inputBytes": 268435456,
+      "sealedBytes": 268633152,
+      "overheadBytes": 197696,
+      "rounds": 3,
+      "sealMedianMs": 175.57,
+      "sealMiBPerSec": 1458.1,
+      "sealPeakRssMiB": null,
+      "unsealMedianMs": 164.07,
+      "unsealMiBPerSec": 1560.3,
+      "unsealPeakRssMiB": null
+    },
+    {
+      "cipher": "chacha20",
+      "sizeMiB": 256,
+      "inputBytes": 268435456,
+      "sealedBytes": 268633152,
+      "overheadBytes": 197696,
+      "rounds": 3,
+      "sealMedianMs": 231.82,
+      "sealMiBPerSec": 1104.3,
+      "sealPeakRssMiB": null,
+      "unsealMedianMs": 225.01,
+      "unsealMiBPerSec": 1137.7,
+      "unsealPeakRssMiB": null
+    }
+  ],
   "javascript": [
     {
       "tool": "Raw Unprotected JS",
       "sizeBytes": 878,
-      "ratio": 1.0,
-      "buildMs": 0.0,
+      "ratio": 1,
+      "buildMs": 0,
       "offlineExecMs": 0.398,
       "plaintextSecretInFile": true,
       "callableOffline": true,
@@ -100,7 +138,7 @@
     {
       "tool": "Raw gcc -O2 ELF64",
       "sizeBytes": 15992,
-      "ratio": 1.0,
+      "ratio": 1,
       "coldStartMs": 0.388,
       "functionalOk": true,
       "plaintextRodataLeaked": true,
@@ -143,7 +181,7 @@
     {
       "tool": "Raw .safetensors",
       "sizeBytes": 262240,
-      "ratio": 1.0,
+      "ratio": 1,
       "readOrDecryptMs": 0.022,
       "chunkedRandomAccess": true,
       "rawWeightsExposed": true,

@@ -3,8 +3,14 @@ name = "vs-vault"
 description = "VSPK3 v2 64-bit STREAM chunked AEAD + proved Bellare-Hoang CMT-4 key-committing asset vaults and KMS trait"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vs-vault"
+keywords = ["cryptography", "aead", "vault", "streaming", "security"]
+categories = ["cryptography", "encoding"]
 
 [lints]
 workspace = true

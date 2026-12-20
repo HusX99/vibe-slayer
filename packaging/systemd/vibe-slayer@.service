@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# Hardened systemd template unit for serving a sealed `.vsweb` v2 site.
+#
+# Install:
+#   sudo install -Dm644 packaging/systemd/vibe-slayer@.service /etc/systemd/system/vibe-slayer@.service
+#   sudo install -d -m700 /etc/vibe-slayer
+#   sudo install -d -m755 /var/lib/vibe-slayer
+#   # Encrypted `.vsweb` ciphertext bundle (0644) and root-only 0600 key loaded via systemd LoadCredential:
+#   sudo install -Dm644 ./site.vsweb /var/lib/vibe-slayer/<site>.vsweb
+#   sudo install -Dm600 ./site.key /etc/vibe-slayer/<site>.key
+#   # Create root-only 0600 /etc/vibe-slayer/<site>.env explicitly selecting auth mode
+#   # (`vibe-slayer serve` fails closed unless auth or anonymous opt-in is configured;
+#   #  systemd splits $VS_EXTRA_ARGS on whitespace):
+#   #   VS_BIND=127.0.0.1:8080
+#   #   VS_EXTRA_ARGS=--allow-anonymous-public-site
+#   #   # Or for private sites, add both `LoadCredential=auth-key:/etc/vibe-slayer/%i.auth.key`
+#   #   # and `Environment="VS_EXTRA_ARGS=--auth-key-file %d/auth-key"` in a drop-in override
+#   #   # (`%d` is expanded in unit/drop-in `Environment=` lines, not inside `EnvironmentFile=`).
+#   #   # Optionally set `VS_VEILBREAK_KEY=...` in the 0600 env file when fronted by VeilBreak.
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now vibe-slayer@<site>.service
+
+[Unit]
+Description=VibeSlayer Sealed Web Server (%i)
+Documentation=https://vibeslayer.temperature0.org
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+Environment=VS_BIND=127.0.0.1:8080
+Environment=VS_EXTRA_ARGS=
+EnvironmentFile=-/etc/vibe-slayer/%i.env
+LoadCredential=site-key:/etc/vibe-slayer/%i.key
+# `--allow-insecure-key-file` is required only because systemd v254+ exposes LoadCredential
+# files inside the per-unit private 0500 ramfs `%d/` with POSIX ACL st_mode 0440.
+ExecStart=/usr/bin/vibe-slayer serve /var/lib/vibe-slayer/%i.vsweb --bind ${VS_BIND} --key-file %d/site-key --allow-insecure-key-file $VS_EXTRA_ARGS
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Strict systemd sandboxing
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io
+UMask=0077
+InaccessiblePaths=/etc/vibe-slayer
+ReadOnlyPaths=/var/lib/vibe-slayer
+
+[Install]
+WantedBy=multi-user.target

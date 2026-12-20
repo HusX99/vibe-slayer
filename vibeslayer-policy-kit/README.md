@@ -1,4 +1,4 @@
-# `vibeslayer-policy-kit` (`v2.7.0`)
+# `vibeslayer-policy-kit` (`v2.8.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md)
 
@@ -12,7 +12,7 @@ You declare each action directly in code using `definePolicy(...)`. Actions stay
 | :--- | :--- | :--- |
 | **`server-only`** | Runs entirely on your server; validates typed params, origin, token scope, replay count, and rate limits, then strips private fields (`redactFields`) before sending JSON | Pricing engines, secret formulas, admin or billing APIs |
 | **`public-preview`** | Serves only a coarse placeholder (such as a tiny 800-byte bounding-box `.glb` via `buildBoundingBoxPreviewGlb`) instead of the full asset | Public previews before login or purchase |
-| **`client-sealed`** | Encrypts full asset bytes (`AES-256-GCM`) so offline scraping gets only encrypted bytes until an authorized session unlocks it | Static bundles and assets that must run locally |
+| **`client-sealed`** | Encrypts full asset bytes (`AES-256-GCM`) under an ephemeral P-256 ECDH + HKDF-SHA256 session key bound to the client's public key, action, `jti`, and origin (never returning a raw plaintext key in JSON) | Static bundles and assets that must run locally without leaking keys in HTTP logs or proxy captures |
 
 Every action validates parameters against a strict schema (`int`, `number`, `string`, `boolean`, `enum`, `optional`). Unknown fields are rejected with `UNKNOWN_PARAM`.
 
@@ -60,6 +60,14 @@ const policy = definePolicy({
 });
 ```
 
+## Client-sealed ECDH unsealing
+
+`client-sealed` actions fail closed (`400 CLIENT_PUBKEY_REQUIRED`) unless the caller supplies an uncompressed 65-byte NIST P-256 ephemeral public key (`0x04 || X || Y`, canonical base64 or base64url) via either the JSON body field `clientPubKeyB64` or the `x-vs-client-pub` header (supplying conflicting values fails closed with `400 INVALID_CLIENT_PUBKEY`).
+
+- **Wire envelope (`keyExchange: "ecdh-p256-hkdf-sha256-v1"`):** Returns `{ ok, mode, keyExchange, aad, serverPubKeyB64, hkdfSalt, iv, tag, ciphertext }` — raw content keys are never transmitted in JSON.
+- **HKDF-SHA256 transcript (`SubtleCrypto` / Node parity):** `info = "VS_PK_SEALED_V1|" || uint32be(utf8Len(aad)) || utf8(aad) || clientPub65 || serverPub65`, with percent-encoded AAD `v=<ver>;act=<action>;jti=<jti>;org=<origin>` bound to AES-256-GCM.
+- **Helpers:** Use `createClient(...).invokeSealed(action, params)` for automatic ephemeral ECDH + AAD verification, `unsealClientSealedEnvelope(envelope, nodeEcdh)` in Node, or `import { unsealClientSealedEnvelopeWebCrypto } from "vibeslayer-policy-kit/browser"` in browsers (zero Node shims, zero `Buffer`, returns `Uint8Array`; Node 20+ callers may also import `unsealClientSealedEnvelopeWebCrypto` from `"vibeslayer-policy-kit"`).
+
 ## Security comparison
 
 | Approach | Offline file theft | Attacker controlling live browser | Latency |
@@ -68,7 +76,7 @@ const policy = definePolicy({
 | **`client-sealed`** | Blocked (encrypted) | Readable once decrypted in memory | ~4.5 ms one-time unseal |
 | **`server-only` + `public-preview`** | Blocked (only 800 B preview) | Blocked (secrets never reach client) | ~0.55 ms local HTTP call |
 
-Why this matters: once plaintext enters a browser that an attacker controls, hooks on `fetch`, `WebAssembly`, or WebGL can dump it regardless of code obfuscation. Put secrets you cannot afford to lose in `server-only`.
+Why this matters: ephemeral P-256 ECDH key wrapping in `client-sealed` defeats passive proxy/HAR/log capture and offline replay, but once plaintext enters a browser that an attacker controls, hooks on `fetch`, `WebAssembly`, or WebGL can dump it regardless of code obfuscation. Put secrets you cannot afford to lose in `server-only`.
 
 ## Commands
 

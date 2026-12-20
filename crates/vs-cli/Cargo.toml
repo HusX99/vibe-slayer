@@ -2,8 +2,14 @@
 name = "vibeslayer-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vibeslayer-core"
+keywords.workspace = true
+categories.workspace = true
 description = "Thin modular CLI and library facade built on vs-crypto, vs-vault, vs-watermark, vs-3d, vs-server, and vs-nl crates"
 
 [features]
@@ -20,6 +26,7 @@ cli = [
     "dep:image",
     "dep:hex",
     "dep:zeroize",
+    "dep:terminal_size",
 ]
 
 [lib]
@@ -50,6 +57,10 @@ ipnet = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+terminal_size = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

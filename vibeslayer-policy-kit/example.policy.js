@@ -22,7 +22,6 @@ function createAppPolicy({ enabled = false, signingSecret }) {
   });
 
   return definePolicy({
-    version: "0.6.0-beta.1",
     enabled,
     signingSecret,
     defaultLeaseTtlMs: 20_000,
@@ -105,7 +104,21 @@ if (require.main === module) {
         plan: "enterprise",
         annual: true,
       });
-      console.log(JSON.stringify(quote));
+      const sealedLease = gateway.issueLease({
+        subject: "user_demo",
+        scopes: ["scene:lease"],
+        origin: "https://app.example.test",
+        action: "scene.leasedPack",
+      });
+      const sealedClient = createClient({
+        baseUrl: gateway.url,
+        origin: "https://app.example.test",
+        leaseToken: sealedLease,
+      });
+      const pack = JSON.parse(
+        (await sealedClient.invokeSealed("scene.leasedPack", { packId: "lod1-material-pack" })).toString("utf8")
+      );
+      console.log(JSON.stringify({ quote, pack }));
     } finally {
       await gateway.close();
     }

@@ -208,7 +208,7 @@ function buildRecommendation({
   if (tSet.has("web")) {
     primary.push({
       tool: "vibe-slayer",
-      role: "Seal HTML/CSS/JS/fonts into an authenticated .vsweb v2 archive (AES-256-GCM + WASM worker decryption)",
+      role: "Seal HTML/CSS/JS/fonts into an authenticated .vsweb v2 archive (WebCrypto SubtleCrypto AES-256-GCM + ECDH P-256)",
     });
     if (!tSet.has("api")) {
       companions.push({
@@ -223,7 +223,7 @@ function buildRecommendation({
         ? "--allow-anonymous-public-site"
         : "--auth-key-file ./auth.key";
     if (exposure !== "public") {
-      commands.push("[ -e ./auth.key ] || (set -C; umask 077; openssl rand -hex 32 > ./auth.key)");
+      commands.push("vibe-slayer keygen -o ./auth.key");
     }
     commands.push(
       `vibe-slayer audit-ux ${auditDir} --strict --json`,
@@ -266,7 +266,7 @@ function buildRecommendation({
       role: "VSPK3 v2 64-bit STREAM chunked AEAD vault for AI model weights / binary payloads with zero-plaintext-on-disk unsealing",
     });
     commands.push(
-      "[ -e ./vault.key ] || (set -C; umask 077; openssl rand -hex 32 > ./vault.key)",
+      "vibe-slayer keygen -o ./vault.key",
       `vibe-slayer vault seal ${vaultAssetInput} --out ./asset.vsp3 --key-file ./vault.key --asset-id asset-v1`,
       "vibe-slayer vault inspect ./asset.vsp3 --key-file ./vault.key --asset-id asset-v1"
     );
@@ -278,7 +278,7 @@ function buildRecommendation({
       role: "Server-rendered 3D pixel streaming (zero raw .glb downloads), anti-3DGS perturbation & blind 64-bit forensic watermarking",
     });
     commands.push(
-      "[ -e ./auth.key ] || (set -C; umask 077; openssl rand -hex 32 > ./auth.key)",
+      "vibe-slayer keygen -o ./auth.key",
       `vibe-slayer serve-3d ${modelsDirInput} --bind 127.0.0.1:8090 --key-out ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example`,
       "vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key"
     );

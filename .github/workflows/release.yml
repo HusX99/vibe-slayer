@@ -16,12 +16,16 @@ jobs:
   preflight:
     name: Preflight Tag & Lockstep Version Check
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Assert strict SemVer tag & 100% workspace lockstep version parity
+        id: meta
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
@@ -32,8 +36,13 @@ jobs:
           WASM_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' crates/vs-web-wasm/Cargo.toml)"
           SUITE_VER="$(node -p 'require("./vibeslayer-suite/package.json").version')"
           POLICY_VER="$(node -p 'require("./vibeslayer-policy-kit/package.json").version')"
-          echo "Detected versions: workspace=${CARGO_VER} wasm=${WASM_VER} suite=${SUITE_VER} policy-kit=${POLICY_VER}"
+          SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          echo "Detected versions: workspace=${CARGO_VER} wasm=${WASM_VER} suite=${SUITE_VER} policy-kit=${POLICY_VER} epoch=${SOURCE_DATE_EPOCH}"
 
+          if ! printf '%s\n' "$SOURCE_DATE_EPOCH" | grep -Eq '^[0-9]+$'; then
+            echo "ERROR: Invalid SOURCE_DATE_EPOCH '${SOURCE_DATE_EPOCH}'" >&2
+            exit 1
+          fi
           if ! printf '%s\n' "$CARGO_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "ERROR: Cargo.toml version '${CARGO_VER}' must match strict MAJOR.MINOR.PATCH" >&2
             exit 1
@@ -54,6 +63,8 @@ jobs:
               exit 1
             fi
           fi
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${SOURCE_DATE_EPOCH}" >> "$GITHUB_OUTPUT"
 
   validate:
     name: Validate Workspace & SDKs
@@ -155,6 +166,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           REF_NAME: ${{ github.ref_name }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -163,6 +175,7 @@ jobs:
           else
             VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
           fi
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
           mkdir -p "$RUNNER_TEMP/musl-target" "$RUNNER_TEMP/musl-cargo" dist/bin
           docker run --rm \
             -v "$PWD:/work:ro" \
@@ -173,7 +186,8 @@ jobs:
             -e CARGO_TARGET_DIR=/target \
             -e CARGO_HOME=/cargo-home \
             -e CARGO_INCREMENTAL=0 \
-            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            -e RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/work=/src --remap-path-prefix=/cargo-home=/cargo --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup" \
             rust:1-alpine3.22 sh -euxc '
               cargo build --locked --release --target "$TARGET" --bin vibe-slayer
             '
@@ -193,7 +207,8 @@ jobs:
           cp vibeslayer-native-core/sdk_c/vibeslayer.h LICENSE README.md "dist/${PKG}/"
           "dist/${PKG}/vibe-slayer" --version
           (cd /tmp && "${ORIG_DIR}/dist/${PKG}/vibe-slayer" demo)
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          tar -C dist --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "${PKG}" \
+            | gzip -n -9 > "dist/${PKG}.tar.gz"
           rm -rf "dist/${PKG}" \
             "$RUNNER_TEMP/musl-target/${TARGET}/release/vibe-slayer" \
             "$RUNNER_TEMP/musl-target/${TARGET}/release/vibe-slayer.d" \
@@ -245,6 +260,7 @@ jobs:
         env:
           TARGET: x86_64-unknown-linux-gnu
           REF_NAME: ${{ github.ref_name }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -253,6 +269,13 @@ jobs:
           else
             VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
           fi
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
+          export SOURCE_DATE_EPOCH
+          export CARGO_INCREMENTAL=0
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s' \
+            "--remap-path-prefix=${PWD}=/src" \
+            "--remap-path-prefix=${CARGO_HOME:-/usr/local/cargo}=/cargo" \
+            "--remap-path-prefix=${RUSTUP_HOME:-/usr/local/rustup}=/rustup")"
           cargo build --locked --release --target "$TARGET" -p vibeslayer-core -p vs-ffi
 
           PKG="vibe-slayer-${VER}-${TARGET}"
@@ -275,7 +298,8 @@ jobs:
           ORIG_DIR="$PWD"
           "dist/${PKG}/vibe-slayer" --version
           (cd /tmp && "${ORIG_DIR}/dist/${PKG}/vibe-slayer" demo)
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          tar -C dist --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "${PKG}" \
+            | gzip -n -9 > "dist/${PKG}.tar.gz"
           rm -rf "dist/${PKG}"
 
       - name: Upload baseline glibc release archive
@@ -322,8 +346,28 @@ jobs:
       - name: Build Rust CLI & vs-ffi library (--locked, --release)
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release --target "$TARGET" -p vibeslayer-core -p vs-ffi
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
+          export SOURCE_DATE_EPOCH
+          export CARGO_INCREMENTAL=0
+          norm_path() {
+            if command -v cygpath >/dev/null 2>&1; then
+              cygpath -w "$1"
+            else
+              printf '%s' "$1"
+            fi
+          }
+          SRC_DIR="$(norm_path "$PWD")"
+          CARGO_DIR="$(norm_path "${CARGO_HOME:-$HOME/.cargo}")"
+          RUSTUP_DIR="$(norm_path "${RUSTUP_HOME:-$HOME/.rustup}")"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s' \
+            "--remap-path-prefix=${SRC_DIR}=/src" \
+            "--remap-path-prefix=${CARGO_DIR}=/cargo" \
+            "--remap-path-prefix=${RUSTUP_DIR}=/rustup")"
+          cargo build --locked --release --target "$TARGET" -p vibeslayer-core -p vs-ffi
 
       - name: Stage Rust vs-ffi shared library & archive (macOS)
         if: runner.os == 'macOS'
@@ -332,6 +376,7 @@ jobs:
           BIN_NAME: ${{ matrix.bin_name }}
           LIB_NAME: ${{ matrix.lib_name }}
           REF_NAME: ${{ github.ref_name }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -340,6 +385,7 @@ jobs:
           else
             VER="v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
           fi
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
           PKG="vibe-slayer-${VER}-${TARGET}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/${BIN_NAME}" "dist/${PKG}/"
@@ -349,7 +395,11 @@ jobs:
           ORIG_DIR="$PWD"
           "dist/${PKG}/${BIN_NAME}" --version
           (cd /tmp && "${ORIG_DIR}/dist/${PKG}/${BIN_NAME}" demo)
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          EPOCH_FMT="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)"
+          TZ=UTC find "dist/${PKG}" -exec touch -h -t "$EPOCH_FMT" {} +
+          (cd dist && LC_ALL=C find "${PKG}" | LC_ALL=C sort | COPYFILE_DISABLE=1 tar --no-recursion --uid 0 --gid 0 --uname "" --gname "" --no-xattrs --no-mac-metadata --format ustar -cf - -T -) \
+            | gzip -n -9 > "dist/${PKG}.tar.gz"
+          tar -tzf "dist/${PKG}.tar.gz" >/dev/null
           rm -rf "dist/${PKG}"
 
       - name: Stage Rust vs-ffi DLL & archive (Windows)
@@ -359,6 +409,7 @@ jobs:
           BIN_NAME: ${{ matrix.bin_name }}
           LIB_NAME: ${{ matrix.lib_name }}
           REF_NAME: ${{ github.ref_name }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -368,6 +419,10 @@ jobs:
             $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
             $ver = "v$cargoVer"
           }
+          if ($env:SOURCE_DATE_EPOCH -notmatch '^\d+$') {
+            throw "Invalid SOURCE_DATE_EPOCH '$($env:SOURCE_DATE_EPOCH)'"
+          }
+          $epochDto = [DateTimeOffset]::FromUnixTimeSeconds([int64]$env:SOURCE_DATE_EPOCH)
           $pkg = "vibe-slayer-$ver-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/$($env:TARGET)/release/$($env:BIN_NAME)" "dist/$pkg/"
@@ -381,7 +436,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "dist/$pkg/$($env:BIN_NAME)" demo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = Join-Path (Resolve-Path "dist").Path "$pkg.zip"
+          $pkgRoot = (Resolve-Path "dist/$pkg").Path
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            [string[]]$relFiles = @(
+              [System.IO.Directory]::GetFiles($pkgRoot, '*', [System.IO.SearchOption]::AllDirectories) |
+                ForEach-Object { $_.Substring($pkgRoot.Length + 1).Replace('\', '/') }
+            )
+            [System.Array]::Sort($relFiles, [System.StringComparer]::Ordinal)
+            foreach ($rel in $relFiles) {
+              $f = Join-Path $pkgRoot ($rel.Replace('/', '\'))
+              $entry = $zip.CreateEntry("$pkg/$rel", [System.IO.Compression.CompressionLevel]::Optimal)
+              $entry.LastWriteTime = $epochDto
+              $inStream = [System.IO.File]::OpenRead($f)
+              try {
+                $outStream = $entry.Open()
+                try {
+                  $inStream.CopyTo($outStream)
+                } finally {
+                  $outStream.Dispose()
+                }
+              } finally {
+                $inStream.Dispose()
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
           Remove-Item -Recurse -Force "dist/$pkg"
 
       - name: Upload release archive artifact
@@ -527,6 +611,8 @@ jobs:
     needs: [validate, build-musl, build-linux-gnu, build-desktop, package-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     permissions:
       contents: write
       id-token: write
@@ -597,11 +683,18 @@ jobs:
           generate_release_notes: true
           prerelease: false
 
+      - name: Record GitHub Release channel status
+        id: result
+        shell: bash
+        run: echo "status=published (SBOM + Cosign + SLSA)" >> "$GITHUB_OUTPUT"
+
   publish-oci:
     name: Build, Scan & Publish Multi-Arch OCI Image (GHCR)
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     services:
       staging-registry:
         image: registry:2.8.3
@@ -757,6 +850,7 @@ jobs:
           push-to-registry: true
 
       - name: Promote verified & attested OCI index digest to public GHCR tags
+        id: result
         env:
           STAGE_DIGEST: ${{ steps.stage-local.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -782,12 +876,15 @@ jobs:
           echo "Attested digest : ${STAGE_DIGEST}"
           echo "Promoted digest : ${PROMOTED_DIGEST}"
           test "$PROMOTED_DIGEST" = "$STAGE_DIGEST"
+          echo "status=published (Trivy + SLSA, ${STAGE_DIGEST:0:19})" >> "$GITHUB_OUTPUT"
 
   sync-taps:
     name: Sync Homebrew Tap & Scoop Bucket
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     permissions:
       contents: read
     steps:
@@ -802,6 +899,7 @@ jobs:
           path: release-checksums
 
       - name: Update HusX99/homebrew-tap & HusX99/scoop-bucket
+        id: result
         env:
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
@@ -810,6 +908,7 @@ jobs:
           set -euo pipefail
           if [ -z "${TAP_GITHUB_TOKEN:-}" ]; then
             echo "Skipping Homebrew tap & Scoop bucket sync: TAP_GITHUB_TOKEN is not configured."
+            echo "status=skipped (TAP_GITHUB_TOKEN unset)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -905,12 +1004,15 @@ jobs:
               echo "Scoop manifest already up to date."
             fi
           )
+          echo "status=synced (homebrew-tap + scoop-bucket)" >> "$GITHUB_OUTPUT"
 
   publish-aur:
     name: Publish Arch Linux AUR Package (vibe-slayer-bin)
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     permissions:
       contents: read
     steps:
@@ -925,6 +1027,7 @@ jobs:
           path: release-checksums
 
       - name: Update & push AUR vibe-slayer-bin
+        id: result
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           REF_NAME: ${{ github.ref_name }}
@@ -933,6 +1036,7 @@ jobs:
           set -euo pipefail
           if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
             echo "Skipping AUR publish: AUR_SSH_PRIVATE_KEY is not configured."
+            echo "status=skipped (AUR_SSH_PRIVATE_KEY unset)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -999,8 +1103,10 @@ jobs:
             if ! git diff --cached --quiet; then
               git commit -m "Update vibe-slayer-bin to ${VERSION}"
               git push origin HEAD:master
+              echo "status=published (vibe-slayer-bin)" >> "$GITHUB_OUTPUT"
             else
               echo "AUR package already up to date."
+              echo "status=already up to date" >> "$GITHUB_OUTPUT"
             fi
           )
 
@@ -1009,10 +1115,13 @@ jobs:
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     permissions:
       contents: read
     steps:
       - name: Submit release to microsoft/winget-pkgs via SHA-256-verified Komac v2.17.2
+        id: result
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
@@ -1021,6 +1130,7 @@ jobs:
           set -euo pipefail
           if [ -z "${GITHUB_TOKEN:-}" ]; then
             echo "Skipping WinGet publish: WINGET_GITHUB_TOKEN is not configured."
+            echo "status=skipped (WINGET_GITHUB_TOKEN unset)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           VERSION="${REF_NAME#v}"
@@ -1038,57 +1148,257 @@ jobs:
             --version "$VERSION" \
             --urls "https://github.com/HusX99/vibe-slayer/releases/download/${REF_NAME}/vibe-slayer-${REF_NAME}-x86_64-pc-windows-msvc.zip" \
             --submit
+          echo "status=submitted (HusX99.VibeSlayer)" >> "$GITHUB_OUTPUT"
 
   publish-crates:
     name: Publish Rust Workspace Crates (crates.io)
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
     permissions:
       contents: read
+      id-token: write
     steps:
-      - name: Check CARGO_REGISTRY_TOKEN availability
-        id: check-token
+      - name: Resolve crates.io publish authentication mode
+        id: check-auth
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CRATES_OIDC_ENABLED: ${{ vars.CRATES_OIDC_ENABLED }}
+          FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "Skipping crates.io publish: CARGO_REGISTRY_TOKEN is not configured."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
+          if [ "${CRATES_OIDC_ENABLED:-}" = "true" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=OIDC" >> "$GITHUB_OUTPUT"
+          elif [ -n "${FALLBACK_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping crates.io publish: set repo variable CRATES_OIDC_ENABLED=true (Trusted Publishing) or secrets.CARGO_REGISTRY_TOKEN."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.check-token.outputs.enabled == 'true'
+        if: steps.check-auth.outputs.enabled == 'true'
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        if: steps.check-token.outputs.enabled == 'true'
+        if: steps.check-auth.outputs.enabled == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Cache Rust workspace for crates.io verification builds
+        if: steps.check-auth.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: publish-crates
+          cache-bin: "false"
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: crates-oidc
+        if: steps.check-auth.outputs.auth_mode == 'OIDC'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish workspace crates in dependency order
-        if: steps.check-token.outputs.enabled == 'true'
+        id: result
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          ENABLED: ${{ steps.check-auth.outputs.enabled }}
+          AUTH_MODE: ${{ steps.check-auth.outputs.auth_mode }}
+          OIDC_TOKEN: ${{ steps.crates-oidc.outputs.token }}
+          FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
+          if [ "${ENABLED:-false}" != "true" ]; then
+            echo "status=skipped (CRATES_OIDC_ENABLED / CARGO_REGISTRY_TOKEN unset)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${AUTH_MODE:-}" = "OIDC" ]; then
+            if [ -z "${OIDC_TOKEN:-}" ]; then
+              echo "ERROR: CRATES_OIDC_ENABLED=true but crates-io-auth-action returned an empty token." >&2
+              exit 1
+            fi
+            export CARGO_REGISTRY_TOKEN="$OIDC_TOKEN"
+          elif [ "${AUTH_MODE:-}" = "token" ]; then
+            if [ -z "${FALLBACK_TOKEN:-}" ]; then
+              echo "ERROR: AUTH_MODE=token but CARGO_REGISTRY_TOKEN is empty." >&2
+              exit 1
+            fi
+            export CARGO_REGISTRY_TOKEN="$FALLBACK_TOKEN"
+          else
+            echo "ERROR: Unexpected crates.io AUTH_MODE '${AUTH_MODE:-}'." >&2
+            exit 1
+          fi
+          unset OIDC_TOKEN FALLBACK_TOKEN
+
           CRATES=(vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vibeslayer-core)
+          LAST_CRATE="${CRATES[${#CRATES[@]}-1]}"
+          published=0
+          already=0
           for crate in "${CRATES[@]}"; do
-            echo "=== Publishing ${crate} ==="
+            echo "=== Publishing ${crate} (${AUTH_MODE}) ==="
             if ! out="$(cargo publish --locked -p "$crate" 2>&1)"; then
-              echo "$out"
-              if echo "$out" | grep -q "already exists on crates.io index"; then
+              printf '%s\n' "$out"
+              if printf '%s\n' "$out" | grep -Eq 'already exists on crates\.io index|is already uploaded'; then
                 echo "${crate} already published for this version; continuing."
+                already=$((already + 1))
               else
                 exit 1
               fi
             else
-              echo "$out"
-              sleep 25
+              printf '%s\n' "$out"
+              published=$((published + 1))
+              if [ "$crate" != "$LAST_CRATE" ]; then
+                sleep 25
+              fi
             fi
           done
+          if [ "$published" -gt 0 ] && [ "$already" -gt 0 ]; then
+            echo "status=published (${published} new, ${already} existing / ${#CRATES[@]}, ${AUTH_MODE})" >> "$GITHUB_OUTPUT"
+          elif [ "$published" -gt 0 ]; then
+            echo "status=published (${published}/${#CRATES[@]}, ${AUTH_MODE})" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=already published (${already}/${#CRATES[@]})" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish-npm:
+    name: Publish JS SDK Packages (npm OIDC Trusted Publishing)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24 (npm 11 OIDC Trusted Publishing)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify JS SDK tarballs & monorepo provenance metadata
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --version
+          for pkg_dir in vibeslayer-policy-kit vibeslayer-suite; do
+            node -e '
+              const pkg = require("./" + process.argv[1] + "/package.json");
+              const want = process.argv[2].replace(/^v/, "");
+              if (pkg.version !== want) throw new Error(`${pkg.name} version ${pkg.version} != ${want}`);
+              if (!pkg.repository || pkg.repository.directory !== process.argv[1]) {
+                throw new Error(`${pkg.name} missing repository.directory=${process.argv[1]}`);
+              }
+              if (!pkg.publishConfig || pkg.publishConfig.provenance !== true) {
+                throw new Error(`${pkg.name} missing publishConfig.provenance=true`);
+              }
+            ' "$pkg_dir" "$REF_NAME"
+            (cd "$pkg_dir" && npm pack --dry-run)
+          done
+
+      - name: Publish JS SDK packages to npm with provenance
+        id: result
+        env:
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN NPM_TOKEN
+            AUTH_MODE="OIDC"
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            unset NPM_TOKEN
+            AUTH_MODE="token"
+          else
+            echo "Skipping npm publish: configure npmjs.com Trusted Publishing + repo variable NPM_TRUSTED_PUBLISHING=true, or set secrets.NPM_TOKEN."
+            echo "status=skipped (NPM_TRUSTED_PUBLISHING / NPM_TOKEN unset)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="${REF_NAME#v}"
+          PKGS=(vibeslayer-policy-kit vibeslayer-suite)
+          published=0
+          already=0
+          for pkg_dir in "${PKGS[@]}"; do
+            pkg_name="$(node -p 'require("./" + process.argv[1] + "/package.json").name' "$pkg_dir")"
+            existing="$(npm view "${pkg_name}@${VERSION}" version --registry=https://registry.npmjs.org 2>/dev/null || true)"
+            if [ "$existing" = "$VERSION" ]; then
+              echo "${pkg_name}@${VERSION} is already published on npm; skipping."
+              already=$((already + 1))
+              continue
+            fi
+            echo "=== Publishing ${pkg_name}@${VERSION} (${AUTH_MODE}) ==="
+            (cd "$pkg_dir" && npm publish --registry=https://registry.npmjs.org --provenance --access public)
+            published=$((published + 1))
+          done
+          if [ "$published" -gt 0 ] && [ "$already" -gt 0 ]; then
+            echo "status=published (${published} new, ${already} existing / ${#PKGS[@]}, ${AUTH_MODE})" >> "$GITHUB_OUTPUT"
+          elif [ "$published" -gt 0 ]; then
+            echo "status=published (${published}/${#PKGS[@]}, ${AUTH_MODE})" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=already published (${already}/${#PKGS[@]})" >> "$GITHUB_OUTPUT"
+          fi
+
+  release-summary:
+    name: Release Channel Ledger
+    needs: [preflight, release, publish-oci, sync-taps, publish-aur, publish-winget, publish-crates, publish-npm]
+    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write channel ledger to GITHUB_STEP_SUMMARY
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+          REL_RESULT: ${{ needs.release.result }}
+          REL_STATUS: ${{ needs.release.outputs.status }}
+          OCI_RESULT: ${{ needs.publish-oci.result }}
+          OCI_STATUS: ${{ needs.publish-oci.outputs.status }}
+          TAPS_RESULT: ${{ needs.sync-taps.result }}
+          TAPS_STATUS: ${{ needs.sync-taps.outputs.status }}
+          AUR_RESULT: ${{ needs.publish-aur.result }}
+          AUR_STATUS: ${{ needs.publish-aur.outputs.status }}
+          WINGET_RESULT: ${{ needs.publish-winget.result }}
+          WINGET_STATUS: ${{ needs.publish-winget.outputs.status }}
+          CRATES_RESULT: ${{ needs.publish-crates.result }}
+          CRATES_STATUS: ${{ needs.publish-crates.outputs.status }}
+          NPM_RESULT: ${{ needs.publish-npm.result }}
+          NPM_STATUS: ${{ needs.publish-npm.outputs.status }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          md_cell() {
+            printf '%s' "$1" | tr '\r\n' '  ' | sed -e 's/|/\\|/g' -e 's/`/\\`/g'
+          }
+          {
+            echo "## VibeSlayer Release $(md_cell "${REF_NAME}")"
+            echo ""
+            echo "- **Commit:** \`$(md_cell "${COMMIT_SHA}")\`"
+            echo "- **SOURCE_DATE_EPOCH:** \`$(md_cell "${SOURCE_DATE_EPOCH}")\`"
+            echo ""
+            echo "| Channel | Job | Status |"
+            echo "| :--- | :--- | :--- |"
+            printf '| GitHub Release | `%s` | %s |\n' "$(md_cell "${REL_RESULT:-unknown}")" "$(md_cell "${REL_STATUS:-${REL_RESULT:-unknown}}")"
+            printf '| GHCR Multi-Arch OCI | `%s` | %s |\n' "$(md_cell "${OCI_RESULT:-unknown}")" "$(md_cell "${OCI_STATUS:-${OCI_RESULT:-unknown}}")"
+            printf '| Homebrew Tap & Scoop Bucket | `%s` | %s |\n' "$(md_cell "${TAPS_RESULT:-unknown}")" "$(md_cell "${TAPS_STATUS:-${TAPS_RESULT:-unknown}}")"
+            printf '| Arch Linux AUR | `%s` | %s |\n' "$(md_cell "${AUR_RESULT:-unknown}")" "$(md_cell "${AUR_STATUS:-${AUR_RESULT:-unknown}}")"
+            printf '| WinGet | `%s` | %s |\n' "$(md_cell "${WINGET_RESULT:-unknown}")" "$(md_cell "${WINGET_STATUS:-${WINGET_RESULT:-unknown}}")"
+            printf '| crates.io | `%s` | %s |\n' "$(md_cell "${CRATES_RESULT:-unknown}")" "$(md_cell "${CRATES_STATUS:-${CRATES_RESULT:-unknown}}")"
+            printf '| npm | `%s` | %s |\n' "$(md_cell "${NPM_RESULT:-unknown}")" "$(md_cell "${NPM_STATUS:-${NPM_RESULT:-unknown}}")"
+          } >> "$GITHUB_STEP_SUMMARY"

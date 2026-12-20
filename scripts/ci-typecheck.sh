@@ -21,7 +21,9 @@ cleanup() {
     "${REPO_ROOT}/vibeslayer-suite/.ci_typecheck.mts" \
     "${REPO_ROOT}/vibeslayer-suite/.ci_dom_typecheck.mts" \
     "${REPO_ROOT}/vibeslayer-suite/.ci_dom_tsconfig.json" \
-    "${REPO_ROOT}/vibeslayer-policy-kit/.ci_typecheck.mts"
+    "${REPO_ROOT}/vibeslayer-policy-kit/.ci_typecheck.mts" \
+    "${REPO_ROOT}/vibeslayer-policy-kit/.ci_dom_typecheck.mts" \
+    "${REPO_ROOT}/vibeslayer-policy-kit/.ci_dom_tsconfig.json"
 }
 trap cleanup EXIT
 
@@ -174,6 +176,9 @@ import {
   buildBoundingBoxPreviewGlb,
   sealAssetAes256Gcm,
   unsealAssetAes256Gcm,
+  unsealClientSealedEnvelope,
+  unsealClientSealedEnvelopeWebCrypto,
+  type ClientSealedEnvelope,
 } from "vibeslayer-policy-kit";
 
 const policy = definePolicy({
@@ -197,9 +202,48 @@ const vbOk: boolean = verifyVeilBreakHandoff("0".repeat(32), "v1.1700000000." + 
 const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att, veilbreakKey: "0".repeat(32), method: "POST", urlPath: "/v1/action/ping" });
 void mw; void fh; void fhNull; void cli; void vbOk; void sv;
 void buildBoundingBoxPreviewGlb; void sealAssetAes256Gcm; void unsealAssetAes256Gcm;
+void unsealClientSealedEnvelope; void unsealClientSealedEnvelopeWebCrypto;
+export type _NodeSealedEnv = ClientSealedEnvelope;
 EOF
 
-echo "=== Type-checking vibeslayer-suite (Node + DOM clients) & vibeslayer-policy-kit in parallel ==="
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-policy-kit/.ci_dom_typecheck.mts"
+import {
+  unsealClientSealedEnvelopeWebCrypto,
+  SEALED_KEY_EXCHANGE_V1,
+  SEALED_HKDF_MAX_INFO_BYTES,
+  type ClientSealedEnvelope,
+} from "vibeslayer-policy-kit/browser";
+
+async function _verifyDomWebCrypto(env: ClientSealedEnvelope): Promise<Uint8Array> {
+  const kp = await globalThis.crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveBits"]
+  );
+  return unsealClientSealedEnvelopeWebCrypto(env, kp, env.aad, globalThis.crypto.subtle);
+}
+void _verifyDomWebCrypto;
+void SEALED_KEY_EXCHANGE_V1;
+void SEALED_HKDF_MAX_INFO_BYTES;
+EOF
+
+cat <<'EOF' > "${REPO_ROOT}/vibeslayer-policy-kit/.ci_dom_tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": false,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2022",
+    "lib": ["ES2022", "DOM"],
+    "types": []
+  },
+  "files": [".ci_dom_typecheck.mts"]
+}
+EOF
+
+echo "=== Type-checking vibeslayer-suite (Node + DOM clients) & vibeslayer-policy-kit (Node-only + DOM browser) in parallel ==="
 (
   cd "${REPO_ROOT}/vibeslayer-suite"
   "$TSC" --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
@@ -217,11 +261,18 @@ PIDS+=("$PID_SUITE_DOM")
 
 (
   cd "${REPO_ROOT}/vibeslayer-policy-kit"
-  "$TSC" --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
+  "$TSC" --noEmit --strict --skipLibCheck false --lib es2022 --module nodenext --moduleResolution nodenext --target es2022 \
     --typeRoots "$NODE_TYPES_ROOT" --types node .ci_typecheck.mts
 ) >"${TOOLS_DIR}/policy-kit.log" 2>&1 &
 PID_POLICY=$!
 PIDS+=("$PID_POLICY")
+
+(
+  cd "${REPO_ROOT}/vibeslayer-policy-kit"
+  "$TSC" -p .ci_dom_tsconfig.json
+) >"${TOOLS_DIR}/policy-kit-dom.log" 2>&1 &
+PID_POLICY_DOM=$!
+PIDS+=("$PID_POLICY_DOM")
 
 FAILED=0
 check_worker() {
@@ -243,7 +294,8 @@ check_worker() {
 
 check_worker "vibeslayer-suite (Node)" "$PID_SUITE_NODE" "${TOOLS_DIR}/suite-node.log"
 check_worker "vibeslayer-suite (DOM)" "$PID_SUITE_DOM" "${TOOLS_DIR}/suite-dom.log"
-check_worker "vibeslayer-policy-kit (Node)" "$PID_POLICY" "${TOOLS_DIR}/policy-kit.log"
+check_worker "vibeslayer-policy-kit (Node-only ES2022)" "$PID_POLICY" "${TOOLS_DIR}/policy-kit.log"
+check_worker "vibeslayer-policy-kit/browser (DOM)" "$PID_POLICY_DOM" "${TOOLS_DIR}/policy-kit-dom.log"
 PIDS=()
 
 if [ "$FAILED" -ne 0 ]; then

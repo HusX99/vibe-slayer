@@ -1,4 +1,18 @@
+import type { ECDH } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type {
+  ClientSealedEnvelope,
+  SubtleCryptoLike,
+  WebCryptoKeyLike,
+  WebCryptoKeyPairLike,
+} from "./browser.js";
+
+export type {
+  ClientSealedEnvelope,
+  SubtleCryptoLike,
+  WebCryptoKeyLike,
+  WebCryptoKeyPairLike,
+};
 
 export type ActionMode = "public-preview" | "server-only" | "client-sealed";
 export type AntiStealthMode = "off" | "observe" | "balanced" | "strict";
@@ -167,6 +181,27 @@ export declare function unsealAssetAes256Gcm(
   keyBytes: Buffer | Uint8Array,
   expectedAadText?: string
 ): Buffer;
+/**
+ * Unseal a `client-sealed` wire envelope using an initialized Node `crypto.ECDH("prime256v1")` instance.
+ * Validates canonical base64url fields, curve membership, optional `expectedAad`, and zeroizes
+ * derived key material before returning.
+ */
+export declare function unsealClientSealedEnvelope(
+  envelope: ClientSealedEnvelope,
+  clientEcdh: ECDH,
+  expectedAad?: string
+): Buffer;
+/**
+ * Unseal a `client-sealed` wire envelope using WebCrypto (`SubtleCrypto`) in Node 20+.
+ * For browser bundles without Node shims, import from `"vibeslayer-policy-kit/browser"`.
+ * Expects an ECDH P-256 `CryptoKeyPair` whose raw uncompressed public key was sent as `clientPubKeyB64`.
+ */
+export declare function unsealClientSealedEnvelopeWebCrypto(
+  envelope: ClientSealedEnvelope,
+  clientKeyPair: WebCryptoKeyPairLike,
+  expectedAad?: string,
+  subtleImpl?: SubtleCryptoLike
+): Promise<Buffer>;
 export declare function createGateway(policy: Readonly<PolicyConfig>): PolicyGateway;
 export declare function createNodeMiddleware(
   gateway: PolicyGateway,
@@ -197,5 +232,9 @@ export declare function createClient(opts: {
 }): {
   invoke<T = unknown>(actionName: string, params?: Record<string, unknown>): Promise<T>;
   invokeBinary(actionName: string, params?: Record<string, unknown>): Promise<Buffer>;
+  /**
+   * Invoke a `client-sealed` action with a fresh ephemeral P-256 ECDH keypair,
+   * verify `mode`, `act`, `org`, and lease `jti` AAD bindings, and return decrypted bytes.
+   */
   invokeSealed(actionName: string, params?: Record<string, unknown>): Promise<Buffer>;
 };

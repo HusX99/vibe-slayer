@@ -297,6 +297,10 @@ test("auto: vs demo end-to-end sandbox workflow", () => {
     assert.equal(demoRes.selfCheckOk, true);
     assert.equal(demoRes.watermarkBuyer, "alice@demo.local");
     assert.match(demoRes.execCheckOutput, /DEMO_ELF_OK seats=42/);
+    // Suggested follow-up `vs test <protectedDir>` MUST pass cleanly after `vs demo`
+    const demoTest = runVs(["test", demoRes.protectedDir, "--registry", reg, "--json"]);
+    assert.equal(demoTest.ok, true);
+    assert.equal(demoTest.manifestSignatureValid, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -824,17 +828,50 @@ test("auto: file vault helpers prefer native vibe-slayer binary and stay wire-co
     assert.deepEqual(fs.readdirSync(existingDestDir), ["important.js"]);
 
     // 6. When opts.plainBuf is provided, sealVspk3V2File seals that exact immutable snapshot
-    //    even if the file on disk was concurrently modified (no TOCTOU mismatch with metadata).
-    const nativeBin = auto.ensureNativeBinary();
+    //    purely in memory (ZERO /tmp plaintext copy) even if the file on disk was concurrently modified.
+    //    Instrument fs write/open/copy calls to detect even create-then-delete snapshot files.
+    const tmpBefore = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(".vs-seal-snap-")));
     const racePath = path.join(tmp, "race.bin");
     fs.writeFileSync(racePath, Buffer.from("DISK_MUTATED_AFTER_SNAPSHOT"));
     const snapshotBytes = Buffer.from("IMMUTABLE_SNAPSHOT_BYTES_0123456789");
     const snapOut = path.join(tmp, "snap.vspk3");
-    const snapRes = auto.sealVspk3V2File(keyHex, "data-ai", "race.bin", "ctx-snap", racePath, snapOut, {
-      plainBuf: snapshotBytes,
-      ...(nativeBin ? { nativeCliBin: nativeBin } : {}),
-    });
-    if (nativeBin) assert.equal(snapRes.backend, "native-cli");
+    const snapEvents = [];
+    const origOpenSync = fs.openSync;
+    const origWriteFileSync = fs.writeFileSync;
+    const origCopyFileSync = fs.copyFileSync;
+    const recordSnapPath = (p) => {
+      if (typeof p === "string" && path.basename(p).startsWith(".vs-seal-snap-")) {
+        snapEvents.push(p);
+      }
+    };
+    fs.openSync = function patchedOpenSync(p, ...rest) {
+      recordSnapPath(p);
+      return origOpenSync.call(fs, p, ...rest);
+    };
+    fs.writeFileSync = function patchedWriteFileSync(p, ...rest) {
+      recordSnapPath(p);
+      return origWriteFileSync.call(fs, p, ...rest);
+    };
+    fs.copyFileSync = function patchedCopyFileSync(src, dest, ...rest) {
+      recordSnapPath(dest);
+      return origCopyFileSync.call(fs, src, dest, ...rest);
+    };
+    let snapRes;
+    try {
+      snapRes = auto.sealVspk3V2File(keyHex, "data-ai", "race.bin", "ctx-snap", racePath, snapOut, {
+        plainBuf: snapshotBytes,
+      });
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.writeFileSync = origWriteFileSync;
+      fs.copyFileSync = origCopyFileSync;
+    }
+    assert.equal(snapRes.backend, "js-fallback");
+    assert.equal(snapRes.plainBytes, snapshotBytes.length);
+    assert.equal(snapRes.plainSha256, crypto.createHash("sha256").update(snapshotBytes).digest("hex"));
+    assert.deepEqual(snapEvents, [], "sealVspk3V2File must never create or delete .vs-seal-snap-* temp files");
+    const tmpAfter = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(".vs-seal-snap-") && !tmpBefore.has(f));
+    assert.deepEqual(tmpAfter, [], "sealVspk3V2File must never spill plaintext snapshots to /tmp");
     const recoveredSnap = auto.unsealVspk3V2Buffer(
       keyHex,
       "data-ai",
@@ -843,6 +880,136 @@ test("auto: file vault helpers prefer native vibe-slayer binary and stay wire-co
       fs.readFileSync(snapOut)
     );
     assert.deepEqual(recoveredSnap, snapshotBytes);
+
+    // 7. Pure-JS 64 KiB streaming fallback handles multi-chunk (>200 KiB) files & interops with native CLI
+    const multiPlainPath = path.join(tmp, "multi-chunk.bin");
+    const multiPlain = crypto.randomBytes(210 * 1024 + 37);
+    fs.writeFileSync(multiPlainPath, multiPlain);
+    const multiSealedJs = path.join(tmp, "multi-chunk.js.vspk3");
+    const multiUnsealedJs = path.join(tmp, "multi-chunk.js.out");
+    const jsStreamSeal = auto.sealVspk3V2File(keyHex, "data-ai", "multi.bin", "ctx-stream", multiPlainPath, multiSealedJs, {
+      preferNative: false,
+    });
+    assert.equal(jsStreamSeal.backend, "js-fallback");
+    const jsStreamUnseal = auto.unsealVspk3V2File(
+      keyHex,
+      "data-ai",
+      "multi.bin",
+      "ctx-stream",
+      multiSealedJs,
+      multiUnsealedJs,
+      { preferNative: false }
+    );
+    assert.equal(jsStreamUnseal.backend, "js-fallback");
+    assert.deepEqual(fs.readFileSync(multiUnsealedJs), multiPlain);
+    const nativeBin = auto.ensureNativeBinary();
+    if (nativeBin) {
+      const natOut = path.join(tmp, "multi-chunk.nat.out");
+      const natUnseal = auto.unsealVspk3V2File(
+        keyHex,
+        "data-ai",
+        "multi.bin",
+        "ctx-stream",
+        multiSealedJs,
+        natOut,
+        { nativeCliBin: nativeBin }
+      );
+      assert.equal(natUnseal.backend, "native-cli");
+      assert.deepEqual(fs.readFileSync(natOut), multiPlain);
+    }
+
+    // 8. Exact chunk boundaries (0 B, 65536 B -> 1 chunk, 65537 B -> 2 chunks), inspectVspk3V2File,
+    //    negative stream auth cases (trailing byte, forbidden gap, symlink input), and 64 KiB boundary magic split
+    const {
+      fileStatsAndMagicScan,
+      inspectVspk3V2File,
+      verifyVspk3V2StreamSha256,
+    } = require("../src/auto/vspk3.js");
+    for (const [size, expectedChunks] of [
+      [0, 1],
+      [65536, 1],
+      [65537, 2],
+    ]) {
+      const pIn = path.join(tmp, `boundary-${size}.bin`);
+      const pSealed = path.join(tmp, `boundary-${size}.vspk3`);
+      const pOut = path.join(tmp, `boundary-${size}.out`);
+      const payload = size === 0 ? Buffer.alloc(0) : crypto.randomBytes(size);
+      fs.writeFileSync(pIn, payload);
+
+      const sRes = auto.sealVspk3V2File(keyHex, "data-ai", `b-${size}`, "ctx-b", pIn, pSealed, {
+        preferNative: false,
+      });
+      assert.equal(sRes.backend, "js-fallback");
+      const jsInsp = inspectVspk3V2File(keyHex, "data-ai", `b-${size}`, "ctx-b", pSealed, {
+        preferNative: false,
+      });
+      assert.equal(jsInsp.backend, "js-fallback");
+      assert.equal(jsInsp.chunkCount, expectedChunks);
+      assert.equal(jsInsp.plainBytes, size);
+
+      if (nativeBin) {
+        const natInsp = inspectVspk3V2File(keyHex, "data-ai", `b-${size}`, "ctx-b", pSealed, {
+          nativeCliBin: nativeBin,
+        });
+        assert.equal(natInsp.backend, "native-cli");
+        assert.equal(natInsp.chunkCount, expectedChunks);
+      }
+
+      auto.unsealVspk3V2File(keyHex, "data-ai", `b-${size}`, "ctx-b", pSealed, pOut, {
+        preferNative: false,
+      });
+      assert.deepEqual(fs.readFileSync(pOut), payload);
+
+      if (size === 65537) {
+        // Trailing byte appended after valid stream MUST fail authentication
+        const trailingPath = path.join(tmp, "trailing.vspk3");
+        fs.writeFileSync(trailingPath, Buffer.concat([fs.readFileSync(pSealed), Buffer.from([0x00])]));
+        assert.throws(
+          () => verifyVspk3V2StreamSha256(keyHex, "data-ai", `b-${size}`, "ctx-b", trailingPath),
+          /VAULT_AUTH_FAILED/
+        );
+        // Forbidden gap (64 + 66620 B, inside (66608, 66656)) MUST fail authentication
+        const gapPath = path.join(tmp, "gap.vspk3");
+        fs.writeFileSync(gapPath, fs.readFileSync(pSealed).subarray(0, 64 + 66620));
+        assert.throws(
+          () => verifyVspk3V2StreamSha256(keyHex, "data-ai", `b-${size}`, "ctx-b", gapPath),
+          /VAULT_AUTH_FAILED/
+        );
+      }
+    }
+
+    if (process.platform !== "win32") {
+      const failingBin = path.join(tmp, "failing-vibe-slayer");
+      assert.throws(
+        () =>
+          inspectVspk3V2File(keyHex, "data-ai", "multi.bin", "ctx-stream", multiSealedJs, {
+            nativeCliBin: failingBin,
+          }),
+        /NATIVE_VAULT_INSPECT_FAILED:.*simulated native failure/
+      );
+      const symIn = path.join(tmp, "sym-input.bin");
+      fs.symlinkSync(multiPlainPath, symIn);
+      assert.throws(
+        () =>
+          auto.sealVspk3V2File(keyHex, "data-ai", "sym", "ctx", symIn, path.join(tmp, "sym.vspk3"), {
+            preferNative: false,
+          }),
+        /NOT_A_REGULAR_FILE/
+      );
+      assert.throws(
+        () => inspectVspk3V2File(keyHex, "data-ai", "sym", "ctx", symIn, { preferNative: false }),
+        /NOT_A_REGULAR_FILE/
+      );
+    }
+
+    // 16-byte magic signature ("PRIVATE KEY-----") split right across byte 65536 MUST be detected
+    const splitMagicPath = path.join(tmp, "split-magic.bin");
+    const splitBuf = Buffer.alloc(65536 + 64, 0x41);
+    Buffer.from("PRIVATE KEY-----", "ascii").copy(splitBuf, 65536 - 7);
+    fs.writeFileSync(splitMagicPath, splitBuf);
+    const splitScan = fileStatsAndMagicScan(splitMagicPath);
+    assert.equal(splitScan.noPlaintextMagic, false);
+    assert.equal(splitScan.bytes, splitBuf.length);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -883,14 +1050,36 @@ test("auto: vault corruption fails closed, gitignore keeps newline separation, a
     assert.ok(gitignoreLines.includes("*.vibeslayer.keys.json"));
     assert.ok(gitignoreLines.includes(".env"));
 
-    // 3a. Flipping a sealed artifact to copy-public in vibeslayer.manifest.json MUST fail verifyTarget
+    // 3a. Signed vibeslayer.manifest.json: tampering manifest without Ed25519 key MUST fail closed
+    //     in BOTH verifyTarget and unsealTarget!
+    const { signManifestEd25519 } = require("../src/auto/registry.js");
     const manifestPath = path.join(outDir, "vibeslayer.manifest.json");
     const origManifest = fs.readFileSync(manifestPath, "utf8");
-    const tampered1 = JSON.parse(origManifest);
-    const sealedRec = tampered1.files.find((f) => f.outRelPath === "src/app.js.vspk3");
-    assert.ok(sealedRec);
-    sealedRec.engine = "copy-public";
-    fs.writeFileSync(manifestPath, JSON.stringify(tampered1, null, 2));
+    const origManifestObj = JSON.parse(origManifest);
+    assert.equal(origManifestObj.signatureVersion, "VS_MANIFEST_V1");
+    assert.equal(origManifestObj.signatureAlg, "ed25519");
+    assert.equal(typeof origManifestObj.signature, "string");
+    assert.equal(prot.selfCheck.manifestSignatureValid, true);
+
+    const tamperedUnsigned = JSON.parse(origManifest);
+    const sealedRecUnsigned = tamperedUnsigned.files.find((f) => f.outRelPath === "src/app.js.vspk3");
+    assert.ok(sealedRecUnsigned);
+    sealedRecUnsigned.engine = "copy-public";
+    fs.writeFileSync(manifestPath, JSON.stringify(tamperedUnsigned, null, 2));
+    const repUnsigned = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(repUnsigned.ok, false);
+    assert.equal(repUnsigned.manifestSignatureValid, false);
+    assert.equal(repUnsigned.error, "MANIFEST_SIGNATURE_MISMATCH");
+    assert.throws(
+      () => auto.unsealTarget(outDir, { keysFile: prot.keysFile, outPath: path.join(tmp, "bad-sig-out") }),
+      /MANIFEST_SIGNATURE_INVALID/
+    );
+
+    // 3b. Defense-in-depth: even if manifest were re-signed claiming a vault-recorded file is copy-public,
+    //     COPY_PUBLIC_VAULT_CONFLICT STILL rejects both original and spoofed bytes!
+    const vaultObj = JSON.parse(fs.readFileSync(prot.keysFile, "utf8"));
+    const resignedTampered = signManifestEd25519(tamperedUnsigned, vaultObj.signingPrivateKeyPem);
+    fs.writeFileSync(manifestPath, JSON.stringify(resignedTampered, null, 2));
     const rep1 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
     assert.equal(rep1.ok, false);
     assert.equal(
@@ -898,13 +1087,18 @@ test("auto: vault corruption fails closed, gitignore keeps newline separation, a
       "COPY_PUBLIC_VAULT_CONFLICT"
     );
 
-    // 3b. Replacing the sealed file bytes AND rewriting its manifest outputSha256 STILL fails via vault.byPath
     const sealedPath = path.join(outDir, "src/app.js.vspk3");
     const origSealedBytes = fs.readFileSync(sealedPath);
     const spoofBytes = Buffer.from("spoofed plaintext");
     fs.writeFileSync(sealedPath, spoofBytes);
-    sealedRec.outputSha256 = crypto.createHash("sha256").update(spoofBytes).digest("hex");
-    fs.writeFileSync(manifestPath, JSON.stringify(tampered1, null, 2));
+    tamperedUnsigned.files.find((f) => f.outRelPath === "src/app.js.vspk3").outputSha256 = crypto
+      .createHash("sha256")
+      .update(spoofBytes)
+      .digest("hex");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(signManifestEd25519(tamperedUnsigned, vaultObj.signingPrivateKeyPem), null, 2)
+    );
     const rep2 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
     assert.equal(rep2.ok, false);
     assert.equal(
@@ -912,9 +1106,173 @@ test("auto: vault corruption fails closed, gitignore keeps newline separation, a
       "COPY_PUBLIC_VAULT_CONFLICT"
     );
 
-    // Restore sealed file & manifest, then mutate a legitimate copy-public file -> MUST fail integrity check
+    // 3c. Unexpected extra files (top-level, nested, .vibeslayer/keys.json, symlinks) MUST fail verifyTarget
     fs.writeFileSync(sealedPath, origSealedBytes);
     fs.writeFileSync(manifestPath, origManifest);
+    const roguePath = path.join(outDir, "rogue.sh");
+    const nestedRoguePath = path.join(outDir, "src", "rogue.js");
+    fs.writeFileSync(roguePath, "#!/bin/sh\necho pwned\n", "utf8");
+    fs.writeFileSync(nestedRoguePath, "console.log('nested');\n", "utf8");
+    const repRogue = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(repRogue.ok, false);
+    const topRogueRep = repRogue.files.find((f) => f.relPath === "rogue.sh");
+    const nestedRogueRep = repRogue.files.find((f) => f.relPath === "src/rogue.js");
+    assert.equal(topRogueRep?.error, "UNEXPECTED_FILE_IN_PROTECTED_DIR");
+    assert.equal(typeof topRogueRep?.type, "string");
+    assert.equal(nestedRogueRep?.error, "UNEXPECTED_FILE_IN_PROTECTED_DIR");
+    fs.unlinkSync(roguePath);
+    fs.unlinkSync(nestedRoguePath);
+
+    // 3c-2. Security regressions: __proto__ manifest injection, non-Ed25519 keys, non-canonical base64,
+    //       rogue <outDir>/.vibeslayer/keys.json takeover, symlinked manifest/files, COPY_PUBLIC_DIGEST_MISSING
+    const { verifyManifestEd25519, withVaultLock } = require("../src/auto/registry.js");
+    const protoManifest = JSON.parse(
+      `{"__proto__":{"polluted":true},${origManifest.trim().slice(1)}`
+    );
+    assert.equal(verifyManifestEd25519(protoManifest, vaultObj.signingPublicKeyPem).valid, false);
+
+    const ecKp = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    assert.throws(
+      () =>
+        signManifestEd25519(
+          { files: [] },
+          ecKp.privateKey.export({ type: "pkcs8", format: "pem" })
+        ),
+      /MANIFEST_SIGNING_KEY_INVALID/
+    );
+    assert.equal(
+      verifyManifestEd25519(
+        origManifestObj,
+        ecKp.publicKey.export({ type: "spki", format: "pem" })
+      ).error,
+      "MANIFEST_SIGNING_PUBKEY_INVALID"
+    );
+    // Flip a non-canonical base64 padding bit (last char of 64-byte base64 has 4 unused low bits)
+    const badPadSig = `${origManifestObj.signature.slice(0, -3)}B==`;
+    if (badPadSig !== origManifestObj.signature) {
+      assert.equal(
+        verifyManifestEd25519({ ...origManifestObj, signature: badPadSig }, vaultObj.signingPublicKeyPem)
+          .error,
+        "MANIFEST_SIGNATURE_MALFORMED"
+      );
+    }
+
+    // Rogue <outDir>/.vibeslayer/keys.json + re-signed manifest MUST NOT bypass default verifyTarget/unsealTarget!
+    const rogueMetaDir = path.join(outDir, ".vibeslayer");
+    const hadMetaDir = fs.existsSync(rogueMetaDir);
+    fs.mkdirSync(rogueMetaDir, { recursive: true });
+    const rogueKp = crypto.generateKeyPairSync("ed25519");
+    const rogueKeysPath = path.join(rogueMetaDir, "keys.json");
+    fs.writeFileSync(
+      rogueKeysPath,
+      JSON.stringify({
+        version: "2.8.0",
+        masterKeyHex: "aa".repeat(32),
+        signingPrivateKeyPem: rogueKp.privateKey.export({ type: "pkcs8", format: "pem" }),
+        signingPublicKeyPem: rogueKp.publicKey.export({ type: "spki", format: "pem" }),
+        artifacts: {},
+        byPath: {},
+      })
+    );
+    const rogueSigned = signManifestEd25519(
+      JSON.parse(origManifest),
+      rogueKp.privateKey.export({ type: "pkcs8", format: "pem" })
+    );
+    fs.writeFileSync(manifestPath, JSON.stringify(rogueSigned, null, 2));
+    // Default discovery MUST use sibling proj/.vibeslayer/keys.json and reject the rogue signature
+    const repRogueVault = await auto.verifyTarget(outDir);
+    assert.equal(repRogueVault.ok, false);
+    assert.equal(repRogueVault.manifestSignatureValid, false);
+    assert.throws(
+      () => auto.unsealTarget(outDir, { outPath: path.join(tmp, "rogue-unseal") }),
+      /MANIFEST_SIGNATURE_INVALID/
+    );
+    // Even with original manifest restored, rogue .vibeslayer/keys.json MUST be flagged unexpected!
+    fs.writeFileSync(manifestPath, origManifest);
+    const repRogueMetaFile = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+    assert.equal(repRogueMetaFile.ok, false);
+    assert.equal(
+      repRogueMetaFile.files.find((f) => f.relPath === ".vibeslayer/keys.json")?.error,
+      "UNEXPECTED_FILE_IN_PROTECTED_DIR"
+    );
+    fs.unlinkSync(rogueKeysPath);
+    if (!hadMetaDir) fs.rmSync(rogueMetaDir, { recursive: true, force: true });
+
+    // COPY_PUBLIC_DIGEST_MISSING must fail closed without creating destination subdirectories
+    const noDigestManifest = JSON.parse(origManifest);
+    const readmeEntry = noDigestManifest.files.find((f) => f.outRelPath === "README.md");
+    readmeEntry.relPath = "nested/dir/README.md";
+    delete readmeEntry.outputSha256;
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(signManifestEd25519(noDigestManifest, vaultObj.signingPrivateKeyPem), null, 2)
+    );
+    const missingDigestOut = path.join(tmp, "missing-digest-out");
+    assert.throws(
+      () => auto.unsealTarget(outDir, { keysFile: prot.keysFile, outPath: missingDigestOut }),
+      /COPY_PUBLIC_DIGEST_MISSING/
+    );
+    assert.equal(fs.existsSync(path.join(missingDigestOut, "nested")), false);
+    fs.writeFileSync(manifestPath, origManifest);
+
+    if (process.platform !== "win32") {
+      const rogueSym = path.join(outDir, "rogue-link.txt");
+      fs.symlinkSync(path.join(outDir, "README.md"), rogueSym);
+      const repSym = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+      assert.equal(repSym.ok, false);
+      assert.equal(
+        repSym.files.find((f) => f.relPath === "rogue-link.txt")?.error,
+        "UNEXPECTED_SYMLINK_IN_PROTECTED_DIR"
+      );
+      fs.unlinkSync(rogueSym);
+
+      // Symlinked vibeslayer.manifest.json MUST fail closed in both verifyTarget and unsealTarget
+      const realManifestCopy = path.join(tmp, "real-manifest.json");
+      fs.writeFileSync(realManifestCopy, origManifest);
+      fs.unlinkSync(manifestPath);
+      fs.symlinkSync(realManifestCopy, manifestPath);
+      const repSymManifest = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+      assert.equal(repSymManifest.ok, false);
+      assert.equal(repSymManifest.error, "MANIFEST_SYMLINK_OR_NON_REGULAR");
+      assert.throws(
+        () => auto.unsealTarget(outDir, { keysFile: prot.keysFile, outPath: path.join(tmp, "sym-man-out") }),
+        /MANIFEST_SYMLINK_OR_NON_REGULAR/
+      );
+      fs.unlinkSync(manifestPath);
+      fs.writeFileSync(manifestPath, origManifest);
+
+      // POSIX hardlink spoof (ln vibeslayer.manifest.json VIBESLAYER.MANIFEST.JSON + readme.md)
+      // MUST NOT fool case-insensitivity detection or hide unexpected files!
+      const hlManifest = path.join(outDir, "VIBESLAYER.MANIFEST.JSON");
+      const lowerRogue = path.join(outDir, "readme.md");
+      let createdHardlink = false;
+      try {
+        fs.linkSync(manifestPath, hlManifest);
+        createdHardlink = true;
+      } catch {
+        // Case-insensitive macOS FS rejects colliding hardlink (EEXIST)
+      }
+      if (createdHardlink) {
+        try {
+          fs.writeFileSync(lowerRogue, "spoofed lowercase readme\n", "utf8");
+          const repHl = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
+          assert.equal(repHl.ok, false);
+          assert.equal(
+            repHl.files.find((f) => f.relPath === "readme.md")?.error,
+            "UNEXPECTED_FILE_IN_PROTECTED_DIR"
+          );
+          assert.equal(
+            repHl.files.find((f) => f.relPath === "VIBESLAYER.MANIFEST.JSON")?.error,
+            "UNEXPECTED_FILE_IN_PROTECTED_DIR"
+          );
+        } finally {
+          try { fs.unlinkSync(lowerRogue); } catch {}
+          try { fs.unlinkSync(hlManifest); } catch {}
+        }
+      }
+    }
+
+    // 3d. Mutating a legitimate copy-public file MUST fail BOTH verifyTarget AND unsealTarget (no partial write)
     fs.writeFileSync(path.join(outDir, "README.md"), "# Tampered Readme\n", "utf8");
     const rep3 = await auto.verifyTarget(outDir, { keysFile: prot.keysFile });
     assert.equal(rep3.ok, false);
@@ -922,6 +1280,232 @@ test("auto: vault corruption fails closed, gitignore keeps newline separation, a
       rep3.files.find((f) => f.relPath === "README.md")?.error,
       "COPY_PUBLIC_INTEGRITY_MISMATCH"
     );
+    assert.equal(rep3.files.find((f) => f.relPath === "README.md")?.type, "copy-public");
+    const tamperedRestoreDir = path.join(tmp, "tampered-restore");
+    assert.throws(
+      () => auto.unsealTarget(outDir, { keysFile: prot.keysFile, outPath: tamperedRestoreDir }),
+      /COPY_PUBLIC_INTEGRITY_MISMATCH/
+    );
+    assert.equal(
+      fs.existsSync(path.join(tamperedRestoreDir, "README.md")),
+      false,
+      "tampered copy-public file must never be written to destination"
+    );
+
+    // 4. Vault lockfile (O_CREAT|O_EXCL): fails closed when held, cleans up on thrown errors,
+    //    and single batched keys.json flush on multi-file directory protect
+    const lockPath = `${prot.keysFile}.lock`;
+    assert.equal(fs.existsSync(lockPath), false, "lockfile must be cleaned after protectTarget");
+    assert.throws(
+      () =>
+        withVaultLock(prot.keysFile, () => {
+          assert.equal(fs.existsSync(lockPath), true);
+          throw new Error("BOOM_INSIDE_LOCK");
+        }),
+      /BOOM_INSIDE_LOCK/
+    );
+    assert.equal(fs.existsSync(lockPath), false, "lockfile must be cleaned on error exit");
+
+    const batchDir = path.join(tmp, "batch-repo");
+    fs.mkdirSync(batchDir, { recursive: true });
+    for (let i = 0; i < 5; i++) {
+      fs.writeFileSync(path.join(batchDir, `mod_${i}.js`), `export const n = ${i};\n`, "utf8");
+    }
+    const batchKeys = path.join(tmp, "batch-keys.json");
+    let keysRenames = 0;
+    const origRenameSync = fs.renameSync;
+    fs.renameSync = function patchedRenameSync(oldP, newP) {
+      if (path.resolve(String(newP)) === path.resolve(batchKeys)) keysRenames += 1;
+      return origRenameSync.call(fs, oldP, newP);
+    };
+    try {
+      const batchProt = await auto.protectTarget(batchDir, {
+        outPath: path.join(tmp, "batch-repo-protected"),
+        keysFile: batchKeys,
+      });
+      assert.equal(batchProt.ok, true);
+      // Brand-new vault persists keys once before outputs + 1 batched flush for all 5 artifacts (2 total, O(1))
+      assert.equal(keysRenames, 2, "brand-new vault directory protect must persist initial key + 1 batched flush");
+      assert.equal(fs.existsSync(`${batchKeys}.lock`), false);
+
+      // Re-protecting against an existing vault flushes keys.json exactly once
+      keysRenames = 0;
+      const batchProt2 = await auto.protectTarget(batchDir, {
+        outPath: path.join(tmp, "batch-repo-protected-2"),
+        keysFile: batchKeys,
+      });
+      assert.equal(batchProt2.ok, true);
+      assert.equal(keysRenames, 1, "existing-vault multi-file directory protect MUST flush keys.json exactly once");
+    } finally {
+      fs.renameSync = origRenameSync;
+    }
+
+    // 5. Partial directory failure with a brand-new vault MUST still persist keys + completed artifact metadata
+    const partialDir = path.join(tmp, "partial-repo");
+    fs.mkdirSync(partialDir, { recursive: true });
+    fs.writeFileSync(path.join(partialDir, "a_ok.js"), "export const survived = 42;\n", "utf8");
+    fs.writeFileSync(path.join(partialDir, "z_fail.js"), "export const broken = 99;\n", "utf8");
+    const partialOut = path.join(tmp, "partial-repo-protected");
+    const partialKeys = path.join(tmp, "partial-keys.json");
+    const origOpenForFail = fs.openSync;
+    let failCount = 0;
+    fs.openSync = function failSecondJs(p, ...rest) {
+      if (typeof p === "string" && path.resolve(p) === path.resolve(path.join(partialDir, "z_fail.js"))) {
+        failCount += 1;
+        if (failCount >= 2) {
+          throw new Error("INJECTED_MID_DIR_READ_FAILURE");
+        }
+      }
+      return origOpenForFail.call(fs, p, ...rest);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          auto.protectTarget(partialDir, {
+            outPath: partialOut,
+            keysFile: partialKeys,
+            preferNative: false,
+          }),
+        /INJECTED_MID_DIR_READ_FAILURE/
+      );
+    } finally {
+      fs.openSync = origOpenForFail;
+    }
+    assert.equal(fs.existsSync(partialKeys), true, "new vault keys.json must survive mid-directory failure");
+    const savedVault = JSON.parse(fs.readFileSync(partialKeys, "utf8"));
+    assert.ok(Object.keys(savedVault.artifacts).length >= 1, "completed artifact metadata must be flushed on partial failure");
+    const recoveredPartial = path.join(tmp, "partial-a-recovered.js");
+    auto.unsealTarget(path.join(partialOut, "a_ok.js.vspk3"), {
+      keysFile: partialKeys,
+      outPath: recoveredPartial,
+    });
+    assert.equal(fs.readFileSync(recoveredPartial, "utf8"), "export const survived = 42;\n");
+
+    // 6. Custom --keys vault recorded in vault-ref.json MUST take precedence over pre-existing sibling vault
+    const customRepo = path.join(tmp, "custom-vault-repo");
+    fs.mkdirSync(customRepo, { recursive: true });
+    fs.writeFileSync(path.join(customRepo, "app.js"), "export const mode = 'custom';\n", "utf8");
+    // First create default sibling vault (<repo>/.vibeslayer/keys.json)
+    await auto.protectTarget(customRepo, { outPath: path.join(tmp, "custom-default-out") });
+    assert.equal(fs.existsSync(path.join(customRepo, ".vibeslayer", "keys.json")), true);
+    // Now protect the same repo into <repo>-protected using an explicit custom keys file
+    const customKeysPath = path.join(tmp, "external-custom-keys.json");
+    const customOutDir = `${customRepo}-protected`;
+    const customProt = await auto.protectTarget(customRepo, {
+      outPath: customOutDir,
+      keysFile: customKeysPath,
+    });
+    assert.equal(customProt.ok, true);
+    // Verify and unseal WITHOUT passing --keys -> must resolve customKeysPath via vault-ref.json
+    const autoVerify = await auto.verifyTarget(customOutDir);
+    assert.equal(autoVerify.ok, true, "verifyTarget without --keys must resolve custom vault-ref ahead of sibling vault");
+    const customRestored = path.join(tmp, "custom-restored");
+    auto.unsealTarget(customOutDir, { outPath: customRestored });
+    assert.equal(fs.readFileSync(path.join(customRestored, "app.js"), "utf8"), "export const mode = 'custom';\n");
+
+    // 7. Large (>2 MiB) public-scaffold text file with embedded secret past 2 MiB MUST escalate to vspk3 (never copy-public)
+    const bigTextDir = path.join(tmp, "big-secret-readme-repo");
+    fs.mkdirSync(bigTextDir, { recursive: true });
+    const bigReadmePath = path.join(bigTextDir, "README.md");
+    const fillerLine = "Documentation filler text line for VibeSlayer.\n";
+    const repeatCount = Math.ceil((2.2 * 1024 * 1024) / fillerLine.length);
+    const hiddenToken = "AKIA" + "IOSFODNN7EXAMPLE";
+    fs.writeFileSync(bigReadmePath, fillerLine.repeat(repeatCount) + `AWS_KEY=${hiddenToken}\n`, "utf8");
+    const bigOutDir = path.join(tmp, "big-secret-readme-protected");
+    const bigProt = await auto.protectTarget(bigTextDir, {
+      outPath: bigOutDir,
+      keysFile: path.join(tmp, "big-secret-keys.json"),
+      noGitignore: true,
+    });
+    assert.equal(bigProt.ok, true);
+    assert.equal(bigProt.counts.publicCopied, 0, "large text file containing a secret past 2 MiB must NOT copy-public");
+    assert.equal(bigProt.counts.vspk3, 1);
+    assert.equal(fs.existsSync(path.join(bigOutDir, "README.md")), false);
+    assert.equal(fs.existsSync(path.join(bigOutDir, "README.md.vspk3")), true);
+    assert.ok(bigProt.secretWarnings.some((w) => w.kind === "AWS Access Key"));
+
+    // 8. sealVspk3V2File binds plainSha256 & plainBytes directly from the sealed stream (js-fallback + native-cli)
+    const hashBindIn = path.join(tmp, "hash-bind.bin");
+    const hashBindBytes = crypto.randomBytes(140 * 1024 + 13);
+    const expectedBindSha = crypto.createHash("sha256").update(hashBindBytes).digest("hex");
+    fs.writeFileSync(hashBindIn, hashBindBytes);
+    const bindKey = crypto.randomBytes(32).toString("hex");
+    const bindJsRes = auto.sealVspk3V2File(bindKey, "data-ai", "hb.bin", "ctx-hb", hashBindIn, path.join(tmp, "hb-js.vspk3"), {
+      preferNative: false,
+    });
+    assert.equal(bindJsRes.plainSha256, expectedBindSha);
+    assert.equal(bindJsRes.plainBytes, hashBindBytes.length);
+    const nativeCliForBind = auto.ensureNativeBinary();
+    if (nativeCliForBind) {
+      const bindNatRes = auto.sealVspk3V2File(bindKey, "data-ai", "hb.bin", "ctx-hb", hashBindIn, path.join(tmp, "hb-nat.vspk3"), {
+        nativeCliBin: nativeCliForBind,
+      });
+      assert.equal(bindNatRes.backend, "native-cli");
+      assert.equal(bindNatRes.plainSha256, expectedBindSha);
+      assert.equal(bindNatRes.plainBytes, hashBindBytes.length);
+    }
+
+    // 9. Streaming secret scanner matches scanSecretsInBuffer parity on long-line env assignments (>64 KiB spaces)
+    //    across quoted secrets, trailing-whitespace placeholders, `<...>` placeholders, empty/short quoted values, and `${...}` refs
+    const { scanSecretsInFileStreaming } = require("../src/auto/scanner.js");
+    const parityCases = [
+      ["long-env.txt", `API_KEY=${" ".repeat(70_000)}abcdef123456\n`, 1],
+      ["long-quoted-secret.txt", `API_KEY="${" ".repeat(70_000)}supersecret123"\n`, 1],
+      ["long-quoted-secret-pad.txt", `API_KEY="${" ".repeat(70_000)}supersecret123${" ".repeat(70_000)}"\n`, 1],
+      ["long-example-trailing.txt", `API_KEY=example${" ".repeat(70_000)}\n`, 0],
+      ["long-placeholder.txt", `API_KEY=${" ".repeat(70_000)}<${"x".repeat(300)}>\n`, 0],
+      ["long-quoted-placeholder.txt", `API_KEY="<${"x".repeat(300)}>"\n`, 0],
+      ["long-empty-quoted.txt", `API_KEY="${" ".repeat(70_000)}"\n`, 0],
+      ["long-env-ref.txt", `API_KEY="${" ".repeat(70_000)}\${MY_SECRET_VAR}"\n`, 0],
+    ];
+    for (const [name, content, expectedCount] of parityCases) {
+      const p = path.join(tmp, name);
+      const buf = Buffer.from(content, "utf8");
+      fs.writeFileSync(p, buf);
+      const bf = auto.scanSecretsInBuffer(buf, name);
+      const sf = scanSecretsInFileStreaming(p, name);
+      assert.equal(bf.length, expectedCount, `buffer scanner mismatch on ${name}`);
+      assert.equal(sf.length, expectedCount, `streaming scanner mismatch on ${name}`);
+      if (expectedCount === 1) {
+        assert.equal(sf[0].kind, "Hardcoded Env Secret", `wrong kind on ${name}`);
+      }
+    }
+
+    // 10. Swapping one registered protected artifact into another's slot inside a signed protected dir
+    //     MUST fail verifyTarget with MANIFEST_ARTIFACT_MISMATCH
+    const swapRepo = path.join(tmp, "swap-repo");
+    fs.mkdirSync(swapRepo, { recursive: true });
+    fs.writeFileSync(path.join(swapRepo, "alpha.js"), "export const v = 'alpha';\n", "utf8");
+    fs.writeFileSync(path.join(swapRepo, "beta.js"), "export const v = 'beta';\n", "utf8");
+    const swapOut = path.join(tmp, "swap-repo-protected");
+    const swapKeys = path.join(tmp, "swap-keys.json");
+    const swapProt = await auto.protectTarget(swapRepo, { outPath: swapOut, keysFile: swapKeys });
+    assert.equal(swapProt.ok, true);
+    fs.copyFileSync(path.join(swapOut, "beta.js.vspk3"), path.join(swapOut, "alpha.js.vspk3"));
+    const swapRep = await auto.verifyTarget(swapOut, { keysFile: swapKeys });
+    assert.equal(swapRep.ok, false, "swapped artifact in signed directory must fail verification");
+    assert.equal(
+      swapRep.files.find((f) => f.relPath === "alpha.js.vspk3")?.error,
+      "MANIFEST_ARTIFACT_MISMATCH"
+    );
+
+    fs.writeFileSync(lockPath, JSON.stringify({ token: "external-holder", pid: 999999 }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    try {
+      await assert.rejects(
+        () =>
+          auto.protectTarget(sampleFile, {
+            outPath: path.join(tmp, "locked-out.vspk3"),
+            keysFile: prot.keysFile,
+            lockTimeoutMs: 50,
+          }),
+        /VAULT_LOCKED/
+      );
+    } finally {
+      fs.unlinkSync(lockPath);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -9,10 +9,13 @@ const path = require("node:path");
 const {
   definePolicy,
   createGateway,
+  createFetchHandler,
   createClient,
   buildBoundingBoxPreviewGlb,
   sealAssetAes256Gcm,
   unsealAssetAes256Gcm,
+  unsealClientSealedEnvelope,
+  unsealClientSealedEnvelopeWebCrypto,
 } = require("../src/index.js");
 
 const SAMPLE_GLB = path.resolve(
@@ -356,6 +359,326 @@ test("client-sealed uses AES-256-GCM with AAD; offline ciphertext fails without 
       unsealed.toString("utf8"),
       "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER"
     );
+
+    // Regression: createClient with origin passed via extraHeaders['x-vs-origin'] validates AAD cleanly
+    const extraOriginLease = gateway.issueLease({
+      subject: "acct_extra_org",
+      scopes: ["asset:sealed"],
+      origin: "https://app.example.test",
+      action: "model.sealed",
+    });
+    const extraOriginClient = createClient({
+      baseUrl: gateway.url,
+      leaseToken: extraOriginLease,
+      extraHeaders: { "x-vs-origin": "https://app.example.test" },
+    });
+    const extraOrgUnsealed = await extraOriginClient.invokeSealed("model.sealed", {
+      assetId: "white-exarch-sealed",
+    });
+    assert.equal(
+      extraOrgUnsealed.toString("utf8"),
+      "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER"
+    );
+
+    // Regression: client-sealed MUST fail closed without clientPubKeyB64 / invalid curve point
+    // BEFORE lease auth (no auth-state oracle, no rate/jti burn), and MUST NEVER return plaintext leaseKey.
+    const singleUseLease = gateway.issueLease({
+      subject: "acct_ecdh",
+      scopes: ["asset:sealed"],
+      origin: "https://app.example.test",
+      action: "model.sealed",
+      maxUses: 1,
+    });
+    const missingKeyNoAuthRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: "Bearer forged.token",
+      },
+      body: JSON.stringify({ params: { assetId: "white-exarch-sealed" } }),
+    });
+    assert.equal(missingKeyNoAuthRes.status, 400);
+    assert.equal((await missingKeyNoAuthRes.json()).code, "CLIENT_PUBKEY_REQUIRED");
+
+    const badPointB64 = Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 0)]).toString("base64url");
+    const badPointRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${singleUseLease}`,
+      },
+      body: JSON.stringify({ params: { assetId: "white-exarch-sealed" }, clientPubKeyB64: badPointB64 }),
+    });
+    assert.equal(badPointRes.status, 400);
+    assert.equal((await badPointRes.json()).code, "INVALID_CLIENT_PUBKEY");
+
+    // Non-string clientPubKeyB64 and conflicting body + header MUST fail closed with INVALID_CLIENT_PUBKEY
+    const clientEcdh = crypto.createECDH("prime256v1");
+    clientEcdh.generateKeys();
+    const otherEcdh = crypto.createECDH("prime256v1");
+    otherEcdh.generateKeys();
+    const nonStrRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${singleUseLease}`,
+        "x-vs-client-pub": clientEcdh.getPublicKey().toString("base64url"),
+      },
+      body: JSON.stringify({ params: { assetId: "white-exarch-sealed" }, clientPubKeyB64: 12345 }),
+    });
+    assert.equal(nonStrRes.status, 400);
+    assert.equal((await nonStrRes.json()).code, "INVALID_CLIENT_PUBKEY");
+
+    const conflictRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${singleUseLease}`,
+        "x-vs-client-pub": otherEcdh.getPublicKey().toString("base64url"),
+      },
+      body: JSON.stringify({
+        params: { assetId: "white-exarch-sealed" },
+        clientPubKeyB64: clientEcdh.getPublicKey().toString("base64url"),
+      }),
+    });
+    assert.equal(conflictRes.status, 400);
+    assert.equal((await conflictRes.json()).code, "INVALID_CLIENT_PUBKEY");
+
+    // Non-canonical trailing bits in 87th base64url char MUST be rejected
+    const canonPub = clientEcdh.getPublicKey().toString("base64url");
+    const lastCh = canonPub[canonPub.length - 1];
+    const b64u = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const nonCanonPub = canonPub.slice(0, -1) + b64u[(b64u.indexOf(lastCh) ^ 1) & 63];
+    const nonCanonRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${singleUseLease}`,
+      },
+      body: JSON.stringify({ params: { assetId: "white-exarch-sealed" }, clientPubKeyB64: nonCanonPub }),
+    });
+    assert.equal(nonCanonRes.status, 400);
+    assert.equal((await nonCanonRes.json()).code, "INVALID_CLIENT_PUBKEY");
+
+    // Same single-use lease MUST still succeed via x-vs-client-pub header & flat body params!
+    const okRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${singleUseLease}`,
+        "x-vs-client-pub": clientEcdh.getPublicKey().toString("base64url"),
+      },
+      body: JSON.stringify({ assetId: "white-exarch-sealed" }),
+    });
+    assert.equal(okRes.status, 200);
+    const wire = await okRes.json();
+    assert.equal("leaseKey" in wire, false, "client-sealed wire response must NEVER include plaintext leaseKey");
+    assert.equal(wire.keyExchange, "ecdh-p256-hkdf-sha256-v1");
+    assert.ok(typeof wire.serverPubKeyB64 === "string" && wire.serverPubKeyB64.length === 87);
+    assert.ok(typeof wire.hkdfSalt === "string" && wire.hkdfSalt.length === 43);
+
+    // Standard padded base64 clientPubKeyB64 + flat-body stripping on client-sealed
+    const stdLease = gateway.issueLease({
+      subject: "acct_std_b64",
+      scopes: ["asset:sealed"],
+      origin: "https://app.example.test",
+      action: "model.sealed",
+      maxUses: 1,
+    });
+    const stdRes = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${stdLease}`,
+      },
+      body: JSON.stringify({
+        assetId: "white-exarch-sealed",
+        clientPubKeyB64: clientEcdh.getPublicKey().toString("base64"),
+      }),
+    });
+    assert.equal(stdRes.status, 200);
+    const stdWire = await stdRes.json();
+    assert.equal(
+      unsealClientSealedEnvelope(stdWire, clientEcdh, stdWire.aad).toString("utf8"),
+      "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER"
+    );
+
+    // server-only MUST still reject clientPubKeyB64 in flat bodies with UNKNOWN_PARAM
+    const srvLease = gateway.issueLease({
+      subject: "acct_srv",
+      scopes: ["quote:run"],
+      origin: "https://app.example.test",
+      action: "quote.compute",
+    });
+    const srvBadRes = await fetch(`${gateway.url}/v1/action/quote.compute`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.test",
+        authorization: `Bearer ${srvLease}`,
+      },
+      body: JSON.stringify({ units: 1, tier: "std", clientPubKeyB64: canonPub }),
+    });
+    assert.equal(srvBadRes.status, 400);
+    assert.equal((await srvBadRes.json()).code, "UNKNOWN_PARAM");
+
+    // Envelope unseal negative cases (wrong key, wrong expectedAad, unsupported keyExchange, garbage salt, off-curve server key, uninit ECDH)
+    assert.throws(() => unsealClientSealedEnvelope(wire, otherEcdh), /unable to authenticate/i);
+    assert.throws(() => unsealClientSealedEnvelope(wire, clientEcdh, wire.aad + ";x"), /AAD_MISMATCH/);
+    assert.throws(() => unsealClientSealedEnvelope({ ...wire, keyExchange: "legacy" }, clientEcdh), /UNSUPPORTED_KEY_EXCHANGE/);
+    assert.throws(() => unsealClientSealedEnvelope({ ...wire, aad: "" }, clientEcdh), /INVALID_SEALED_ENVELOPE/);
+    assert.throws(() => unsealClientSealedEnvelope({ ...wire, hkdfSalt: "!!!" + wire.hkdfSalt }, clientEcdh), /INVALID_SEALED_ENVELOPE/);
+    assert.throws(() => unsealClientSealedEnvelope({ ...wire, serverPubKeyB64: badPointB64 }, clientEcdh), /INVALID_SEALED_ENVELOPE/);
+    assert.throws(() => unsealClientSealedEnvelope(wire, crypto.createECDH("prime256v1")), /INVALID_CLIENT_ECDH/);
+    assert.throws(
+      () => unsealClientSealedEnvelope({ ...wire, hkdfSalt: crypto.randomBytes(32).toString("base64url") }, clientEcdh),
+      /unable to authenticate/i
+    );
+    const decrypted = unsealClientSealedEnvelope(wire, clientEcdh, wire.aad);
+    assert.equal(decrypted.toString("utf8"), "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER");
+
+    // Browser WebCrypto (SubtleCrypto) interop + createFetchHandler client-sealed round-trip
+    const webKp = await globalThis.crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      ["deriveBits"]
+    );
+    const webPubRaw = Buffer.from(await globalThis.crypto.subtle.exportKey("raw", webKp.publicKey));
+    const webLease = gateway.issueLease({
+      subject: "acct_webcrypto",
+      scopes: ["asset:sealed"],
+      origin: "https://app.example.test",
+      action: "model.sealed",
+      maxUses: 1,
+    });
+    const fetchHandler = createFetchHandler(gateway);
+    const fetchResp = await fetchHandler(
+      new Request("http://127.0.0.1/v1/action/model.sealed", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.test",
+          authorization: `Bearer ${webLease}`,
+          "x-vs-client-pub": webPubRaw.toString("base64url"),
+        },
+        body: JSON.stringify({ params: { assetId: "white-exarch-sealed" } }),
+      })
+    );
+    assert.equal(fetchResp.status, 200);
+    const webWire = await fetchResp.json();
+    assert.equal("leaseKey" in webWire, false);
+    const webPlain = await unsealClientSealedEnvelopeWebCrypto(webWire, webKp, webWire.aad);
+    assert.equal(webPlain.toString("utf8"), "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER");
+
+    // Browser-only pure ESM entrypoint (`vibeslayer-policy-kit/browser`) has zero Node builtins/Buffer and returns Uint8Array
+    const browserSrc = fs.readFileSync(path.resolve(__dirname, "../src/browser.mjs"), "utf8");
+    const browserCodeOnly = browserSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+    assert.equal(browserCodeOnly.includes("node:"), false, "browser.mjs must not import Node builtins");
+    assert.equal(/\bBuffer\b/.test(browserCodeOnly), false, "browser.mjs must not reference Node Buffer");
+    const browserMod = await import("../src/browser.mjs");
+    const browserPlain = await browserMod.unsealClientSealedEnvelopeWebCrypto(webWire, webKp, webWire.aad);
+    assert.ok(browserPlain instanceof Uint8Array && !Buffer.isBuffer(browserPlain));
+    assert.equal(new TextDecoder().decode(browserPlain), "BOUNDED_CLIENT_ASSET_BYTES_FOR_AUTHORIZED_VIEWER");
+
+    // Oversized AAD producing > 1024-byte HKDF info MUST be rejected cleanly in both unsealers
+    const hugeAad = `v=2.8.0;act=${"a".repeat(950)};jti=1;org=https://app.example.test`;
+    assert.throws(
+      () => unsealClientSealedEnvelope({ ...wire, aad: hugeAad }, clientEcdh, hugeAad),
+      /INVALID_SEALED_ENVELOPE/
+    );
+    await assert.rejects(
+      () => browserMod.unsealClientSealedEnvelopeWebCrypto({ ...webWire, aad: hugeAad }, webKp, hugeAad),
+      /INVALID_SEALED_ENVELOPE/
+    );
+
+    // Oversized action name (> 1024-byte HKDF info) MUST reject with 400 SEALED_METADATA_TOO_LARGE
+    // BEFORE handler execution and BEFORE burning single-use lease jti
+    const longActName = "资".repeat(100);
+    let longHandlerCalled = false;
+    const longPolicy = definePolicy({
+      version: "2.8.0",
+      enabled: true,
+      signingSecret: crypto.randomBytes(32),
+      actions: {
+        [longActName]: {
+          mode: "client-sealed",
+          maxUses: 1,
+          params: {},
+          handler: async () => {
+            longHandlerCalled = true;
+            return { assetBytes: Buffer.from("NEVER_REACHED") };
+          },
+        },
+      },
+    });
+    const longGw = createGateway(longPolicy);
+    const longFetch = createFetchHandler(longGw);
+    try {
+      const longLease = longGw.issueLease({ subject: "u_long", action: longActName, maxUses: 1 });
+      const callLong = () =>
+        longFetch(
+          new Request(`http://127.0.0.1/v1/action/${encodeURIComponent(longActName)}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${longLease}`,
+              "x-vs-client-pub": clientEcdh.getPublicKey().toString("base64url"),
+            },
+            body: "{}",
+          })
+        );
+      const longRes1 = await callLong();
+      assert.equal(longRes1.status, 400);
+      assert.equal((await longRes1.json()).code, "SEALED_METADATA_TOO_LARGE");
+      assert.equal(longHandlerCalled, false, "handler must not execute when HKDF info exceeds 1024B");
+      // Second call with same single-use lease still gets 400 (NOT 409 LEASE_REPLAYED)
+      const longRes2 = await callLong();
+      assert.equal(longRes2.status, 400);
+      assert.equal((await longRes2.json()).code, "SEALED_METADATA_TOO_LARGE");
+    } finally {
+      await longGw.close();
+    }
+
+    // AAD delimiter injection / cross-action / cross-jti substitution MUST be rejected by invokeSealed
+    const victimLease = gateway.issueLease({
+      subject: "victim",
+      scopes: ["asset:sealed"],
+      origin: "https://app.example.test",
+      action: "model.sealed",
+    });
+    const spoofedFetch = async () =>
+      new Response(
+        JSON.stringify({
+          ...wire,
+          aad: `v=2.8.0;act=other.action;jti=attacker_jti;org=${encodeURIComponent("https://x;act=model.sealed;x=1")}`,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    await assert.rejects(
+      () =>
+        createClient({
+          baseUrl: gateway.url,
+          origin: "https://app.example.test",
+          leaseToken: victimLease,
+          fetchImpl: spoofedFetch,
+        }).invokeSealed("model.sealed", { assetId: "white-exarch-sealed" }),
+      /AAD_MISMATCH/
+    );
+
+    // CORS preflight allows x-vs-client-pub
+    const preflight = await fetch(`${gateway.url}/v1/action/model.sealed`, {
+      method: "OPTIONS",
+      headers: { origin: "https://app.example.test" },
+    });
+    assert.equal(preflight.status, 204);
+    assert.match(preflight.headers.get("access-control-allow-headers") || "", /x-vs-client-pub/);
   } finally {
     await gateway.close();
   }
@@ -644,7 +967,7 @@ test("v2 observe mode, onDecision audit hook, and reusable Node/Fetch middleware
   const decisions = [];
   const secret = crypto.randomBytes(32);
   const policy = definePolicy({
-    version: "2.7.0",
+    version: "2.8.0",
     enabled: true,
     antiStealth: "observe",
     signingSecret: secret,

@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -10,11 +11,20 @@ const nativeProduct = require("../products/native.js");
 const spatial3dProduct = require("../products/spatial3d.js");
 const {
   HEX_KEY_64_RE,
+  VSPK3_V2_CHUNK_PLAIN,
+  ensureNativeBinary,
+  fileStatsAndMagicScan,
+  inspectVspk3V2File,
+  readFileHeaderPeek,
   sha256Buf,
   shannonEntropy,
-  unsealVspk3V2Buffer,
+  verifyVspk3V2StreamSha256,
 } = require("./vspk3.js");
-const { loadJsonIfExists, resolveKnownMetadata } = require("./registry.js");
+const {
+  loadRegularJsonIfExists,
+  resolveKnownMetadata,
+  verifyManifestEd25519,
+} = require("./registry.js");
 const {
   isNativeBinaryCandidate,
   isRunnableElf64,
@@ -248,64 +258,90 @@ function testNativeElf({ buf, entry }) {
   return { ok, type: reportType, checks };
 }
 
-function testVspk3File({ buf, entry, vault }) {
+const MAX_TAMPER_COPY_BYTES = 16 * 1024 * 1024;
+const MAX_FULL_STREAM_SHA_VERIFY_BYTES = 32 * 1024 * 1024;
+const VSPK3_V2_MIN_CONTAINER_BYTES = 64 + 1024 + 48; // 1136 B: valid 1-chunk prefix + 1 KiB padded body + 48 B trailer
+
+function testVspk3File({ filePath, fileSha256, entry, vault, nativeCliBin, preferNative }) {
+  // Always hash the current file during the magic/entropy pass so an intermediate-record change
+  // in a >32 MiB vault cannot evade verification even when native `vault inspect` is used.
+  const stats = fileStatsAndMagicScan(filePath, { computeSha256: true });
+  const actualSha = stats.sha256;
   const checks = {
-    entropyBitsPerByte: shannonEntropy(buf),
-    entropyOk: shannonEntropy(buf) >= 7.0,
-    noPlaintextMagic:
-      !buf.includes(Buffer.from("\x00asm")) &&
-      !buf.includes(Buffer.from("glTF")) &&
-      !buf.includes(Buffer.from("PRIVATE KEY-----")) &&
-      !buf.includes(Buffer.from("VSPK1")) &&
-      !buf.includes(Buffer.from("VSPK2")),
+    entropyBitsPerByte: stats.entropyBitsPerByte,
+    entropyOk: stats.entropyBitsPerByte >= 7.0,
+    noPlaintextMagic: stats.noPlaintextMagic,
   };
 
   if (!vault?.masterKeyHex || !entry?.assetId) {
     checks.authenticated = false;
     return { ok: false, type: entry?.engine || "vspk3", checks };
   }
+  if (
+    (typeof entry.outputSha256 === "string" && entry.outputSha256 !== actualSha) ||
+    (typeof fileSha256 === "string" && fileSha256 !== actualSha)
+  ) {
+    checks.digestAuthenticated = false;
+    return { ok: false, type: entry?.engine || "vspk3", checks };
+  }
 
-  const tampered = Buffer.from(buf);
-  tampered[tampered.length - 1] ^= 0x01;
+  const domain = entry.domain || "asset";
+  const assetId = entry.assetId;
+  const context = entry.context || "";
+  const inspectOpts = { nativeCliBin, preferNative };
+
+  // 1. Tamper rejection probe (bounded so multi-GB vaults never copy gigabytes to /tmp)
   let tamperRejected = false;
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-vspk-tamper-"));
   try {
-    unsealVspk3V2Buffer(
-      vault.masterKeyHex,
-      entry.domain || "asset",
-      entry.assetId,
-      entry.context || "",
-      tampered
-    );
-  } catch {
-    tamperRejected = true;
+    fs.chmodSync(probeDir, 0o700);
+    const probePath = path.join(probeDir, "tampered.vspk3");
+    if (stats.bytes <= MAX_TAMPER_COPY_BYTES) {
+      const tampered = fs.readFileSync(filePath);
+      if (tampered.length > 0) tampered[tampered.length - 1] ^= 0x01;
+      fs.writeFileSync(probePath, tampered, { mode: 0o600 });
+    } else {
+      // Flip header commitment byte 63 in a valid-sized 1136 B probe for huge (>16 MiB) files
+      const head = Buffer.from(readFileHeaderPeek(filePath, VSPK3_V2_MIN_CONTAINER_BYTES));
+      if (head.length >= 64) head[63] ^= 0x01;
+      fs.writeFileSync(probePath, head, { mode: 0o600 });
+    }
+    try {
+      inspectVspk3V2File(vault.masterKeyHex, domain, assetId, context, probePath, inspectOpts);
+    } catch (err) {
+      tamperRejected = Boolean(err && /VAULT_AUTH_FAILED/.test(String(err.message || "")));
+    }
+  } finally {
+    fs.rmSync(probeDir, { recursive: true, force: true });
   }
   checks.tamperRejected = tamperRejected;
 
+  // 2. Wrong-asset binding rejection (O(1) CMT-4 header check via `vault inspect` or streaming JS)
   let wrongAssetRejected = false;
   try {
-    unsealVspk3V2Buffer(
-      vault.masterKeyHex,
-      entry.domain || "asset",
-      `${entry.assetId}__wrong`,
-      entry.context || "",
-      buf
-    );
-  } catch {
-    wrongAssetRejected = true;
+    inspectVspk3V2File(vault.masterKeyHex, domain, `${assetId}__wrong`, context, filePath, inspectOpts);
+  } catch (err) {
+    wrongAssetRejected = Boolean(err && /VAULT_AUTH_FAILED/.test(String(err.message || "")));
   }
   checks.wrongAssetRejected = wrongAssetRejected;
 
+  // 3. Full authentication (delegating to native `vibe-slayer vault inspect` + bounded streaming SHA-256 check)
   try {
-    const recovered = unsealVspk3V2Buffer(
-      vault.masterKeyHex,
-      entry.domain || "asset",
-      entry.assetId,
-      entry.context || "",
-      buf
-    );
-    const recSha = sha256Buf(recovered);
-    recovered.fill(0);
-    checks.roundTripUnsealOk = !entry.originalSha256 || recSha === entry.originalSha256;
+    const inspectRes = inspectVspk3V2File(vault.masterKeyHex, domain, assetId, context, filePath, inspectOpts);
+    checks.inspectBackend = inspectRes.backend;
+    let roundTripOk = Boolean(inspectRes.ok);
+    if (roundTripOk) {
+      if (inspectRes.plainSha256) {
+        roundTripOk = !entry.originalSha256 || inspectRes.plainSha256 === entry.originalSha256;
+      } else if (stats.bytes <= MAX_FULL_STREAM_SHA_VERIFY_BYTES) {
+        const streamRes = verifyVspk3V2StreamSha256(vault.masterKeyHex, domain, assetId, context, filePath);
+        roundTripOk = !entry.originalSha256 || streamRes.plainSha256 === entry.originalSha256;
+      } else if (typeof entry.inputBytes === "number" && typeof inspectRes.chunkCount === "number") {
+        const expectedChunks = Math.max(1, Math.ceil(entry.inputBytes / VSPK3_V2_CHUNK_PLAIN));
+        roundTripOk = inspectRes.chunkCount === expectedChunks;
+      }
+    }
+    checks.roundTripUnsealOk = roundTripOk;
   } catch {
     checks.roundTripUnsealOk = false;
   }
@@ -409,6 +445,160 @@ function testVs3dFile({ buf, entry, vault }) {
   return { ok, type: "vs3d", checks };
 }
 
+function detectCaseInsensitiveReadOnly(rootDir) {
+  try {
+    const low = fs.lstatSync(path.join(rootDir, "vibeslayer.manifest.json"));
+    if (process.platform !== "win32" && low.nlink > 1) {
+      return false;
+    }
+    const base = "vibeslayer.manifest.json";
+    const rnd = crypto.randomBytes(base.length);
+    let mixed = "";
+    let hasUpper = false;
+    let hasLower = false;
+    for (let i = 0; i < base.length; i++) {
+      const ch = base[i];
+      if (ch >= "a" && ch <= "z") {
+        const up = (rnd[i] & 1) === 1;
+        if (up) hasUpper = true;
+        else hasLower = true;
+        mixed += up ? ch.toUpperCase() : ch;
+      } else {
+        mixed += ch;
+      }
+    }
+    if (!hasUpper || !hasLower) {
+      mixed = `V${base.slice(1)}`;
+    }
+    const probe = fs.lstatSync(path.join(rootDir, mixed));
+    return low.dev === probe.dev && (low.ino === 0 || low.ino === probe.ino);
+  } catch {
+    return false;
+  }
+}
+
+function scanUnexpectedProtectedDirEntries(rootDir, expectedOutRelSet) {
+  const foldCase = detectCaseInsensitiveReadOnly(rootDir);
+  const norm = (p) => (foldCase ? p.toLowerCase() : p);
+  const expectedNorm = new Set();
+  for (const rel of expectedOutRelSet) expectedNorm.add(norm(rel));
+  const seenExpected = new Set();
+  let seenManifest = false;
+  let seenMetaDir = false;
+  let seenVaultRef = false;
+
+  const unexpected = [];
+  function visitVibeslayerMetaDir(metaDir) {
+    const entries = fs.readdirSync(metaDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const rel = `.vibeslayer/${ent.name}`;
+      const full = path.join(metaDir, ent.name);
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        unexpected.push({
+          relPath: rel,
+          type: "unexpected",
+          ok: false,
+          error: "UNEXPECTED_SYMLINK_IN_PROTECTED_DIR",
+        });
+        continue;
+      }
+      if (lst.isFile() && norm(ent.name) === "vault-ref.json" && !seenVaultRef) {
+        seenVaultRef = true;
+        continue;
+      }
+      if (lst.isFile() || lst.isDirectory()) {
+        unexpected.push({
+          relPath: rel,
+          type: "unexpected",
+          ok: false,
+          error: "UNEXPECTED_FILE_IN_PROTECTED_DIR",
+        });
+      } else {
+        unexpected.push({
+          relPath: rel,
+          type: "unexpected",
+          ok: false,
+          error: "UNEXPECTED_SPECIAL_FILE_IN_PROTECTED_DIR",
+        });
+      }
+    }
+  }
+
+  function visit(curDir, relPrefix) {
+    const entries = fs.readdirSync(curDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const relNorm = norm(rel);
+      const full = path.join(curDir, ent.name);
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        unexpected.push({
+          relPath: rel,
+          type: "unexpected",
+          ok: false,
+          error: "UNEXPECTED_SYMLINK_IN_PROTECTED_DIR",
+        });
+        continue;
+      }
+      if (relNorm === "vibeslayer.manifest.json") {
+        if (lst.isFile() && !seenManifest) {
+          seenManifest = true;
+        } else {
+          unexpected.push({
+            relPath: rel,
+            type: "unexpected",
+            ok: false,
+            error: lst.isFile() ? "UNEXPECTED_FILE_IN_PROTECTED_DIR" : "UNEXPECTED_SPECIAL_FILE_IN_PROTECTED_DIR",
+          });
+        }
+        continue;
+      }
+      if (relNorm === ".vibeslayer") {
+        if (lst.isDirectory() && !seenMetaDir) {
+          seenMetaDir = true;
+          visitVibeslayerMetaDir(full);
+        } else {
+          unexpected.push({
+            relPath: rel,
+            type: "unexpected",
+            ok: false,
+            error: lst.isFile() || lst.isDirectory()
+              ? "UNEXPECTED_FILE_IN_PROTECTED_DIR"
+              : "UNEXPECTED_SPECIAL_FILE_IN_PROTECTED_DIR",
+          });
+        }
+        continue;
+      }
+      if (lst.isDirectory()) {
+        visit(full, rel);
+      } else if (lst.isFile()) {
+        if (!expectedNorm.has(relNorm) || seenExpected.has(relNorm)) {
+          unexpected.push({
+            relPath: rel,
+            type: "unexpected",
+            ok: false,
+            error: "UNEXPECTED_FILE_IN_PROTECTED_DIR",
+          });
+        } else {
+          seenExpected.add(relNorm);
+        }
+      } else {
+        unexpected.push({
+          relPath: rel,
+          type: "unexpected",
+          ok: false,
+          error: "UNEXPECTED_SPECIAL_FILE_IN_PROTECTED_DIR",
+        });
+      }
+    }
+  }
+  visit(rootDir, "");
+  return unexpected;
+}
+
 async function testProtectedTarget(targetPath, opts = {}) {
   const ctx = resolveKnownMetadata(targetPath, opts);
   const absTarget = ctx.absTarget;
@@ -416,50 +606,118 @@ async function testProtectedTarget(targetPath, opts = {}) {
     throw new Error(`Protected target does not exist: ${absTarget}`);
   }
   const st = fs.statSync(absTarget);
+  const nativeCliBin =
+    opts.preferNative === false
+      ? null
+      : opts.nativeCliBin !== undefined
+        ? opts.nativeCliBin
+        : ensureNativeBinary(opts);
 
   if (!st.isDirectory()) {
-    const buf = fs.readFileSync(absTarget);
     const regEngine = ctx.entry?.engine || null;
     let report;
     if (regEngine === "native-elf" || regEngine === "native-bin") {
-      report = testNativeElf({ filePath: absTarget, buf, entry: ctx.entry });
+      report = testNativeElf({ filePath: absTarget, buf: fs.readFileSync(absTarget), entry: ctx.entry });
     } else if (regEngine === "native-vault") {
-      report = testNativeVaultElf({ filePath: absTarget, buf, entry: ctx.entry });
+      report = testNativeVaultElf({ filePath: absTarget, buf: fs.readFileSync(absTarget), entry: ctx.entry });
     } else if (regEngine === "cook-glb-vs3d" || (!regEngine && absTarget.endsWith(".vs3d"))) {
-      report = testVs3dFile({ buf, entry: ctx.entry, vault: ctx.vault });
+      report = testVs3dFile({ buf: fs.readFileSync(absTarget), entry: ctx.entry, vault: ctx.vault });
     } else if (regEngine === "vspk3" || regEngine === "vspk3-exec") {
-      report = testVspk3File({ buf, entry: ctx.entry, vault: ctx.vault });
-    } else if (
-      isRunnableElf64(buf, path.basename(absTarget)) ||
-      isNativeBinaryCandidate(buf, path.basename(absTarget)) !== null
-    ) {
-      report = testNativeVaultElf({ filePath: absTarget, buf, entry: ctx.entry });
+      report = testVspk3File({
+        filePath: absTarget,
+        fileSha256: ctx.targetSha,
+        entry: ctx.entry,
+        vault: ctx.vault,
+        nativeCliBin,
+        preferNative: opts.preferNative,
+      });
     } else {
-      report = testVspk3File({ buf, entry: ctx.entry, vault: ctx.vault });
+      const peek = readFileHeaderPeek(absTarget, 65536);
+      if (
+        isRunnableElf64(peek, path.basename(absTarget)) ||
+        isNativeBinaryCandidate(peek, path.basename(absTarget)) !== null
+      ) {
+        report = testNativeVaultElf({ filePath: absTarget, buf: fs.readFileSync(absTarget), entry: ctx.entry });
+      } else {
+        report = testVspk3File({
+          filePath: absTarget,
+          fileSha256: ctx.targetSha,
+          entry: ctx.entry,
+          vault: ctx.vault,
+          nativeCliBin,
+          preferNative: opts.preferNative,
+        });
+      }
     }
     return { ok: report.ok, mode: "file", targetPath: absTarget, ...report };
   }
 
   const manifestPath = path.join(absTarget, "vibeslayer.manifest.json");
-  const manifest = loadJsonIfExists(manifestPath);
+  let manifestLst = null;
+  try {
+    manifestLst = fs.lstatSync(manifestPath);
+  } catch {
+    manifestLst = null;
+  }
+  if (!manifestLst) {
+    throw new Error(`No vibeslayer.manifest.json found in directory: ${absTarget}`);
+  }
+  if (manifestLst.isSymbolicLink() || !manifestLst.isFile()) {
+    return {
+      ok: false,
+      mode: "directory",
+      targetPath: absTarget,
+      manifestSignatureValid: false,
+      error: "MANIFEST_SYMLINK_OR_NON_REGULAR",
+      testedCount: 0,
+      files: [],
+    };
+  }
+  const manifest = loadRegularJsonIfExists(manifestPath);
   if (!manifest || !Array.isArray(manifest.files)) {
     throw new Error(`No vibeslayer.manifest.json found in directory: ${absTarget}`);
   }
 
+  const sigCheck = verifyManifestEd25519(manifest, ctx.vault?.signingPublicKeyPem);
+  if (!sigCheck.valid) {
+    return {
+      ok: false,
+      mode: "directory",
+      targetPath: absTarget,
+      manifestSignatureValid: false,
+      error: sigCheck.error,
+      testedCount: 0,
+      files: [],
+    };
+  }
+
+  const preloaded = { vault: ctx.vault, keysPath: ctx.keysPath, registry: ctx.registry };
   const fileReports = [];
+  const expectedOutRelSet = new Set();
   for (const mf of manifest.files) {
+    const mfType = mf?.engine || "unknown";
     let fPath;
     try {
       fPath = resolveContainedPath(absTarget, mf.outRelPath);
     } catch {
-      fileReports.push({ relPath: String(mf?.outRelPath || ""), ok: false, error: "PATH_TRAVERSAL_BLOCKED" });
+      fileReports.push({
+        relPath: String(mf?.outRelPath || ""),
+        type: mfType,
+        ok: false,
+        error: "PATH_TRAVERSAL_BLOCKED",
+      });
       continue;
     }
+    expectedOutRelSet.add(path.relative(absTarget, fPath).replace(/\\/g, "/"));
     if (!fs.existsSync(fPath)) {
-      fileReports.push({ relPath: mf.outRelPath, ok: false, error: "MISSING_FILE" });
+      fileReports.push({ relPath: mf.outRelPath, type: mfType, ok: false, error: "MISSING_FILE" });
       continue;
     }
-    const fCtx = resolveKnownMetadata(fPath, { ...opts, keysFile: ctx.keysPath || opts.keysFile });
+    const fCtx = resolveKnownMetadata(fPath, {
+      ...opts,
+      keysFile: ctx.keysPath || opts.keysFile,
+      preloaded,
+    });
     if (mf.engine === "copy-public") {
       const activeVault = fCtx.vault || ctx.vault;
       const activeReg = (fCtx.registry || ctx.registry)?.data;
@@ -478,7 +736,12 @@ async function testProtectedTarget(targetPath, opts = {}) {
         (Boolean(vaultPathSha) && (vaultPathEntry?.engine !== "copy-public" || vaultPathSha !== fCtx.targetSha)) ||
         (Boolean(regPathSha) && (regPathEntry?.engine !== "copy-public" || regPathSha !== fCtx.targetSha));
       if (recordedProtected) {
-        fileReports.push({ relPath: mf.outRelPath, ok: false, error: "COPY_PUBLIC_VAULT_CONFLICT" });
+        fileReports.push({
+          relPath: mf.outRelPath,
+          type: "copy-public",
+          ok: false,
+          error: "COPY_PUBLIC_VAULT_CONFLICT",
+        });
         continue;
       }
       if (
@@ -486,30 +749,65 @@ async function testProtectedTarget(targetPath, opts = {}) {
         !HEX_KEY_64_RE.test(mf.outputSha256) ||
         mf.outputSha256.toLowerCase() !== fCtx.targetSha
       ) {
-        fileReports.push({ relPath: mf.outRelPath, ok: false, error: "COPY_PUBLIC_INTEGRITY_MISMATCH" });
+        fileReports.push({
+          relPath: mf.outRelPath,
+          type: "copy-public",
+          ok: false,
+          error: "COPY_PUBLIC_INTEGRITY_MISMATCH",
+        });
         continue;
       }
       fileReports.push({ relPath: mf.outRelPath, ok: true, type: "copy-public" });
       continue;
     }
-    const buf = fs.readFileSync(fPath);
+    // Bind every protected file strictly to its signed manifest digest & assetId so swapping
+    // one registered artifact for another inside the protected directory fails closed.
+    if (
+      typeof mf.outputSha256 !== "string" ||
+      !HEX_KEY_64_RE.test(mf.outputSha256) ||
+      mf.outputSha256.toLowerCase() !== fCtx.targetSha ||
+      !fCtx.entry ||
+      (mf.assetId && fCtx.entry.assetId !== mf.assetId) ||
+      (mf.engine && fCtx.entry.engine !== mf.engine)
+    ) {
+      fileReports.push({
+        relPath: mf.outRelPath,
+        type: mf.engine || "vspk3",
+        ok: false,
+        error: "MANIFEST_ARTIFACT_MISMATCH",
+      });
+      continue;
+    }
     let rep;
     if (mf.engine === "native-elf" || mf.engine === "native-bin") {
-      rep = testNativeElf({ filePath: fPath, buf, entry: fCtx.entry });
+      rep = testNativeElf({ filePath: fPath, buf: fs.readFileSync(fPath), entry: fCtx.entry });
     } else if (mf.engine === "native-vault") {
-      rep = testNativeVaultElf({ filePath: fPath, buf, entry: fCtx.entry });
+      rep = testNativeVaultElf({ filePath: fPath, buf: fs.readFileSync(fPath), entry: fCtx.entry });
     } else if (mf.engine === "cook-glb-vs3d") {
-      rep = testVs3dFile({ buf, entry: fCtx.entry, vault: fCtx.vault });
+      rep = testVs3dFile({ buf: fs.readFileSync(fPath), entry: fCtx.entry, vault: fCtx.vault });
     } else {
-      rep = testVspk3File({ buf, entry: fCtx.entry, vault: fCtx.vault });
+      rep = testVspk3File({
+        filePath: fPath,
+        fileSha256: fCtx.targetSha,
+        entry: fCtx.entry,
+        vault: fCtx.vault,
+        nativeCliBin,
+        preferNative: opts.preferNative,
+      });
     }
     fileReports.push({ relPath: mf.outRelPath, ...rep });
+  }
+
+  const unexpectedEntries = scanUnexpectedProtectedDirEntries(absTarget, expectedOutRelSet);
+  for (const extra of unexpectedEntries) {
+    fileReports.push(extra);
   }
 
   return {
     ok: fileReports.length > 0 && fileReports.every((r) => r.ok),
     mode: "directory",
     targetPath: absTarget,
+    manifestSignatureValid: true,
     testedCount: fileReports.length,
     files: fileReports,
   };

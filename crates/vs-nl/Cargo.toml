@@ -3,8 +3,14 @@ name = "vs-nl"
 description = "Compact deterministic offline natural-language intent mapper for Vibe-Slayer CLI"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vs-nl"
+keywords = ["cli", "nlp", "intent", "security", "offline"]
+categories = ["command-line-utilities", "text-processing"]
 
 [lints]
 workspace = true

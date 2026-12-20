@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+name: "Setup VibeSlayer CLI"
+description: "Install a SHA-256-verified VibeSlayer release binary onto PATH"
+author: "HusX99"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Pinned VibeSlayer release tag (strict vMAJOR.MINOR.PATCH, e.g. v2.8.0)"
+    required: true
+
+outputs:
+  version:
+    description: "Installed VibeSlayer release tag"
+    value: ${{ steps.install.outputs.version }}
+  bin:
+    description: "Absolute path to the installed vibe-slayer executable"
+    value: ${{ steps.install.outputs.bin }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download, verify SHA256SUMS.txt, and install vibe-slayer
+      id: install
+      shell: bash
+      env:
+        VS_VERSION: ${{ inputs.version }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        if [[ "$VS_VERSION" == *$'\n'* || "$VS_VERSION" == *$'\r'* ]] || ! [[ "$VS_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "ERROR: version must match strict ^v[0-9]+\.[0-9]+\.[0-9]+$" >&2
+          exit 1
+        fi
+        case "${RUNNER_OS_NAME}:${RUNNER_ARCH_NAME}" in
+          Linux:X64)     TARGET="x86_64-unknown-linux-musl"; EXT="tar.gz"; BIN="vibe-slayer" ;;
+          Linux:ARM64)   TARGET="aarch64-unknown-linux-musl"; EXT="tar.gz"; BIN="vibe-slayer" ;;
+          macOS:ARM64)   TARGET="aarch64-apple-darwin"; EXT="tar.gz"; BIN="vibe-slayer" ;;
+          Windows:X64)   TARGET="x86_64-pc-windows-msvc"; EXT="zip"; BIN="vibe-slayer.exe" ;;
+          *) echo "ERROR: Unsupported runner ${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}" >&2; exit 1 ;;
+        esac
+
+        if command -v cygpath >/dev/null 2>&1; then
+          BASE_TMP="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+        else
+          BASE_TMP="${RUNNER_TEMP:-/tmp}"
+        fi
+
+        ASSET="vibe-slayer-${VS_VERSION}-${TARGET}.${EXT}"
+        MEMBER="vibe-slayer-${VS_VERSION}-${TARGET}/${BIN}"
+        BASE="https://github.com/HusX99/vibe-slayer/releases/download/${VS_VERSION}"
+        WORK="$(mktemp -d "${BASE_TMP}/vibeslayer-action.XXXXXX")"
+        trap 'rm -rf "$WORK"' EXIT
+
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${BASE}/SHA256SUMS.txt" -o "${WORK}/SHA256SUMS.txt"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${BASE}/${ASSET}" -o "${WORK}/${ASSET}"
+
+        WANT_SHA="$(awk -v f="$ASSET" '{ sub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == f) { print $1; exit } }' "${WORK}/SHA256SUMS.txt")"
+        if ! [[ "$WANT_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "ERROR: Could not find valid SHA-256 entry for ${ASSET} in SHA256SUMS.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          GOT_SHA="$(cd "$WORK" && sha256sum -- "$ASSET" | awk '{print $1}')"
+        else
+          GOT_SHA="$(cd "$WORK" && shasum -a 256 -- "$ASSET" | awk '{print $1}')"
+        fi
+        if [ "$GOT_SHA" != "$WANT_SHA" ]; then
+          echo "ERROR: SHA-256 mismatch for ${ASSET} (expected ${WANT_SHA}, got ${GOT_SHA})" >&2
+          exit 1
+        fi
+
+        INSTALL_DIR="${BASE_TMP}/vibe-slayer-bin-${VS_VERSION}"
+        mkdir -p "$INSTALL_DIR"
+        if [ "$EXT" = "tar.gz" ]; then
+          tar -xzf "${WORK}/${ASSET}" --no-same-owner -C "${WORK}" -- "$MEMBER"
+        elif command -v unzip >/dev/null 2>&1; then
+          unzip -q -o "${WORK}/${ASSET}" "$MEMBER" -d "${WORK}"
+        else
+          PWSH_CMD="$(command -v pwsh || command -v powershell)"
+          VS_ZIP="$(cygpath -w "${WORK}/${ASSET}")" VS_WORK="$(cygpath -w "${WORK}")" \
+            "$PWSH_CMD" -NoProfile -Command 'Expand-Archive -LiteralPath $env:VS_ZIP -DestinationPath $env:VS_WORK -Force'
+        fi
+        if [ ! -f "${WORK}/${MEMBER}" ] || [ -L "${WORK}/${MEMBER}" ]; then
+          echo "ERROR: Verified archive missing expected regular file ${MEMBER}" >&2
+          exit 1
+        fi
+        cp -f "${WORK}/${MEMBER}" "${INSTALL_DIR}/${BIN}"
+        chmod 0755 "${INSTALL_DIR}/${BIN}"
+        "${INSTALL_DIR}/${BIN}" --version
+
+        OUT_DIR="$INSTALL_DIR"
+        OUT_BIN="${INSTALL_DIR}/${BIN}"
+        if [ "$RUNNER_OS_NAME" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          OUT_DIR="$(cygpath -w "$INSTALL_DIR")"
+          OUT_BIN="$(cygpath -w "${INSTALL_DIR}/${BIN}")"
+        fi
+        echo "$OUT_DIR" >> "$GITHUB_PATH"
+        echo "version=${VS_VERSION}" >> "$GITHUB_OUTPUT"
+        echo "bin=${OUT_BIN}" >> "$GITHUB_OUTPUT"

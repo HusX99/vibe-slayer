@@ -174,6 +174,7 @@ test("ci.yml avoids tag trigger storms and preserves parallel cross-platform + n
   assert.match(polyglot, /CARGO_PROFILE_DEV_DEBUG:\s*line-tables-only/);
   assert.match(polyglot, /components:\s*[^\n]*\brustfmt\b/);
   assert.match(polyglot, /cargo fmt --all -- --check/);
+  assert.match(polyglot, /cargo package --locked --list/);
   assert.match(polyglot, /cargo clippy --locked --workspace --all-targets -- -D warnings/);
   assert.match(polyglot, /cargo test --locked --workspace --release/);
   assert.match(polyglot, /make -C vibeslayer-native-core all/);
@@ -200,6 +201,7 @@ test("ci.yml avoids tag trigger storms and preserves parallel cross-platform + n
   assert.match(nodeJob, /name:\s*Node\.js, TypeScript & Skill Suite \(Ubuntu\)/);
   assert.match(nodeJob, /node-version:\s*"20"/);
   assert.match(nodeJob, /node-version:\s*"22"/);
+  assert.match(nodeJob, /npm pack --dry-run/);
   assert.match(nodeJob, /bash scripts\/ci-typecheck\.sh/);
   assert.match(nodeJob, /node --test scripts\/ci-contracts\.test\.js/);
 
@@ -245,12 +247,127 @@ test("release.yml enforces preflight, full-LTO shipped binaries, ordered dual-ar
   for (const jobId of ["build-musl", "build-linux-gnu", "build-desktop"]) {
     const section = extractJob(rel, jobId);
     assert.ok(section.includes("cargo build --locked --release"), `${jobId} must run cargo build --locked --release`);
+    assert.ok(section.includes("--remap-path-prefix="), `${jobId} must strip host paths via --remap-path-prefix`);
+    assert.ok(section.includes("SOURCE_DATE_EPOCH"), `${jobId} must propagate SOURCE_DATE_EPOCH for reproducible archives`);
     assert.doesNotMatch(
       section,
       /CARGO_PROFILE_RELEASE_(?:LTO|CODEGEN_UNITS)/,
       `${jobId} must build shipped binaries with full Cargo.toml LTO`
     );
   }
+  for (const jobId of ["build-musl", "build-linux-gnu"]) {
+    const section = extractJob(rel, jobId);
+    assert.match(section, /--sort=name --mtime="@\$\{SOURCE_DATE_EPOCH\}" --owner=0 --group=0 --numeric-owner/);
+    assert.match(section, /gzip -n -9/);
+  }
+  const desktop = extractJob(rel, "build-desktop");
+  assert.match(desktop, /COPYFILE_DISABLE=1 tar --no-recursion --uid 0 --gid 0 --uname "" --gname "" --no-xattrs --no-mac-metadata --format ustar/);
+  assert.match(desktop, /gzip -n -9/);
+  assert.match(desktop, /System\.IO\.Compression\.ZipFile/);
+  assert.match(desktop, /StringComparer\]::Ordinal/);
+
+  const crates = extractJob(rel, "publish-crates");
+  assert.match(crates, /^\s+needs:\s*\[release\]/m);
+  assert.match(crates, /id-token:\s*write/);
+  assert.match(crates, /uses:\s*rust-lang\/crates-io-auth-action@[0-9a-f]{40}/);
+  assert.ok(
+    crates.indexOf("dtolnay/rust-toolchain@") < crates.indexOf("rust-lang/crates-io-auth-action@"),
+    "publish-crates must mint OIDC token after rust-toolchain setup to minimize TTL exposure"
+  );
+  assert.match(crates, /unset OIDC_TOKEN FALLBACK_TOKEN/);
+  assert.match(crates, /is already uploaded/);
+
+  const npmJob = extractJob(rel, "publish-npm");
+  assert.match(npmJob, /^\s+needs:\s*\[release\]/m);
+  assert.match(npmJob, /id-token:\s*write/);
+  assert.match(npmJob, /node-version:\s*"24"/);
+  assert.match(npmJob, /unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN NPM_TOKEN/);
+  assert.match(npmJob, /npm publish --registry=https:\/\/registry\.npmjs\.org --provenance --access public/);
+
+  const summary = extractJob(rel, "release-summary");
+  assert.match(summary, /!cancelled\(\)/);
+  assert.match(summary, /GITHUB_STEP_SUMMARY/);
+  for (const ch of ["GitHub Release", "GHCR Multi-Arch OCI", "Homebrew Tap & Scoop Bucket", "Arch Linux AUR", "WinGet", "crates.io", "npm"]) {
+    assert.ok(summary.includes(ch), `release-summary ledger missing channel: ${ch}`);
+  }
+});
+
+test("Package manifests and Dockerfiles enforce OIDC provenance metadata, MSRV, alpine alignment, and HEALTHCHECK", () => {
+  const rootCargo = read("Cargo.toml");
+  assert.match(rootCargo, /^rust-version = "[0-9]+\.[0-9]+(?:\.[0-9]+)?"/m, "Root Cargo.toml must declare workspace MSRV");
+  assert.match(rootCargo, /^homepage = "https:\/\/vibeslayer\.temperature0\.org"/m);
+  assert.match(rootCargo, /^readme = "README\.md"/m);
+  const wsKwMatch = rootCargo.match(/^keywords = \[([^\]]+)\]/m);
+  assert.ok(wsKwMatch, "Root Cargo.toml must declare workspace keywords");
+  const checkKeywords = (label, raw) => {
+    const kws = [...raw.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(kws.length >= 1 && kws.length <= 5, `${label} must have 1..=5 crates.io keywords (got ${kws.length})`);
+    for (const kw of kws) {
+      assert.ok(kw.length <= 20 && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(kw), `${label} invalid crates.io keyword: ${kw}`);
+    }
+  };
+  checkKeywords("workspace", wsKwMatch[1]);
+
+  for (const crateDir of ["vs-crypto", "vs-nl", "vs-vault", "vs-watermark", "vs-3d", "vs-server", "vs-cli"]) {
+    const manifest = read(`crates/${crateDir}/Cargo.toml`);
+    const nameMatch = manifest.match(/^name = "([^"]+)"/m);
+    assert.ok(nameMatch, `${crateDir} missing package name`);
+    assert.match(manifest, /^rust-version\.workspace = true$/m, `${crateDir} must inherit rust-version`);
+    assert.match(manifest, /^homepage\.workspace = true$/m, `${crateDir} must inherit homepage`);
+    assert.match(manifest, /^readme\.workspace = true$/m, `${crateDir} must inherit readme`);
+    assert.ok(
+      manifest.includes(`documentation = "https://docs.rs/${nameMatch[1]}"`),
+      `${crateDir} documentation must match https://docs.rs/${nameMatch[1]}`
+    );
+    const kwMatch = manifest.match(/^keywords = \[([^\]]+)\]/m);
+    if (kwMatch) checkKeywords(crateDir, kwMatch[1]);
+  }
+  const ffiCargo = read("crates/vs-ffi/Cargo.toml");
+  assert.match(ffiCargo, /^publish = false$/m, "vs-ffi must remain publish = false");
+  assert.match(ffiCargo, /^rust-version\.workspace = true$/m, "vs-ffi must inherit rust-version");
+  const wasmCargo = read("crates/vs-web-wasm/Cargo.toml");
+  assert.match(wasmCargo, /^publish = false$/m, "vs-web-wasm must remain publish = false");
+  assert.match(wasmCargo, /^rust-version = "[0-9]+\.[0-9]+(?:\.[0-9]+)?"/m, "vs-web-wasm must declare MSRV");
+
+  for (const dir of ["vibeslayer-suite", "vibeslayer-policy-kit"]) {
+    const pkg = JSON.parse(read(`${dir}/package.json`));
+    assert.equal(pkg.repository?.type, "git", `${dir} repository.type must be 'git'`);
+    assert.equal(
+      pkg.repository?.url,
+      "git+https://github.com/HusX99/vibe-slayer.git",
+      `${dir} repository.url must use normalized git+https URL for npm provenance`
+    );
+    assert.equal(pkg.repository?.directory, dir, `${dir} repository.directory must match monorepo path`);
+    assert.equal(pkg.bugs?.url, "https://github.com/HusX99/vibe-slayer/issues", `${dir} bugs.url must be set`);
+    assert.equal(pkg.homepage, "https://vibeslayer.temperature0.org", `${dir} homepage must be set`);
+    assert.equal(pkg.publishConfig?.access, "public", `${dir} publishConfig.access must be public`);
+    assert.equal(pkg.publishConfig?.provenance, true, `${dir} publishConfig.provenance must be true`);
+    assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, `${dir} must declare explicit files allowlist`);
+    for (const entry of pkg.files) {
+      assert.doesNotMatch(entry, /(?:^|\/)(?:test|tests|fixtures|\.vibeslayer|bench)(?:\/|$)/i, `${dir} files allowlist must not pack tests/fixtures/secrets: ${entry}`);
+    }
+    if (pkg.bin && typeof pkg.bin === "object") {
+      for (const [cmd, target] of Object.entries(pkg.bin)) {
+        assert.ok(!target.startsWith("./"), `${dir} bin[${cmd}] must not have leading './' (npm 11 strips invalid paths)`);
+        assert.equal(fs.existsSync(path.join(ROOT, dir, target)), true, `${dir} bin[${cmd}] target missing: ${target}`);
+      }
+    }
+  }
+
+  const dockerfile = read("Dockerfile");
+  const ociDockerfile = read("packaging/Dockerfile.oci");
+  const rel = read(".github/workflows/release.yml");
+  const alpineMatch = dockerfile.match(/^FROM (rust:1-alpine[0-9.]+) AS builder$/m);
+  assert.ok(alpineMatch, "Dockerfile must use rust:1-alpine<ver> builder image");
+  assert.ok(
+    extractJob(rel, "build-musl").includes(alpineMatch[1]),
+    `release.yml build-musl must stay aligned with Dockerfile builder image ${alpineMatch[1]}`
+  );
+  assert.match(dockerfile, /--remap-path-prefix=/, "Dockerfile must remap container build paths");
+  assert.match(dockerfile, /^USER 65532:65532$/m, "Dockerfile must run as nonroot USER 65532:65532");
+  assert.match(ociDockerfile, /^USER 65532:65532$/m, "packaging/Dockerfile.oci must run as nonroot USER 65532:65532");
+  assert.match(dockerfile, /^HEALTHCHECK[\s\S]*?"\/usr\/local\/bin\/vibe-slayer",\s*"doctor",\s*"--probe",\s*"auto"/m);
+  assert.match(ociDockerfile, /^HEALTHCHECK[\s\S]*?"\/usr\/local\/bin\/vibe-slayer",\s*"doctor",\s*"--probe",\s*"auto"/m);
 });
 
 test("security.yml runs single-pass Trivy SARIF HIGH,CRITICAL gate, Gitleaks history scan, workspace + WASM cargo-deny, and zero-dep JS/Go assertions", () => {
@@ -369,6 +486,90 @@ test("Workspace manifests, Dockerfiles, flake.nix, JS SDKs, and CHANGELOG stay i
   assert.ok(read("vibeslayer-suite/src/core/authority.js").includes(`VERSION: "${ver}"`), "vibeslayer-suite/src/core/authority.js version drift");
   assert.ok(read("SECURITY.md").includes(`v${ver}`), "SECURITY.md version drift");
   assert.ok(read("CHANGELOG.md").includes(`## [${ver}] - `), "CHANGELOG.md missing version section");
+  assert.ok(read("packaging/homebrew/vibe-slayer.rb").includes(`version "${ver}"`), "packaging/homebrew/vibe-slayer.rb version drift");
+  const scoopPkg = JSON.parse(read("packaging/scoop/vibe-slayer.json"));
+  assert.equal(scoopPkg.version, ver, "packaging/scoop/vibe-slayer.json version drift");
+  assert.ok(
+    scoopPkg.architecture?.["64bit"]?.url?.endsWith(`/v${ver}/vibe-slayer-v${ver}-x86_64-pc-windows-msvc.zip`),
+    "packaging/scoop/vibe-slayer.json URL version drift"
+  );
+  assert.equal(
+    scoopPkg.architecture?.["64bit"]?.extract_dir,
+    `vibe-slayer-v${ver}-x86_64-pc-windows-msvc`,
+    "packaging/scoop/vibe-slayer.json extract_dir version drift"
+  );
+  assert.ok(read("packaging/aur/PKGBUILD").includes(`pkgver=${ver}`), "packaging/aur/PKGBUILD version drift");
+  const benchResults = JSON.parse(read("benchmarks/results.json"));
+  assert.equal(benchResults.version, ver, "benchmarks/results.json version drift");
+  assert.ok(Array.isArray(benchResults.vault_stream) && benchResults.vault_stream.length >= 2, "benchmarks/results.json must record live vault_stream measurements");
+});
+
+test("Packaging templates, systemd unit, benchmark harness, OSS trust baseline, examples, and composite action.yml enforce zero-drift security contracts", () => {
+  execFileSync("bash", ["-n", path.join(ROOT, "packaging", "aur", "PKGBUILD")], { stdio: "pipe" });
+  execFileSync("bash", ["-n", path.join(ROOT, "examples", "vault-roundtrip.sh")], { stdio: "pipe" });
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "benchmarks", "run-vault-bench.js")], { stdio: "pipe" });
+  execFileSync(process.execPath, [path.join(ROOT, "examples", "api-policy-gateway.js")], { stdio: "pipe" });
+
+  const systemdUnit = read("packaging/systemd/vibe-slayer@.service");
+  for (const directive of [
+    "DynamicUser=yes",
+    "NoNewPrivileges=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "MemoryDenyWriteExecute=yes",
+    "LoadCredential=",
+    "InaccessiblePaths=/etc/vibe-slayer",
+  ]) {
+    assert.ok(systemdUnit.includes(directive), `systemd unit missing hardening directive: ${directive}`);
+  }
+  assert.doesNotMatch(
+    systemdUnit,
+    /^Environment=VS_EXTRA_ARGS=.*--allow-anonymous-public-site/m,
+    "systemd unit must remain fail-closed by default (never bake --allow-anonymous-public-site)"
+  );
+
+  const dockerfile = read("Dockerfile");
+  const alpineMatch = dockerfile.match(/^FROM (rust:1-alpine[0-9.]+) AS builder$/m);
+  assert.ok(alpineMatch);
+  const pkgDoc = read("docs/PACKAGING.md");
+  assert.ok(pkgDoc.includes(alpineMatch[1]), `docs/PACKAGING.md must stay aligned with ${alpineMatch[1]}`);
+  assert.ok(pkgDoc.includes("cosign verify-blob"), "docs/PACKAGING.md must document Cosign verification");
+  assert.ok(pkgDoc.includes("gh attestation verify"), "docs/PACKAGING.md must document SLSA attestation verification");
+
+  for (const requiredFile of [
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/workflows/scorecard.yml",
+    "action.yml",
+  ]) {
+    assert.equal(fs.existsSync(path.join(ROOT, requiredFile)), true, `Missing OSS baseline file: ${requiredFile}`);
+  }
+
+  const secDoc = read("SECURITY.md");
+  assert.match(secDoc, /72 hours/i, "SECURITY.md must publish a vulnerability response SLA");
+  assert.ok(secDoc.includes("cosign verify-blob") && secDoc.includes("gh attestation verify"), "SECURITY.md must include release verification commands");
+
+  const scorecard = read(".github/workflows/scorecard.yml");
+  assert.match(scorecard, /ossf\/scorecard-action@[0-9a-f]{40}/);
+  assert.match(scorecard, /github\/codeql-action\/upload-sarif@[0-9a-f]{40}/);
+
+  const action = read("action.yml");
+  assert.match(action, /using:\s*["']?composite["']?/);
+  assert.ok(action.includes("SHA256SUMS.txt"), "action.yml must verify SHA256SUMS.txt");
+  assert.ok(action.includes("--proto '=https' --proto-redir '=https' --tlsv1.2"), "action.yml must enforce HTTPS TLS 1.2+ including redirects");
+  assert.ok(action.includes("cygpath"), "action.yml must normalize Windows paths via cygpath");
+  assert.match(action, /\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/);
+  const runIdx = action.indexOf("run: |");
+  assert.ok(runIdx !== -1, "action.yml must contain a run block");
+  assert.doesNotMatch(
+    action.slice(runIdx),
+    /\$\{\{/,
+    "action.yml must route all expressions via env:, never directly inside run:"
+  );
 });
 
 test("Agent Skill conforms to agentskills.io specification and README exposes one-command install", () => {
@@ -394,6 +595,19 @@ test("Agent Skill conforms to agentskills.io specification and README exposes on
     .join("\n");
   assert.doesNotMatch(bashCmds, /(?:^|\s)--(?:key|secret|token)(?=$|\s|=)/, "SKILL.md must never pass raw secrets via argv flags");
   assert.doesNotMatch(bashCmds, /\bALLOW_PLAYWRIGHT\b/, "SKILL.md must never enable ALLOW_PLAYWRIGHT in commands");
+  assert.ok(md.includes("SubtleCrypto"), "SKILL.md must accurately document WebCrypto SubtleCrypto for .vsweb v2");
+  for (const skillFile of [
+    "skills/vibe-slayer/SKILL.md",
+    "skills/vibe-slayer/references/tool-matrix.md",
+    "skills/vibe-slayer/references/ux-security-playbook.md",
+    "skills/vibe-slayer/scripts/recommend.js",
+  ]) {
+    assert.doesNotMatch(
+      read(skillFile),
+      /\.vsweb[^\n]*WASM\s+(?:worker|decrypt)|per-navigation\s+WASM/i,
+      `${skillFile} must not misdescribe .vsweb v2 as a WASM worker`
+    );
+  }
 
   const lic = read("skills/vibe-slayer/LICENSE");
   assert.ok(lic.includes("Apache License") && lic.includes("Version 2.0"));

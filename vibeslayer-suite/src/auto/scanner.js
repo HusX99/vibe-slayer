@@ -4,10 +4,11 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { StringDecoder } = require("node:string_decoder");
 
 const nativeProduct = require("../products/native.js");
 const { getWindowsCompilerConfig } = require("../../scripts/build-native.js");
-const { sha256Buf } = require("./vspk3.js");
+const { openRegularFileNoFollow, sha256Buf } = require("./vspk3.js");
 
 let _hostNativeVaultCapable = null;
 function canBuildNativeVaultOnHost() {
@@ -210,6 +211,51 @@ const PUBLIC_SCAFFOLD_EXTS = new Set([
 
 // ==================== SECRET SCANNER & CLASSIFICATION ====================
 
+const SECRET_TOKEN_PATTERNS = [
+  { kind: "OpenAI API Key", re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g },
+  { kind: "GitHub Token", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { kind: "AWS Access Key", re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: "Google API Key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: "Private Key Block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
+];
+
+const ENV_SECRET_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.+)$/;
+const ENV_SECRET_OPEN_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*$/;
+const SECRET_NAME_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|AUTH_KEY|MASTER_KEY)/i;
+const SECRET_PLACEHOLDER_RE = /^(?:example|changeme|placeholder|your[_-]|xxx|dummy|test_only|<.+>|""|'')$/i;
+
+function isRealEnvSecretValue(rawCandidate) {
+  const rawVal = rawCandidate.replace(/^['"]|['"]$/g, "").trim();
+  return rawVal.length >= 6 && !SECRET_PLACEHOLDER_RE.test(rawVal) && !rawVal.startsWith("${");
+}
+
+function scanSecretLine(line, lineNo, relPath, findings, checkEnv) {
+  for (const pat of SECRET_TOKEN_PATTERNS) {
+    pat.re.lastIndex = 0;
+    const m = pat.re.exec(line);
+    if (m) {
+      const prefix = m[0].slice(0, 6);
+      findings.push({
+        relPath,
+        line: lineNo,
+        kind: pat.kind,
+        preview: `${prefix}... (redacted)`,
+      });
+    }
+  }
+  if (checkEnv) {
+    const em = ENV_SECRET_RE.exec(line);
+    if (em && SECRET_NAME_RE.test(em[1]) && isRealEnvSecretValue(em[2])) {
+      findings.push({
+        relPath,
+        line: lineNo,
+        kind: "Hardcoded Env Secret",
+        preview: `${em[1]}=*** (redacted)`,
+      });
+    }
+  }
+}
+
 function scanSecretsInBuffer(buf, relPath = "") {
   if (!buf || buf.length === 0) return [];
   const sample = buf.subarray(0, Math.min(buf.length, 1024));
@@ -218,48 +264,252 @@ function scanSecretsInBuffer(buf, relPath = "") {
   const text = buf.toString("utf8");
   const lines = text.split(/\r?\n/);
   const findings = [];
-
-  const tokenPatterns = [
-    { kind: "OpenAI API Key", re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g },
-    { kind: "GitHub Token", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
-    { kind: "AWS Access Key", re: /\bAKIA[0-9A-Z]{16}\b/g },
-    { kind: "Google API Key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-    { kind: "Private Key Block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
-  ];
-
-  const envSecretRe = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.+)$/;
-  const secretNameRe = /(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|AUTH_KEY|MASTER_KEY)/i;
-  const placeholderRe = /^(?:example|changeme|placeholder|your[_-]|xxx|dummy|test_only|<.+>|""|'')$/i;
-
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    for (const pat of tokenPatterns) {
-      pat.re.lastIndex = 0;
-      const m = pat.re.exec(line);
-      if (m) {
-        const prefix = m[0].slice(0, 6);
-        findings.push({
-          relPath,
-          line: i + 1,
-          kind: pat.kind,
-          preview: `${prefix}... (redacted)`,
-        });
-      }
-    }
-    const em = envSecretRe.exec(line);
-    if (em && secretNameRe.test(em[1])) {
-      const rawVal = em[2].replace(/^['"]|['"]$/g, "").trim();
-      if (rawVal.length >= 6 && !placeholderRe.test(rawVal) && !rawVal.startsWith("${")) {
-        findings.push({
-          relPath,
-          line: i + 1,
-          kind: "Hardcoded Env Secret",
-          preview: `${em[1]}=*** (redacted)`,
-        });
-      }
-    }
+    scanSecretLine(lines[i], i + 1, relPath, findings, true);
   }
   return findings;
+}
+
+/**
+ * Bounded constant-RAM incremental secret scanner usable for both large-file pre-scans and
+ * inline `copy-public` TOCTOU protection. Preserves `KEY=<spaces>...` env assignment state
+ * across long-line chunk splits so streaming matches `scanSecretsInBuffer` parity.
+ */
+function createStreamingSecretScanner(relPath = "", { maxFindings = 64 } = {}) {
+  const MAX_LINE_CARRY_CHARS = 65536;
+  const OVERLAP_CHARS = 512;
+  const TRIM_HEAD_CAP = 16;
+  const decoder = new StringDecoder("utf8");
+  const findings = [];
+  let lineNo = 1;
+  let carry = "";
+  let carryIsLineStart = true;
+  let pendingEnvName = null;
+  let pendingStarted = false;
+  let pendingHeldChar = "";
+  let pendingTrimmedLen = 0;
+  let pendingTrimmedHead = "";
+  let pendingTrimmedLastChar = "";
+  let pendingWsLen = 0;
+  let pendingWsHead = "";
+  let isBinary = false;
+  let seenHeadBytes = 0;
+
+  const isJsWhitespace = (ch) => {
+    const code = ch.charCodeAt(0);
+    return (
+      code === 32 ||
+      code === 9 ||
+      code === 10 ||
+      code === 11 ||
+      code === 12 ||
+      code === 13 ||
+      (code >= 0x80 && /\s/.test(ch))
+    );
+  };
+
+  const resetPendingEnv = () => {
+    pendingEnvName = null;
+    pendingStarted = false;
+    pendingHeldChar = "";
+    pendingTrimmedLen = 0;
+    pendingTrimmedHead = "";
+    pendingTrimmedLastChar = "";
+    pendingWsLen = 0;
+    pendingWsHead = "";
+  };
+
+  // Exact O(1)-memory equivalent of `rawCandidate.replace(/^['"]|['"]$/g, "").trim()`
+  const pushStep1Char = (ch) => {
+    if (isJsWhitespace(ch)) {
+      if (pendingTrimmedLen > 0) {
+        pendingWsLen += 1;
+        if (pendingTrimmedHead.length + pendingWsHead.length < TRIM_HEAD_CAP) {
+          pendingWsHead += ch;
+        }
+      }
+      return;
+    }
+    if (pendingWsLen > 0) {
+      pendingTrimmedLen += pendingWsLen;
+      if (pendingTrimmedHead.length < TRIM_HEAD_CAP) {
+        pendingTrimmedHead += pendingWsHead.slice(0, TRIM_HEAD_CAP - pendingTrimmedHead.length);
+      }
+      pendingWsLen = 0;
+      pendingWsHead = "";
+    }
+    pendingTrimmedLen += 1;
+    if (pendingTrimmedHead.length < TRIM_HEAD_CAP) {
+      pendingTrimmedHead += ch;
+    }
+    pendingTrimmedLastChar = ch;
+  };
+
+  const feedPendingEnvSegment = (segment, lineEnded) => {
+    if (!pendingEnvName) return;
+    let idx = 0;
+    const len = segment.length;
+    if (!pendingStarted) {
+      while (idx < len && (segment.charCodeAt(idx) === 32 || segment.charCodeAt(idx) === 9)) {
+        idx += 1;
+      }
+      if (idx < len) {
+        pendingStarted = true;
+        const first = segment[idx];
+        idx += 1;
+        if (first !== "'" && first !== '"') {
+          pendingHeldChar = first;
+        }
+      }
+    }
+    while (idx < len) {
+      const ch = segment[idx];
+      if (pendingHeldChar) {
+        pushStep1Char(pendingHeldChar);
+      }
+      pendingHeldChar = ch;
+      idx += 1;
+    }
+    if (lineEnded) {
+      if (pendingStarted) {
+        if (pendingHeldChar && pendingHeldChar !== "'" && pendingHeldChar !== '"') {
+          pushStep1Char(pendingHeldChar);
+        }
+        // Any remaining `pendingWsLen` is trailing whitespace and trimmed away.
+        let isRealSecret = false;
+        if (pendingTrimmedLen <= TRIM_HEAD_CAP) {
+          isRealSecret =
+            pendingTrimmedLen >= 6 &&
+            !SECRET_PLACEHOLDER_RE.test(pendingTrimmedHead) &&
+            !pendingTrimmedHead.startsWith("${");
+        } else {
+          // Fixed words in SECRET_PLACEHOLDER_RE are all <= 11 chars; only `<.+>` can match >16 chars.
+          const isAnglePlaceholder =
+            pendingTrimmedHead[0] === "<" && pendingTrimmedLastChar === ">";
+          isRealSecret = !isAnglePlaceholder && !pendingTrimmedHead.startsWith("${");
+        }
+        if (isRealSecret) {
+          findings.push({
+            relPath,
+            line: lineNo,
+            kind: "Hardcoded Env Secret",
+            preview: `${pendingEnvName}=*** (redacted)`,
+          });
+        }
+      }
+      resetPendingEnv();
+    }
+  };
+
+  const processCarry = (flushFinal) => {
+    let nlIdx;
+    while ((nlIdx = carry.indexOf("\n")) !== -1) {
+      const rawLine = carry.slice(0, nlIdx).replace(/\r$/, "");
+      carry = carry.slice(nlIdx + 1);
+      if (pendingEnvName) {
+        feedPendingEnvSegment(rawLine, true);
+        scanSecretLine(rawLine, lineNo, relPath, findings, false);
+      } else {
+        scanSecretLine(rawLine, lineNo, relPath, findings, carryIsLineStart);
+      }
+      lineNo += 1;
+      carryIsLineStart = true;
+      resetPendingEnv();
+      if (findings.length >= maxFindings) return;
+    }
+    if (!flushFinal && carry.length > MAX_LINE_CARRY_CHARS) {
+      let emitLen = carry.length - OVERLAP_CHARS;
+      if (emitLen > 1 && carry.charCodeAt(emitLen - 1) === 13) {
+        emitLen -= 1;
+      }
+      const emitSlice = carry.slice(0, emitLen);
+      if (pendingEnvName) {
+        feedPendingEnvSegment(emitSlice, false);
+        scanSecretLine(carry, lineNo, relPath, findings, false);
+      } else {
+        const beforeCount = findings.length;
+        if (carryIsLineStart) {
+          // If line begins with a secret env assignment, defer final classification until `\n`
+          // so arbitrarily long quotes/whitespace/placeholders keep exact scanSecretsInBuffer parity.
+          const openM = ENV_SECRET_OPEN_RE.exec(emitSlice);
+          const fullM = !openM ? ENV_SECRET_RE.exec(emitSlice) : null;
+          if (openM && SECRET_NAME_RE.test(openM[1])) {
+            pendingEnvName = openM[1];
+          } else if (fullM && SECRET_NAME_RE.test(fullM[1])) {
+            pendingEnvName = fullM[1];
+            feedPendingEnvSegment(fullM[2], false);
+          }
+          scanSecretLine(carry, lineNo, relPath, findings, !pendingEnvName && findings.length === beforeCount);
+        } else {
+          scanSecretLine(carry, lineNo, relPath, findings, false);
+        }
+      }
+      if (findings.length >= maxFindings) return;
+      carry = carry.slice(emitLen);
+      carryIsLineStart = false;
+    }
+    if (flushFinal && (carry.length > 0 || pendingEnvName) && findings.length < maxFindings) {
+      const tail = carry.replace(/\r$/, "");
+      carry = "";
+      if (pendingEnvName) {
+        feedPendingEnvSegment(tail, true);
+        scanSecretLine(tail, lineNo, relPath, findings, false);
+      } else {
+        scanSecretLine(tail, lineNo, relPath, findings, carryIsLineStart);
+      }
+    }
+  };
+
+  return {
+    findings,
+    feed(bufSlice) {
+      if (isBinary || findings.length >= maxFindings || !bufSlice || bufSlice.length === 0) {
+        return findings.length;
+      }
+      if (seenHeadBytes < 1024) {
+        const checkLen = Math.min(bufSlice.length, 1024 - seenHeadBytes);
+        if (bufSlice.subarray(0, checkLen).includes(0)) {
+          isBinary = true;
+          carry = "";
+          return 0;
+        }
+        seenHeadBytes += checkLen;
+      }
+      carry += decoder.write(bufSlice);
+      processCarry(false);
+      return findings.length;
+    },
+    finish() {
+      if (!isBinary && findings.length < maxFindings) {
+        carry += decoder.end();
+        processCarry(true);
+      }
+      return findings;
+    },
+  };
+}
+
+/**
+ * Bounded constant-RAM full-file secret scanner for large (>2 MiB) text-like files that would
+ * otherwise be copied verbatim as `copy-public`. Streams 64 KiB chunks with overlap across
+ * long/minified lines so no secret can slip past the initial header peek.
+ */
+function scanSecretsInFileStreaming(filePath, relPath = "", { maxFindings = 64 } = {}) {
+  const CHUNK_BYTES = 65536;
+  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+  const scanner = createStreamingSecretScanner(relPath, { maxFindings });
+  const fd = openRegularFileNoFollow(filePath);
+  try {
+    let bytesRead;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, CHUNK_BYTES, null)) > 0) {
+      if (scanner.feed(chunk.subarray(0, bytesRead)) >= maxFindings) {
+        return scanner.findings;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return scanner.finish();
 }
 
 function isRunnableElf64(buf, fileName) {
@@ -498,7 +748,9 @@ module.exports = {
   isSameFilesystemTarget,
   isDirectoryCaseInsensitive,
   resolveContainedPath,
+  createStreamingSecretScanner,
   scanSecretsInBuffer,
+  scanSecretsInFileStreaming,
   isRunnableElf64,
   isNativeBinaryCandidate,
   isValidGlbHeader,

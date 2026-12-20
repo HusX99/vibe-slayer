@@ -2,7 +2,7 @@
 
 [Back to README](README.md)
 
-This page explains how VibeSlayer (`v2.7.0`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
+This page explains how VibeSlayer (`v2.8.0`) handles cryptography, what issues are in scope, and what no client-side defense can stop.
 
 ## How cryptography is built
 
@@ -26,6 +26,24 @@ This page explains how VibeSlayer (`v2.7.0`) handles cryptography, what issues a
 - **Camera or screen recording:** Server-side 3D streaming prevents mesh and shader extraction because raw 3D data never leaves the server. Invisible watermarks help trace leaked screenshots back to a user, even after cropping, scaling, or JPEG recompression, but no tool can stop someone from photographing a screen.
 - **Root access on the host:** Local `0600` key files and memory zeroing cannot defend against a root or kernel debugger (`ptrace`) on the machine running the CLI.
 
-## Reporting a vulnerability
+## Verifying official releases
+
+Every GitHub Release ships `SHA256SUMS.txt`, a keyless OIDC Cosign bundle (`SHA256SUMS.txt.sigstore.json`), a CycloneDX SBOM (`vibe-slayer-sbom.cdx.json`), and GitHub SLSA build provenance attestations:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+cosign verify-blob \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/HusX99/vibe-slayer/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  SHA256SUMS.txt
+gh attestation verify ./vibe-slayer-v<ver>-x86_64-unknown-linux-musl.tar.gz --repo HusX99/vibe-slayer
+```
+
+## Reporting a vulnerability & response SLA
 
 Report suspected security issues privately via [GitHub Security Advisories](https://github.com/HusX99/vibe-slayer/security/advisories/new). Include reproduction steps, the affected version, and the impact.
+
+- **Acknowledgment:** Within **72 hours** of receiving a report.
+- **Initial triage & severity assessment:** Within **7 days**.
+- **Coordinated disclosure:** Target remediation and advisory publication within **30 days** for confirmed high/critical flaws, coordinated with the reporter before public disclosure.
