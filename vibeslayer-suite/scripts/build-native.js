@@ -813,7 +813,7 @@ function ensureVibeslayerFfi(opts = {}) {
       generatedFlags.push("-C", "force-unwind-tables=no");
     }
     if (cargoTarget === "x86_64-pc-windows-msvc") {
-      generatedFlags.push("-C", "target-feature=+crt-static");
+      generatedFlags.push("-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes");
     }
     for (const [from, to] of getPathRemapEntries()) {
       generatedFlags.push(`--remap-path-prefix=${from}=${to}`);
