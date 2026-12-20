@@ -42,6 +42,18 @@
     } while (0)
 #endif
 
+#if defined(_MSC_VER)
+#define VS_WIN_NO_CFG __declspec(noinline) __declspec(guard(nocf))
+#else
+#define VS_WIN_NO_CFG __attribute__((noinline))
+#endif
+
+#if defined(__clang__)
+#define VS_WIN_NO_SSP __attribute__((no_stack_protector))
+#else
+#define VS_WIN_NO_SSP
+#endif
+
 static volatile uint32_t vs_win_preinit_env_ok = 0U;
 static volatile uint32_t vs_win_tls_ran = 0U;
 static volatile uint32_t vs_win_tls_invoked = 0U;
@@ -105,7 +117,7 @@ static inline const uint8_t *vs_win_get_peb(void) {
 #endif
 }
 
-static inline int vs_win_is_hostile_env_entry(const char *entry, size_t len) {
+static inline VS_WIN_NO_SSP int vs_win_is_hostile_env_entry(const char *entry, size_t len) {
     char p_cor[32], p_coreclr[32], p_dotnet[32], p_node[32], p_ld[16], p_dyld[32];
     VS_DECODE_STR(p_cor, WIN_ENV_COR_PROF);
     VS_DECODE_STR(p_coreclr, WIN_ENV_CORECLR_PROF);
@@ -134,13 +146,14 @@ static inline int vs_win_is_hostile_env_entry(const char *entry, size_t len) {
     return hit;
 }
 
-static inline int vs_win_scan_environment(void) {
+static inline VS_WIN_NO_SSP int vs_win_scan_environment(void) {
     LPWCH env_block = GetEnvironmentStringsW();
     if (!env_block) return 0;
     int hostile = 0;
     const wchar_t *p = env_block;
     while (*p != L'\0') {
-        size_t wlen = wcslen(p);
+        size_t wlen = 0U;
+        while (p[wlen] != L'\0') wlen++;
         char ascii_prefix[96];
         size_t clen = (wlen < sizeof(ascii_prefix) - 1U) ? wlen : (sizeof(ascii_prefix) - 1U);
         for (size_t i = 0U; i < clen; i++) {
@@ -163,31 +176,76 @@ typedef BOOL (WINAPI *vs_set_mitigation_fn)(int, PVOID, SIZE_T);
 typedef LONG (NTAPI *vs_nt_query_info_proc_fn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 typedef LONG (NTAPI *vs_nt_set_info_thread_fn)(HANDLE, ULONG, PVOID, ULONG);
 
+/*
+ * Dedicated narrow no-CFG dispatchers for dynamically resolved, export-suppressed Win32/NT APIs
+ * (SetProcessMitigationPolicy, NtQueryInformationProcess, NtSetInformationThread, SetProcessValidCallTargets)
+ * so Windows Server 2025 CFG Export Suppression does not fast-fail legitimate GetProcAddress calls
+ * while keeping full /GUARD:CF active across the rest of the PE image.
+ */
+static VS_WIN_NO_CFG BOOL vs_win_call_set_mitigation(vs_set_mitigation_fn fn, int policy, PVOID buf, SIZE_T len) {
+    return fn(policy, buf, len);
+}
+
+static VS_WIN_NO_CFG LONG vs_win_call_nt_qip(
+    vs_nt_query_info_proc_fn fn,
+    HANDLE proc,
+    ULONG info_class,
+    PVOID buf,
+    ULONG len,
+    PULONG ret_len
+) {
+    return fn(proc, info_class, buf, len, ret_len);
+}
+
+static VS_WIN_NO_CFG LONG vs_win_call_nt_sit(
+    vs_nt_set_info_thread_fn fn,
+    HANDLE thread,
+    ULONG info_class,
+    PVOID buf,
+    ULONG len
+) {
+    return fn(thread, info_class, buf, len);
+}
+
 static inline void vs_win_apply_mitigations(void) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    char s_k32[24], s_mit[32];
+    char s_kb[24], s_k32[24], s_mit[32];
+    VS_DECODE_STR(s_kb, WIN_DLL_KERNELBASE);
     VS_DECODE_STR(s_k32, WIN_DLL_KERNEL32);
     VS_DECODE_STR(s_mit, WIN_API_SET_MITIGATION);
-    HMODULE k32 = GetModuleHandleA(s_k32);
-    if (k32) {
-        vs_set_mitigation_fn set_mit = (vs_set_mitigation_fn)(uintptr_t)GetProcAddress(k32, s_mit);
-        if (set_mit) {
-            /* ProcessExtensionPointDisablePolicy = 6: DisableExtensionPoints = 1 */
-            uint32_t ext_flags = 1U;
-            (void)set_mit(6, &ext_flags, sizeof(ext_flags));
-            /* ProcessImageLoadPolicy = 10: NoRemoteImages (bit 0) | NoLowMandatoryLabelImages (bit 1) | PreferSystem32Images (bit 2) */
-            uint32_t img_flags = 0x7U;
-            (void)set_mit(10, &img_flags, sizeof(img_flags));
+    HMODULE mod = GetModuleHandleA(s_kb);
+    vs_set_mitigation_fn set_mit = mod ? (vs_set_mitigation_fn)(uintptr_t)GetProcAddress(mod, s_mit) : NULL;
+    if (!set_mit) {
+        HMODULE k32 = GetModuleHandleA(s_k32);
+        if (k32) {
+            set_mit = (vs_set_mitigation_fn)(uintptr_t)GetProcAddress(k32, s_mit);
         }
     }
+    if (set_mit) {
+        /* ProcessExtensionPointDisablePolicy = 6: DisableExtensionPoints = 1 */
+        uint32_t ext_flags = 1U;
+        (void)vs_win_call_set_mitigation(set_mit, 6, &ext_flags, sizeof(ext_flags));
+        /* ProcessImageLoadPolicy = 10: NoRemoteImages (bit 0) | NoLowMandatoryLabelImages (bit 1) | PreferSystem32Images (bit 2) */
+        uint32_t img_flags = 0x7U;
+        (void)vs_win_call_set_mitigation(set_mit, 10, &img_flags, sizeof(img_flags));
+    }
+    vs_secure_zero(s_kb, sizeof(s_kb));
     vs_secure_zero(s_k32, sizeof(s_k32));
     vs_secure_zero(s_mit, sizeof(s_mit));
 }
 
-static inline void vs_win_early_lockdown_ex(int from_tls) {
+static inline VS_WIN_NO_SSP void vs_win_early_lockdown_ex(int from_tls) {
     if (from_tls) {
         vs_win_tls_invoked = 1U;
-    } else if ((VS_POLICY_FLAGS & VS_POL_ANTI_PRELOAD) != 0U && vs_win_tls_invoked == 0U) {
+        if ((VS_POLICY_FLAGS & VS_POL_ANTI_PRELOAD) != 0U) {
+            if (!vs_win_scan_environment()) {
+                TerminateProcess(GetCurrentProcess(), 4U);
+            }
+            vs_win_preinit_env_ok = VS_TOK_ANTI_PRELOAD;
+        }
+        return;
+    }
+    if ((VS_POLICY_FLAGS & VS_POL_ANTI_PRELOAD) != 0U && vs_win_tls_invoked == 0U) {
         /* TLS directory was stripped/tampered so pre-main callback never ran — fail closed. */
         TerminateProcess(GetCurrentProcess(), 4U);
     }
@@ -209,10 +267,10 @@ static inline void vs_win_early_lockdown(void) {
 
 /*
  * Pre-main TLS callback (Windows equivalent of Linux `.preinit_array`).
- * Executes on DLL_PROCESS_ATTACH before main() runs, blocking hostile env vars and
- * enabling Windows process mitigation policies immediately.
+ * Executes on DLL_PROCESS_ATTACH before main() runs with zero UCRT calls or loader-lock
+ * GetProcAddress traffic, blocking hostile env vars immediately.
  */
-static void NTAPI vs_win_tls_callback(PVOID dll_handle, DWORD reason, PVOID reserved) {
+VS_WIN_NO_SSP void NTAPI vs_win_tls_callback(PVOID dll_handle, DWORD reason, PVOID reserved) {
     (void)dll_handle;
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -246,14 +304,40 @@ typedef struct {
     uint32_t end;
 } vs_rva_span_t;
 
-static int vs_rva_span_cmp(const void *a, const void *b) {
-    const vs_rva_span_t *sa = (const vs_rva_span_t *)a;
-    const vs_rva_span_t *sb = (const vs_rva_span_t *)b;
-    if (sa->start < sb->start) return -1;
-    if (sa->start > sb->start) return 1;
-    if (sa->end < sb->end) return -1;
-    if (sa->end > sb->end) return 1;
-    return 0;
+static inline int vs_rva_span_lt(vs_rva_span_t a, vs_rva_span_t b) {
+    return (a.start < b.start) || (a.start == b.start && a.end < b.end);
+}
+
+/* Iterative O(n log n) in-place heapsort avoiding cross-CRT qsort function-pointer callbacks under /GUARD:CF. */
+static inline void vs_sort_rva_spans(vs_rva_span_t *arr, size_t n) {
+    if (!arr || n < 2U) return;
+    size_t start = n / 2U;
+    size_t end = n;
+    while (end > 1U) {
+        if (start > 0U) {
+            start--;
+        } else {
+            end--;
+            vs_rva_span_t tmp = arr[end];
+            arr[end] = arr[0];
+            arr[0] = tmp;
+        }
+        size_t root = start;
+        while (root * 2U + 1U < end) {
+            size_t child = root * 2U + 1U;
+            if (child + 1U < end && vs_rva_span_lt(arr[child], arr[child + 1U])) {
+                child++;
+            }
+            if (vs_rva_span_lt(arr[root], arr[child])) {
+                vs_rva_span_t tmp = arr[root];
+                arr[root] = arr[child];
+                arr[child] = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 static inline int vs_append_rva_span(vs_rva_span_t **arr, size_t *cnt, size_t *cap, uint32_t s, uint32_t e) {
@@ -515,7 +599,7 @@ static inline int vs_win_measure_pe_segments(
 
     /* Sort and merge excluded RVA intervals. */
     if (excl_cnt > 1U) {
-        qsort(excl, excl_cnt, sizeof(vs_rva_span_t), vs_rva_span_cmp);
+        vs_sort_rva_spans(excl, excl_cnt);
         size_t w = 0U;
         for (size_t r = 1U; r < excl_cnt; r++) {
             if (excl[r].start <= excl[w].end) {
@@ -817,15 +901,15 @@ static inline uint32_t vs_win_guard_anti_debug(uint32_t pass_token, int hide_thr
         if (nt_qip) {
             nt_ok = 1;
             uintptr_t debug_port = 0U;
-            if (nt_qip(GetCurrentProcess(), 7U, &debug_port, (ULONG)sizeof(debug_port), NULL) != 0 || debug_port != 0U) {
+            if (vs_win_call_nt_qip(nt_qip, GetCurrentProcess(), 7U, &debug_port, (ULONG)sizeof(debug_port), NULL) != 0 || debug_port != 0U) {
                 nt_ok = 0;
             }
             ULONG debug_flags = 0U;
-            if (nt_ok && (nt_qip(GetCurrentProcess(), 31U, &debug_flags, (ULONG)sizeof(debug_flags), NULL) != 0 || debug_flags == 0U)) {
+            if (nt_ok && (vs_win_call_nt_qip(nt_qip, GetCurrentProcess(), 31U, &debug_flags, (ULONG)sizeof(debug_flags), NULL) != 0 || debug_flags == 0U)) {
                 nt_ok = 0;
             }
             HANDLE debug_obj = NULL;
-            LONG obj_st = nt_ok ? nt_qip(GetCurrentProcess(), 30U, &debug_obj, (ULONG)sizeof(debug_obj), NULL) : 0;
+            LONG obj_st = nt_ok ? vs_win_call_nt_qip(nt_qip, GetCurrentProcess(), 30U, &debug_obj, (ULONG)sizeof(debug_obj), NULL) : 0;
             /* Clean non-debugged process MUST return STATUS_PORT_NOT_SET (0xC0000353) with NULL handle. */
             if (nt_ok && (obj_st != (LONG)0xC0000353L || debug_obj != NULL)) {
                 nt_ok = 0;
@@ -833,7 +917,7 @@ static inline uint32_t vs_win_guard_anti_debug(uint32_t pass_token, int hide_thr
         }
         if (nt_ok && hide_thread) {
             vs_nt_set_info_thread_fn nt_sit = (vs_nt_set_info_thread_fn)(uintptr_t)GetProcAddress(ntdll, s_ntsit);
-            if (!nt_sit || nt_sit(GetCurrentThread(), 0x11U, NULL, 0U) != 0) {
+            if (!nt_sit || vs_win_call_nt_sit(nt_sit, GetCurrentThread(), 0x11U, NULL, 0U) != 0) {
                 nt_ok = 0;
             }
         }
@@ -1106,6 +1190,17 @@ typedef struct {
 
 typedef BOOL (WINAPI *vs_set_valid_call_targets_fn)(HANDLE, PVOID, SIZE_T, ULONG, vs_cfg_target_info_t *);
 
+static VS_WIN_NO_CFG BOOL vs_win_call_set_cfg_targets(
+    vs_set_valid_call_targets_fn fn,
+    HANDLE proc,
+    PVOID base,
+    SIZE_T region_size,
+    ULONG count,
+    vs_cfg_target_info_t *info
+) {
+    return fn(proc, base, region_size, count, info);
+}
+
 static inline void vs_win_mark_cfg_valid_target(void *base, size_t region_size, size_t entry_offset) {
     char s_kb[24], s_cfg[32];
     VS_DECODE_STR(s_kb, WIN_DLL_KERNELBASE);
@@ -1117,7 +1212,7 @@ static inline void vs_win_mark_cfg_valid_target(void *base, size_t region_size, 
             vs_cfg_target_info_t info;
             info.offset = (uintptr_t)entry_offset;
             info.flags = (uintptr_t)1U; /* CFG_CALL_TARGET_VALID */
-            (void)fn(GetCurrentProcess(), base, region_size, 1U, &info);
+            (void)vs_win_call_set_cfg_targets(fn, GetCurrentProcess(), base, region_size, 1U, &info);
         }
     }
     vs_secure_zero(s_kb, sizeof(s_kb));

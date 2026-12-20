@@ -73,6 +73,11 @@ int vs_text_integrity_anchor(uint32_t x) {
 
 typedef int (*vs_kernel_fn_t)(const uint8_t *unsealed_cfg, size_t len);
 
+/* Narrow no-CFG invocation wrapper exclusively for the AEAD-authenticated W^X PIC kernel buffer. */
+static VS_WIN_NO_CFG int vs_win_call_kernel(vs_kernel_fn_t kfn, const uint8_t *unsealed_cfg, size_t len) {
+    return kfn(unsealed_cfg, len);
+}
+
 static int vs_verify_blob_magic(const uint8_t magic[8]) {
     static const uint8_t enc[8] = VS_BLOB_MAGIC_ENC;
     static const uint8_t mask[8] = VS_BLOB_MAGIC_MASK;
@@ -437,7 +442,7 @@ int main(int argc, char **argv) {
         vs_win_mark_cfg_valid_target(code_page, code_map_len, (size_t)code_entry_off);
 
         vs_kernel_fn_t kfn = (vs_kernel_fn_t)(uintptr_t)(code_page + code_entry_off);
-        kernel_tag = kfn(page, payload_len);
+        kernel_tag = vs_win_call_kernel(kfn, page, payload_len);
 
         int wipe_failed = 0;
         if ((VS_POLICY_FLAGS & VS_POL_WIPE_AFTER_EXEC) != 0U) {

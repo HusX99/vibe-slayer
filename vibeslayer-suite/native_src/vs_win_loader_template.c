@@ -152,7 +152,7 @@ static int vs_win_wipe_and_delete(const wchar_t *file_path, size_t len) {
     return (wiped && deleted) ? 0 : -1;
 }
 
-static BOOL WINAPI vs_win_ctrl_handler(DWORD ctrl_type) {
+BOOL WINAPI vs_win_ctrl_handler(DWORD ctrl_type) {
     InterlockedExchange(&g_vs_interrupted, 1);
     if (g_vs_cancel_cs_init) {
         EnterCriticalSection(&g_vs_cancel_cs);
@@ -330,18 +330,25 @@ static const wchar_t *vs_win_skip_wide_args(const wchar_t *wcmd, int skip_tokens
 
 typedef DWORD (WINAPI *vs_get_temp_path2_w_fn)(DWORD, LPWSTR);
 
+static VS_WIN_NO_CFG DWORD vs_win_call_get_temp_path2(vs_get_temp_path2_w_fn fn, DWORD cap, LPWSTR out) {
+    return fn(cap, out);
+}
+
 static DWORD vs_win_get_safe_temp_dir(wchar_t *out, DWORD cap) {
-    char s_k32[24], s_tp2[24];
+    char s_kb[24], s_k32[24], s_tp2[24];
+    VS_DECODE_STR(s_kb, WIN_DLL_KERNELBASE);
     VS_DECODE_STR(s_k32, WIN_DLL_KERNEL32);
     VS_DECODE_STR(s_tp2, WIN_API_GET_TEMP_PATH2);
-    HMODULE k32 = GetModuleHandleA(s_k32);
-    DWORD len = 0U;
-    if (k32) {
-        vs_get_temp_path2_w_fn fn = (vs_get_temp_path2_w_fn)(uintptr_t)GetProcAddress(k32, s_tp2);
-        if (fn) {
-            len = fn(cap, out);
+    HMODULE mod = GetModuleHandleA(s_kb);
+    vs_get_temp_path2_w_fn fn = mod ? (vs_get_temp_path2_w_fn)(uintptr_t)GetProcAddress(mod, s_tp2) : NULL;
+    if (!fn) {
+        HMODULE k32 = GetModuleHandleA(s_k32);
+        if (k32) {
+            fn = (vs_get_temp_path2_w_fn)(uintptr_t)GetProcAddress(k32, s_tp2);
         }
     }
+    DWORD len = fn ? vs_win_call_get_temp_path2(fn, cap, out) : 0U;
+    vs_secure_zero(s_kb, sizeof(s_kb));
     vs_secure_zero(s_k32, sizeof(s_k32));
     vs_secure_zero(s_tp2, sizeof(s_tp2));
     if (len == 0U) {
@@ -842,6 +849,8 @@ int main(int argc, char **argv) {
         (void)RemoveDirectoryW(stage_dir);
         InterlockedExchange(&g_vs_stage_active, 0);
         (void)SetConsoleCtrlHandler(vs_win_ctrl_handler, FALSE);
+        DeleteCriticalSection(&g_vs_cancel_cs);
+        g_vs_cancel_cs_init = 0;
         g_vs_stage_exe[0] = L'\0';
         g_vs_stage_dir[0] = L'\0';
         g_vs_stage_len = 0U;
@@ -862,6 +871,8 @@ int main(int argc, char **argv) {
         (void)RemoveDirectoryW(stage_dir);
         InterlockedExchange(&g_vs_stage_active, 0);
         (void)SetConsoleCtrlHandler(vs_win_ctrl_handler, FALSE);
+        DeleteCriticalSection(&g_vs_cancel_cs);
+        g_vs_cancel_cs_init = 0;
         g_vs_stage_exe[0] = L'\0';
         g_vs_stage_dir[0] = L'\0';
         g_vs_stage_len = 0U;
@@ -875,6 +886,8 @@ int main(int argc, char **argv) {
         (void)RemoveDirectoryW(stage_dir);
         InterlockedExchange(&g_vs_stage_active, 0);
         (void)SetConsoleCtrlHandler(vs_win_ctrl_handler, FALSE);
+        DeleteCriticalSection(&g_vs_cancel_cs);
+        g_vs_cancel_cs_init = 0;
         return 4;
     }
     const wchar_t *wide_tail = (child_arg_start < argc)
@@ -888,6 +901,8 @@ int main(int argc, char **argv) {
         (void)RemoveDirectoryW(stage_dir);
         InterlockedExchange(&g_vs_stage_active, 0);
         (void)SetConsoleCtrlHandler(vs_win_ctrl_handler, FALSE);
+        DeleteCriticalSection(&g_vs_cancel_cs);
+        g_vs_cancel_cs_init = 0;
         return 2;
     }
     cmdline[cp++] = L'"';
@@ -909,6 +924,8 @@ int main(int argc, char **argv) {
         (void)RemoveDirectoryW(stage_dir);
         InterlockedExchange(&g_vs_stage_active, 0);
         (void)SetConsoleCtrlHandler(vs_win_ctrl_handler, FALSE);
+        DeleteCriticalSection(&g_vs_cancel_cs);
+        g_vs_cancel_cs_init = 0;
         return 4;
     }
 
