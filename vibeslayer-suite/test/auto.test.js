@@ -494,3 +494,355 @@ test("auto: --native-elf --level fortress CLI sealing, lease redaction, audit-el
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("auto: ensureNativeBinary resolves VIBESLAYER_BIN override, repo candidates, and PATH cleanly", () => {
+  const auto = require("../src/auto.js");
+  const tmp = makeTempDir("vs-auto-bin-lookup-");
+  const prevEnvBin = process.env.VIBESLAYER_BIN;
+  try {
+    const customBin = path.join(tmp, "custom-vibe-slayer");
+    fs.writeFileSync(customBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const nonExecBin = path.join(tmp, "non-exec-vibe-slayer");
+    fs.writeFileSync(nonExecBin, "not executable", { mode: 0o644 });
+    const dirTarget = path.join(tmp, "dir-not-file");
+    fs.mkdirSync(dirTarget);
+
+    // 1. VIBESLAYER_BIN override works via process.env with zero-arg ensureNativeBinary()
+    process.env.VIBESLAYER_BIN = customBin;
+    assert.equal(auto.ensureNativeBinary(), path.resolve(customBin));
+
+    // Rejects nonexistent path, directory, NUL byte, and (on POSIX) non-executable file
+    process.env.VIBESLAYER_BIN = path.join(tmp, "does-not-exist");
+    assert.equal(auto.ensureNativeBinary(), null);
+    process.env.VIBESLAYER_BIN = dirTarget;
+    assert.equal(auto.ensureNativeBinary(), null);
+    assert.equal(auto.ensureNativeBinary({ env: { VIBESLAYER_BIN: `${customBin}\0evil` } }), null);
+    if (process.platform !== "win32") {
+      process.env.VIBESLAYER_BIN = nonExecBin;
+      assert.equal(auto.ensureNativeBinary(), null);
+    }
+
+    // 2. Repo-relative candidates take precedence over PATH when VIBESLAYER_BIN is unset
+    const repoCand = path.join(tmp, "repo-vibe-slayer");
+    fs.writeFileSync(repoCand, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const pathDirGood = path.join(tmp, "path-good");
+    fs.mkdirSync(pathDirGood);
+    const pathBin = path.join(pathDirGood, process.platform === "win32" ? "vibe-slayer.exe" : "vibe-slayer");
+    fs.writeFileSync(pathBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    assert.equal(
+      auto.ensureNativeBinary({
+        env: { PATH: pathDirGood },
+        candidates: [path.join(tmp, "missing-1"), repoCand],
+      }),
+      repoCand
+    );
+
+    // 3. PATH search finds executable when repo-relative candidates don't match,
+    //    skipping empty entries, directories, and non-executable files
+    const pathDirBadDir = path.join(tmp, "path-bad-dir");
+    fs.mkdirSync(path.join(pathDirBadDir, process.platform === "win32" ? "vibe-slayer.exe" : "vibe-slayer"), {
+      recursive: true,
+    });
+    const pathDirNonExec = path.join(tmp, "path-non-exec");
+    fs.mkdirSync(pathDirNonExec);
+    fs.writeFileSync(path.join(pathDirNonExec, "vibe-slayer"), "plain", { mode: 0o644 });
+
+    const delim = process.platform === "win32" ? ";" : path.delimiter;
+    const composedPath = [
+      "",
+      pathDirBadDir,
+      "",
+      ...(process.platform !== "win32" ? [pathDirNonExec] : []),
+      pathDirGood,
+      "",
+    ].join(delim);
+    assert.equal(
+      auto.ensureNativeBinary({
+        env: { PATH: composedPath },
+        candidates: [],
+      }),
+      pathBin
+    );
+
+    // Returns null when no candidate or PATH entry matches
+    assert.equal(
+      auto.ensureNativeBinary({
+        env: { PATH: `${delim}${pathDirBadDir}${delim}` },
+        candidates: [],
+      }),
+      null
+    );
+
+    // 4. Windows ';' delimiter + quoted PATH entry resolution; skips non-PE .cmd/.bat even when PATHEXT lists them first
+    const winCmdOnlyDir = path.join(tmp, "win-cmd-only");
+    fs.mkdirSync(winCmdOnlyDir);
+    fs.writeFileSync(path.join(winCmdOnlyDir, "vibe-slayer.cmd"), "@echo off\r\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(winCmdOnlyDir, "vibe-slayer.bat"), "@echo off\r\n", { mode: 0o755 });
+
+    const winDir = path.join(tmp, "win-bin");
+    fs.mkdirSync(winDir);
+    fs.writeFileSync(path.join(winDir, "vibe-slayer.cmd"), "@echo off\r\n", { mode: 0o755 });
+    const winExe = path.join(winDir, "vibe-slayer.exe");
+    fs.writeFileSync(winExe, "MZ-fake", { mode: 0o644 });
+    assert.equal(
+      auto.ensureNativeBinary({
+        platform: "win32",
+        env: {
+          Path: `;"${winCmdOnlyDir}";"${winDir}";`,
+          PATHEXT: ".CMD;.BAT;.EXE",
+        },
+        candidates: [],
+      }),
+      winExe
+    );
+
+    // 5. Relative PATH entries (e.g., "." or "./sub") MUST be rejected on POSIX and win32
+    const relDir = path.join(tmp, "rel-cwd");
+    fs.mkdirSync(relDir);
+    fs.writeFileSync(path.join(relDir, "vibe-slayer"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(relDir, "vibe-slayer.exe"), "MZ-fake", { mode: 0o644 });
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(relDir);
+      assert.equal(
+        auto.ensureNativeBinary({
+          platform: "linux",
+          env: { PATH: ".:./:sub" },
+          candidates: [],
+        }),
+        null
+      );
+      assert.equal(
+        auto.ensureNativeBinary({
+          platform: "win32",
+          env: { Path: ".;.\\;sub" },
+          candidates: [],
+        }),
+        null
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+  } finally {
+    if (prevEnvBin === undefined) {
+      delete process.env.VIBESLAYER_BIN;
+    } else {
+      process.env.VIBESLAYER_BIN = prevEnvBin;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auto: file vault helpers prefer native vibe-slayer binary and stay wire-compatible with pure-JS fallback", async () => {
+  const auto = require("../src/auto.js");
+  const tmp = makeTempDir("vs-auto-native-delegate-");
+  try {
+    const keyHex = "22".repeat(32);
+    const plainPath = path.join(tmp, "payload.bin");
+    const payload = Buffer.concat([Buffer.from("HEADER_PAYLOAD_"), Buffer.alloc(70_000, 0x3c), Buffer.from("_TAIL")]);
+    fs.writeFileSync(plainPath, payload);
+
+    // 1. Explicit zero-binary pure-JS fallback path
+    const jsSealedPath = path.join(tmp, "js.vspk3");
+    const jsSealRes = auto.sealVspk3V2File(keyHex, "data-ai", "weights.bin", "ctx-1", plainPath, jsSealedPath, {
+      preferNative: false,
+    });
+    assert.equal(jsSealRes.backend, "js-fallback");
+    assert.equal(jsSealRes.binaryPath, null);
+
+    const jsUnsealedPath = path.join(tmp, "js.restored");
+    const jsUnsealRes = auto.unsealVspk3V2File(keyHex, "data-ai", "weights.bin", "ctx-1", jsSealedPath, jsUnsealedPath, {
+      preferNative: false,
+    });
+    assert.equal(jsUnsealRes.backend, "js-fallback");
+    assert.deepEqual(fs.readFileSync(jsUnsealedPath), payload);
+
+    // 2. Native binary delegation when ensureNativeBinary() resolves a live vibe-slayer binary
+    const resolvedBin = auto.ensureNativeBinary();
+    if (resolvedBin) {
+      const natSealedPath = path.join(tmp, "native.vspk3");
+      const natSealRes = auto.sealVspk3V2File(
+        keyHex,
+        "data-ai",
+        "weights.bin",
+        "ctx-1",
+        plainPath,
+        natSealedPath,
+        { nativeCliBin: resolvedBin, requireNative: true }
+      );
+      assert.equal(natSealRes.backend, "native-cli");
+      assert.equal(natSealRes.binaryPath, resolvedBin);
+
+      // Bidirectional wire parity: native-sealed unseals via JS fallback, JS-sealed unseals via native CLI!
+      const jsOpenedFromNative = auto.unsealVspk3V2Buffer(
+        keyHex,
+        "data-ai",
+        "weights.bin",
+        "ctx-1",
+        fs.readFileSync(natSealedPath)
+      );
+      assert.deepEqual(jsOpenedFromNative, payload);
+
+      const natFromJsPath = path.join(tmp, "native_from_js.restored");
+      const natUnsealRes = auto.unsealVspk3V2File(
+        keyHex,
+        "data-ai",
+        "weights.bin",
+        "ctx-1",
+        jsSealedPath,
+        natFromJsPath,
+        { nativeCliBin: resolvedBin, requireNative: true }
+      );
+      assert.equal(natUnsealRes.backend, "native-cli");
+      assert.deepEqual(fs.readFileSync(natFromJsPath), payload);
+
+      // Tampered vault fails closed under native delegation without leaving output on disk
+      const tamperedPath = path.join(tmp, "tampered.vspk3");
+      const tamperedBytes = Buffer.from(fs.readFileSync(natSealedPath));
+      tamperedBytes[tamperedBytes.length - 1] ^= 0x01;
+      fs.writeFileSync(tamperedPath, tamperedBytes);
+      const badOutPath = path.join(tmp, "should_not_exist.bin");
+      assert.throws(
+        () =>
+          auto.unsealVspk3V2File(keyHex, "data-ai", "weights.bin", "ctx-1", tamperedPath, badOutPath, {
+            nativeCliBin: resolvedBin,
+            requireNative: true,
+          }),
+        /VAULT_AUTH_FAILED/
+      );
+      assert.equal(fs.existsSync(badOutPath), false);
+
+      // protectTarget + unsealTarget report native-cli delegation automatically,
+      // and boolean nativeBin classification option (false/true) NEVER collides with nativeCliBin!
+      const srcFile = path.join(tmp, "secret.js");
+      fs.writeFileSync(srcFile, "export const v = 42;\n");
+      const protFalse = await auto.protectTarget(srcFile, {
+        outPath: path.join(tmp, "secret_false.js.vspk3"),
+        nativeBin: false,
+      });
+      assert.equal(protFalse.artifact.vaultBackend, "native-cli");
+      const protTrue = await auto.protectTarget(srcFile, {
+        outPath: path.join(tmp, "secret_true.js.vspk3"),
+        nativeBin: true,
+      });
+      assert.equal(protTrue.artifact.vaultBackend, "native-cli");
+      const unsealed = auto.unsealTarget(protFalse.outputPath, {
+        outPath: path.join(tmp, "secret.restored.js"),
+        nativeBin: false,
+      });
+      assert.equal(unsealed.vaultBackend, "native-cli");
+      assert.equal(fs.readFileSync(unsealed.outputPath, "utf8"), "export const v = 42;\n");
+    }
+
+    // 3. Boolean nativeBin: false/true works cleanly even under pure-JS fallback
+    const jsOnlySrc = path.join(tmp, "js_only.js");
+    fs.writeFileSync(jsOnlySrc, "export const flagTest = true;\n");
+    const jsProtFalse = await auto.protectTarget(jsOnlySrc, {
+      outPath: path.join(tmp, "js_only_false.vspk3"),
+      nativeBin: false,
+      preferNative: false,
+    });
+    assert.equal(jsProtFalse.artifact.vaultBackend, "js-fallback");
+    const jsProtTrue = await auto.protectTarget(jsOnlySrc, {
+      outPath: path.join(tmp, "js_only_true.vspk3"),
+      nativeBin: true,
+      preferNative: false,
+    });
+    assert.equal(jsProtTrue.artifact.vaultBackend, "js-fallback");
+
+    // 4. Real non-zero native CLI exit is propagated (not masked by pure-JS fallback),
+    //    while ENOENT falls back to pure-JS cleanly when requireNative is false
+    const enoentRes = auto.sealVspk3V2File(
+      keyHex,
+      "data-ai",
+      "weights.bin",
+      "ctx-1",
+      plainPath,
+      path.join(tmp, "enoent.vspk3"),
+      { nativeCliBin: path.join(tmp, "missing-vibe-slayer-bin") }
+    );
+    assert.equal(enoentRes.backend, "js-fallback");
+
+    if (process.platform !== "win32") {
+      const failingBin = path.join(tmp, "failing-vibe-slayer");
+      fs.writeFileSync(failingBin, "#!/bin/sh\necho 'simulated native failure' >&2\nexit 2\n", { mode: 0o755 });
+      assert.throws(
+        () =>
+          auto.sealVspk3V2File(
+            keyHex,
+            "data-ai",
+            "weights.bin",
+            "ctx-1",
+            plainPath,
+            path.join(tmp, "fail_seal.vspk3"),
+            { nativeCliBin: failingBin }
+          ),
+        /NATIVE_VAULT_SEAL_FAILED:.*simulated native failure/
+      );
+      assert.throws(
+        () =>
+          auto.unsealVspk3V2File(
+            keyHex,
+            "data-ai",
+            "weights.bin",
+            "ctx-1",
+            jsSealedPath,
+            path.join(tmp, "fail_unseal.bin"),
+            { nativeCliBin: failingBin }
+          ),
+        /NATIVE_VAULT_UNSEAL_FAILED:.*simulated native failure/
+      );
+    }
+
+    // 5. unsealTarget stages atomically and preserves pre-existing destination file on SHA-256 mismatch
+    const preserveSrc = path.join(tmp, "preserve.js");
+    fs.writeFileSync(preserveSrc, "export const answer = 99;\n");
+    const preserveProt = await auto.protectTarget(preserveSrc, {
+      outPath: path.join(tmp, "preserve.js.vspk3"),
+    });
+    const keysData = JSON.parse(fs.readFileSync(preserveProt.keysFile, "utf8"));
+    keysData.artifacts[preserveProt.artifact.outputSha256].originalSha256 = "0".repeat(64);
+    fs.writeFileSync(preserveProt.keysFile, JSON.stringify(keysData, null, 2));
+
+    const existingDestDir = path.join(tmp, "dest-dir");
+    fs.mkdirSync(existingDestDir);
+    const existingDest = path.join(existingDestDir, "important.js");
+    const sentinelContent = "PRE_EXISTING_USER_FILE_MUST_SURVIVE";
+    fs.writeFileSync(existingDest, sentinelContent, "utf8");
+
+    assert.throws(
+      () =>
+        auto.unsealTarget(preserveProt.outputPath, {
+          outPath: existingDest,
+          keysFile: preserveProt.keysFile,
+        }),
+      /SHA-256 mismatch/
+    );
+    assert.equal(fs.readFileSync(existingDest, "utf8"), sentinelContent);
+    assert.deepEqual(fs.readdirSync(existingDestDir), ["important.js"]);
+
+    // 6. When opts.plainBuf is provided, sealVspk3V2File seals that exact immutable snapshot
+    //    even if the file on disk was concurrently modified (no TOCTOU mismatch with metadata).
+    const nativeBin = auto.ensureNativeBinary();
+    const racePath = path.join(tmp, "race.bin");
+    fs.writeFileSync(racePath, Buffer.from("DISK_MUTATED_AFTER_SNAPSHOT"));
+    const snapshotBytes = Buffer.from("IMMUTABLE_SNAPSHOT_BYTES_0123456789");
+    const snapOut = path.join(tmp, "snap.vspk3");
+    const snapRes = auto.sealVspk3V2File(keyHex, "data-ai", "race.bin", "ctx-snap", racePath, snapOut, {
+      plainBuf: snapshotBytes,
+      ...(nativeBin ? { nativeCliBin: nativeBin } : {}),
+    });
+    if (nativeBin) assert.equal(snapRes.backend, "native-cli");
+    const recoveredSnap = auto.unsealVspk3V2Buffer(
+      keyHex,
+      "data-ai",
+      "race.bin",
+      "ctx-snap",
+      fs.readFileSync(snapOut)
+    );
+    assert.deepEqual(recoveredSnap, snapshotBytes);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

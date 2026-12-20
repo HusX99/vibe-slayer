@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Native Binaries & SDKs](./native-binaries-and-sdks.md)
 
-`vibe-slayer` (`v2.5.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
+`vibe-slayer` (`v2.6.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
 
 ## Global output and animation options
 
@@ -127,6 +127,8 @@ vibe-slayer serve <BUNDLE.vsweb> [OPTIONS]
 | `--allow-anonymous-public-site` | off | Explicit opt-in for public sites that do not require bearer tokens |
 | `--no-spa-fallback` | off | Return `404` on unknown routes instead of serving the SPA bootstrap shell |
 | `--mode <MODE>` | `observe` | Non-blocking guard mode (`off` or `observe`) |
+| `--trust-proxy <CIDR>` | none | Repeatable trusted reverse-proxy IP range (CIDR) for `X-Forwarded-For` rate limiting |
+| `--require-veilbreak-key <SECRET>` | none | Require valid `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) MAC on sensitive fetch routes (`POST /__vibeslayer/lease` and `GET /assets/*`) while keeping `/`, `/__vibeslayer/loader.js`, `/healthz`, and SPA shell routes reachable for VeilBreak gate injection (>= 32 UTF-8 bytes; prefer `VS_VEILBREAK_KEY` env var over CLI argv) |
 
 You must specify either `--auth-key-file` (for private apps) or `--allow-anonymous-public-site` (for public sites). `serve` refuses to start if neither is set.
 
@@ -175,6 +177,7 @@ vibe-slayer serve-3d <GLB_OR_DIR> [OPTIONS]
 | `--max-sphere-coverage <FLOAT>` | `0.35` | Max fraction of 192 view-sphere bins per session (slows 3D reconstruction) |
 | `--disable-perturbation` | off | Turn off subtle camera jitter (used to disrupt 3D reconstruction tools) |
 | `--trust-proxy <CIDR>` | none | Repeatable trusted reverse-proxy IP range (CIDR), for example `10.0.0.0/8` |
+| `--require-veilbreak-key <SECRET>` | none | Require valid `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) MAC on protected 3D API routes (exempting `/healthz`, `/v1/embed/vs-3d-viewer.js`, `/v1/models/{id}/poster`, and CORS `OPTIONS` preflight; >= 32 UTF-8 bytes; prefer `VS_VEILBREAK_KEY` env var over CLI argv) |
 | `--jpeg-quality <60..95>` | `84` | Rendered frame JPEG quality |
 
 ### `trace-3d`

@@ -1,8 +1,16 @@
-import type { AutoProtectModule } from "./index.js";
+import type {
+  AutoProtectModule,
+  Vspk3FileDelegationOptions,
+  Vspk3FileDelegationResult,
+} from "./index.js";
+
+export type { Vspk3FileDelegationOptions, Vspk3FileDelegationResult };
 
 export declare const WORKSPACE_ROOT: AutoProtectModule["WORKSPACE_ROOT"];
 export declare const NATIVE_BIN: AutoProtectModule["NATIVE_BIN"];
 export declare const ensureNativeBinary: AutoProtectModule["ensureNativeBinary"];
+export declare const sealVspk3V2File: AutoProtectModule["sealVspk3V2File"];
+export declare const unsealVspk3V2File: AutoProtectModule["unsealVspk3V2File"];
 export declare const sealVspk3V2Buffer: AutoProtectModule["sealVspk3V2Buffer"];
 export declare const unsealVspk3V2Buffer: AutoProtectModule["unsealVspk3V2Buffer"];
 export declare const scanSecretsInBuffer: AutoProtectModule["scanSecretsInBuffer"];

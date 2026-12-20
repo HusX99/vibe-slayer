@@ -1,8 +1,8 @@
-# `vibeslayer-policy-kit` (`v2.5.0`)
+# `vibeslayer-policy-kit` (`v2.6.0`)
 
 [Back to README](../README.md) | [Web & Web Components Guide](../docs/web-and-web-components.md)
 
-`vibeslayer-policy-kit` is a zero-dependency Node.js (`>= 20`) policy gateway that keeps sensitive business logic, pricing rules, and data on your server while validating every call's inputs, origin, and session grant. Includes optional `antiStealth` checks (`off`, `observe`, `balanced`, `strict`) to block headless and anti-detect browsers.
+`vibeslayer-policy-kit` is a zero-dependency Node.js (`>= 20`) policy gateway that keeps sensitive business logic, pricing rules, and data on your server while validating every call's inputs, origin, and session grant. Supports cryptographic [VeilBreak](https://github.com/HusX99/veilbreak) upstream handoff verification (`veilbreakKey` / `verifyVeilBreakHandoff`), plus legacy standalone `antiStealth` checks (`off`, `observe`, `balanced`, `strict`).
 
 ## Protection modes
 
@@ -39,6 +39,25 @@ const policy = definePolicy({
 });
 
 const gateway = createGateway(policy); // Mount with createNodeMiddleware or createFetchHandler
+```
+
+## VeilBreak upstream handoff (`veilbreakKey` / `verifyVeilBreakHandoff`)
+
+When fronting the gateway with [VeilBreak](https://github.com/HusX99/veilbreak), configure `veilbreakKey` on `definePolicy` (matching VeilBreak's `>= 32`-byte `VEILBREAK_UPSTREAM_SIGN_KEY`) or call `verifyVeilBreakHandoff(key, headerValue, method, urlPath)` directly:
+
+- Every `POST` action request is verified in constant time against `X-VeilBreak-Verified` (`VB_VERIFIED_V1`: `v1.<ts>.<hmac_sha256_hex>`, `+-30s` skew window) **before** action lookup, origin checks, or body buffering — unauthenticated calls fail closed with `403 VEILBREAK_HANDOFF_DENIED`.
+- Pure browser CORS `OPTIONS` preflights remain exempt (they validate `allowedOrigins` and return `204` without executing any action handler).
+- Standalone `antiStealth` header/attestation heuristics are legacy/deprecated when fronted by VeilBreak + `veilbreakKey` (a valid `X-VeilBreak-Verified` handoff short-circuits them automatically).
+
+```js
+const { definePolicy, verifyVeilBreakHandoff } = require("vibeslayer-policy-kit");
+
+const policy = definePolicy({
+  enabled: true,
+  signingSecret: process.env.POLICY_SECRET,
+  veilbreakKey: process.env.VS_VEILBREAK_KEY, // >= 32 UTF-8 bytes
+  actions: { /* ... */ },
+});
 ```
 
 ## Security comparison

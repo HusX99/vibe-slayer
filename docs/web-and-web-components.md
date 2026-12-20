@@ -23,7 +23,7 @@ sequenceDiagram
 
 - `GET /` returns only a small bootstrap page without your site's HTML, CSS, or JS.
 - Assets on disk and over the wire stay encrypted inside the `.vsweb` archive (`AES-256-GCM` per asset, with an authenticated manifest).
-- Each browser session requests a temporary key from `POST /__vibeslayer/lease` and decrypts assets in memory with WebCrypto.
+- Each browser session requests a temporary key from `POST /__vibeslayer/lease` and decrypts assets in memory with WebCrypto (or inside private WASM memory with the independent [`vs-web-wasm`](../crates/vs-web-wasm/README.md) browser vault crate).
 - Deep links in SPAs fall back to the loader page automatically (pass `--no-spa-fallback` to return `404` for unknown routes instead).
 
 ## 2. Quickstart
@@ -88,7 +88,7 @@ Run `vibe-slayer audit-ux <PATH> --strict` before deploying to check four rules 
 
 `vibe-slayer serve` handles encryption and lease delivery (`--mode observe` logs checks without blocking visitors by default). To actively block automated browsers, API replay tools, and scrapers in front of your site:
 
-- Put **[VeilBreak](https://github.com/HusX99/veilbreak)** in front to block Playwright, Puppeteer, Firecrawl, Selenium, and anti-detect browsers (such as CloakBrowser) while staying silent for normal humans and social in-app browsers.
+- Put **[VeilBreak](https://github.com/HusX99/veilbreak)** in front to block Playwright, Puppeteer, Firecrawl, Selenium, and anti-detect browsers (such as CloakBrowser) while staying silent for normal humans and social in-app browsers. Pair `VEILBREAK_UPSTREAM_SIGN_KEY` on `veilbreak protect --mode balanced --paths /__vibeslayer/lease,/assets` with `VS_VEILBREAK_KEY` on `vibe-slayer serve` (see [`docker-compose.yml`](../docker-compose.yml)): initial HTML shell routes (`/`, `/__vibeslayer/loader.js`, `/healthz`, and SPA fallback) stay reachable so VeilBreak can inject its gate script, while `POST /__vibeslayer/lease` and `GET /assets/*` fail closed (`403`) without a valid `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) MAC.
 - Put **[ProxySnare](https://github.com/HusX99/proxysnare)** in front to block Burp Suite, Caido Repeater, `curl`, and API tampering.
 - Need help picking the right combination? Use the bundled AI agent skill at [`skills/vibe-slayer/SKILL.md`](../skills/vibe-slayer/SKILL.md).
 

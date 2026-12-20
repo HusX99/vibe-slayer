@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) | [Security Policy](../SECURITY.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Vision & Benchmarks](./vision-and-benchmarks.md)
 
-This page explains what VibeSlayer stops, when to pair it with [ProxySnare](https://github.com/HusX99/proxysnare) and [VeilBreak](https://github.com/HusX99/veilbreak), and where client-side protection ends.
+This page is the canonical reference for what VibeSlayer stops, when to pair it with [ProxySnare](https://github.com/HusX99/proxysnare) and [VeilBreak](https://github.com/HusX99/veilbreak), and where client-side protection ends. For throughput figures, bundle sizes, and baseline comparisons, see [Vision & Benchmarks](./vision-and-benchmarks.md).
 
 ## 1. What each attacker sees
 
@@ -27,10 +27,11 @@ Keep this rule simple:
 2. **Privacy browsers and open DevTools (Node.js SDK `antiStealth`):** Setting `antiStealth: "strict"` in `vibeslayer-suite` or `vibeslayer-policy-kit` can block Tor Browser, Brave Aggressive Shields, Firefox `privacy.resistFingerprinting`, or open DevTools. Use `balanced` or `off` if your audience relies on those tools.
 3. **Root access on the decryption host:** Userspace memory hardening (such as `vs_harden_process()` setting `PR_SET_DUMPABLE=0` on Linux) raises the bar against casual dumps, but an attacker with `root` or kernel privileges on the same machine can still inspect live RAM.
 4. **3D watermark limits:** `trace-3d` survives crops, scaling, and normal JPEG recompression, but heavy blurring, extreme downscaling, or painting over the image will reduce recovery confidence.
+5. **Client-side & native kit boundary:** No client-side tool can make JavaScript, native binaries, or local pixels mathematically unreadable to an attacker who owns the device and holds a valid lease key during an authorized session (for example, the native kit's live `PF_X` code hash stops binary patching and breakpoint injection, not offline decryption by someone who already has the unmodified binary and lease key).
 
 For vulnerability reporting and the full list of security invariants, see [SECURITY.md](../SECURITY.md).
 
-## 4. Reproducing tests and benchmarks locally
+## 4. Verifying security tests locally
 
 ```bash
 # Rust workspace lint and tests (safe Rust, zero unsafe)
@@ -51,3 +52,5 @@ npm test --prefix vibeslayer-suite
 npm test --prefix vibeslayer-policy-kit
 VS_REQUIRE_NATIVE=1 node skills/vibe-slayer/scripts/self-test.js
 ```
+
+For measured throughput, size footprints, and `npm run bench` commands, see [Vision & Benchmarks](./vision-and-benchmarks.md).

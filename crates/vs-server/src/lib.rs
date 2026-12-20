@@ -13,11 +13,201 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::{IpAddr, SocketAddr};
+use std::borrow::Cow;
+use std::net::IpAddr;
+#[cfg(any(feature = "web", feature = "3d"))]
+use std::net::SocketAddr;
+#[cfg(any(feature = "web", feature = "3d"))]
+use std::sync::Arc;
 
+#[cfg(any(feature = "web", feature = "3d"))]
 use axum::extract::{ConnectInfo, Extension};
+#[cfg(any(feature = "web", feature = "3d"))]
 use axum::http::HeaderMap;
 use ipnet::IpNet;
+
+/// HTTP header carrying the VeilBreak upstream verification MAC (`v1.<ts_unix_sec>.<mac_hex>`).
+pub const VEILBREAK_VERIFIED_HEADER: &str = "x-veilbreak-verified";
+/// Minimum UTF-8 byte length for a VeilBreak handoff shared secret.
+pub const VEILBREAK_KEY_MIN_BYTES: usize = 32;
+/// Maximum allowed clock skew (seconds) for `VB_VERIFIED_V1` handoff timestamps.
+pub const VEILBREAK_MAX_SKEW_SECS: u64 = 30;
+
+/// Validate a VeilBreak upstream handoff shared secret (must be at least 32 UTF-8 bytes).
+pub fn validate_veilbreak_key(key: &str) -> Result<(), String> {
+    if key.len() < VEILBREAK_KEY_MIN_BYTES {
+        return Err(format!(
+            "VeilBreak handoff key must be at least {VEILBREAK_KEY_MIN_BYTES} UTF-8 bytes (got {})",
+            key.len()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_veilbreak_handoff_with_key(
+    hmac_key: &vs_crypto::HmacKey,
+    header_value: &str,
+    method: &str,
+    raw_path_without_query: &str,
+    now_secs: Option<u64>,
+    max_skew_secs: u64,
+) -> bool {
+    if method.is_empty() || raw_path_without_query.is_empty() {
+        return false;
+    }
+    let mut parts = header_value.split('.');
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(ts_str) = parts.next() else {
+        return false;
+    };
+    let Some(mac_hex) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || version != "v1" {
+        return false;
+    }
+    if ts_str.is_empty()
+        || ts_str.len() > 16
+        || (ts_str.len() > 1 && ts_str.starts_with('0'))
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(ts) = ts_str.parse::<u64>() else {
+        return false;
+    };
+    if mac_hex.len() != 64
+        || !mac_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    let mut provided_mac = [0u8; 32];
+    if hex::decode_to_slice(mac_hex, &mut provided_mac).is_err() {
+        return false;
+    }
+    let now = now_secs.unwrap_or_else(vs_crypto::now_unix_secs);
+    if now == u64::MAX || now.abs_diff(ts) > max_skew_secs {
+        return false;
+    }
+    let method_upper: Cow<'_, str> = if method.bytes().any(|b| b.is_ascii_lowercase()) {
+        Cow::Owned(method.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(method)
+    };
+
+    hmac_key
+        .verify_parts(
+            &[
+                b"VB_VERIFIED_V1|",
+                ts_str.as_bytes(),
+                b"|",
+                method_upper.as_bytes(),
+                b"|",
+                raw_path_without_query.as_bytes(),
+            ],
+            &provided_mac,
+        )
+        .is_ok()
+}
+
+/// Verify a `VB_VERIFIED_V1` `X-VeilBreak-Verified` header value in constant time.
+///
+/// Wire contract:
+/// - Value: `v1.<ts_unix_sec>.<mac_hex>` (exact, no leading/trailing whitespace)
+/// - `ts_unix_sec`: 1..16 ASCII base-10 digits (no leading zeros except `"0"`) within `max_skew_secs` of `now_secs`
+/// - `mac_hex`: 64 lowercase hex chars of
+///   `HMAC-SHA256(UTF8(key), UTF8("VB_VERIFIED_V1|" + ts + "|" + METHOD_UPPER + "|" + raw_path_without_query))`
+pub fn verify_veilbreak_handoff(
+    key: &str,
+    header_value: &str,
+    method: &str,
+    raw_path_without_query: &str,
+    now_secs: Option<u64>,
+    max_skew_secs: u64,
+) -> bool {
+    if key.len() < VEILBREAK_KEY_MIN_BYTES {
+        return false;
+    }
+    let hmac_key = vs_crypto::HmacKey::from_slice(key.as_bytes());
+    verify_veilbreak_handoff_with_key(
+        &hmac_key,
+        header_value,
+        method,
+        raw_path_without_query,
+        now_secs,
+        max_skew_secs,
+    )
+}
+
+#[cfg(any(feature = "web", feature = "3d"))]
+pub(crate) struct VeilBreakVerifier {
+    hmac_key: Option<vs_crypto::HmacKey>,
+}
+
+#[cfg(any(feature = "web", feature = "3d"))]
+impl VeilBreakVerifier {
+    pub(crate) fn new(secret: &str) -> Self {
+        let hmac_key = (secret.len() >= VEILBREAK_KEY_MIN_BYTES)
+            .then(|| vs_crypto::HmacKey::from_slice(secret.as_bytes()));
+        Self { hmac_key }
+    }
+}
+
+#[cfg(any(feature = "web", feature = "3d"))]
+pub(crate) async fn veilbreak_handoff_middleware(
+    axum::extract::State(verifier): axum::extract::State<Arc<VeilBreakVerifier>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(ref hmac_key) = verifier.hmac_key else {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    };
+    let path = req.uri().path();
+    let method = req.method();
+    let mut hdrs = req.headers().get_all(VEILBREAK_VERIFIED_HEADER).iter();
+    let Some(first) = hdrs.next() else {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    };
+    if hdrs.next().is_some() {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(val) = first.to_str() else {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    };
+    if !verify_veilbreak_handoff_with_key(
+        hmac_key,
+        val,
+        method.as_str(),
+        path,
+        None,
+        VEILBREAK_MAX_SKEW_SECS,
+    ) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    let mut resp = next.run(req).await;
+    // Prevent shared/CDN caches from reusing VeilBreak-gated responses without re-verifying X-VeilBreak-Verified.
+    let hdrs = resp.headers_mut();
+    if let Some(cc) = hdrs.get(axum::http::header::CACHE_CONTROL) {
+        if let Ok(cc_str) = cc.to_str() {
+            let lower = cc_str.to_ascii_lowercase();
+            if lower.contains("public") {
+                let replacement = if lower.contains("immutable") {
+                    axum::http::HeaderValue::from_static("private, max-age=31536000, immutable")
+                } else {
+                    axum::http::HeaderValue::from_static("private, no-store")
+                };
+                hdrs.insert(axum::http::header::CACHE_CONTROL, replacement);
+            }
+        }
+    }
+    resp
+}
 
 /// Resolve true client IP by walking `X-Forwarded-For` right-to-left skipping trusted proxy CIDRs.
 /// Fails closed to `peer` if any forwarded hop is malformed/unparseable.
@@ -45,6 +235,7 @@ pub fn resolve_client_ip(
     peer
 }
 
+#[cfg(any(feature = "web", feature = "3d"))]
 pub(crate) fn extract_xff_client_ip(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
@@ -106,16 +297,21 @@ mod server_3d {
         verify_session_grant, AeadAlg, SecretKey32, SessionAead, SessionGrantClaims,
     };
     use vs_watermark::WatermarkEngine;
+    use zeroize::Zeroizing;
 
     const DEFAULT_CSP_PREFIX: &str =
         "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; frame-ancestors ";
 
     /// Configuration for the multi-SKU server-rendered 3D streaming server.
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     pub struct Server3dConfig {
         pub wm_key: SecretKey32,
         /// Optional HMAC-SHA256 signing key (MUST be separate from `wm_key` in production).
         pub auth_signing_key: Option<SecretKey32>,
+        /// Optional shared secret (>= 32 UTF-8 bytes) requiring `X-VeilBreak-Verified` (`VB_VERIFIED_V1`)
+        /// on protected 3D API routes (exempting `/healthz`, `/v1/embed/vs-3d-viewer.js`,
+        /// `/v1/models/{id}/poster`, and CORS `OPTIONS` preflights).
+        pub require_veilbreak_key: Option<Arc<Zeroizing<String>>>,
         /// Allow unauthenticated `/v1/forensics/trace` calls (ONLY for local tests; default `false`).
         pub allow_unauthenticated_trace: bool,
         /// Allowed CORS origins. Empty fails closed (same-origin) unless `allow_any_origin` is true.
@@ -139,11 +335,43 @@ mod server_3d {
         pub trusted_proxies: Vec<IpNet>,
     }
 
+    impl std::fmt::Debug for Server3dConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Server3dConfig")
+                .field("wm_key", &self.wm_key)
+                .field("auth_signing_key", &self.auth_signing_key)
+                .field(
+                    "require_veilbreak_key",
+                    &self.require_veilbreak_key.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field(
+                    "allow_unauthenticated_trace",
+                    &self.allow_unauthenticated_trace,
+                )
+                .field("allowed_origins", &self.allowed_origins)
+                .field("allow_any_origin", &self.allow_any_origin)
+                .field("frame_ancestors", &self.frame_ancestors)
+                .field("max_sphere_coverage", &self.max_sphere_coverage)
+                .field("anti_3dgs", &self.anti_3dgs)
+                .field("max_concurrent_renders", &self.max_concurrent_renders)
+                .field("max_concurrent_traces", &self.max_concurrent_traces)
+                .field("max_sessions", &self.max_sessions)
+                .field("max_sessions_per_subject", &self.max_sessions_per_subject)
+                .field("max_width", &self.max_width)
+                .field("max_height", &self.max_height)
+                .field("jpeg_quality", &self.jpeg_quality)
+                .field("session_ttl", &self.session_ttl)
+                .field("trusted_proxies", &self.trusted_proxies)
+                .finish()
+        }
+    }
+
     impl Server3dConfig {
         pub fn new(wm_key: SecretKey32) -> Self {
             Self {
                 wm_key,
                 auth_signing_key: None,
+                require_veilbreak_key: None,
                 allow_unauthenticated_trace: false,
                 allowed_origins: Vec::new(),
                 allow_any_origin: false,
@@ -162,6 +390,16 @@ mod server_3d {
                 session_ttl: Duration::from_secs(900),
                 trusted_proxies: Vec::new(),
             }
+        }
+
+        pub fn with_require_veilbreak_key(
+            mut self,
+            key: impl Into<String>,
+        ) -> Result<Self, String> {
+            let key = Zeroizing::new(key.into());
+            crate::validate_veilbreak_key(key.as_str())?;
+            self.require_veilbreak_key = Some(Arc::new(key));
+            Ok(self)
         }
     }
 
@@ -259,7 +497,13 @@ mod server_3d {
                 .retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(120));
         }
 
-        fn allow_rate(&mut self, key: &str, capacity: f64, refill_per_sec: f64, now: Instant) -> bool {
+        fn allow_rate(
+            &mut self,
+            key: &str,
+            capacity: f64,
+            refill_per_sec: f64,
+            now: Instant,
+        ) -> bool {
             if self.rate_buckets.len() >= MAX_RATE_BUCKETS && !self.rate_buckets.contains_key(key) {
                 if now.duration_since(self.last_rate_prune) >= Duration::from_secs(10) {
                     self.last_rate_prune = now;
@@ -270,10 +514,13 @@ mod server_3d {
                     return false;
                 }
             }
-            let b = self.rate_buckets.entry(key.to_string()).or_insert(RateBucket {
-                tokens: capacity,
-                last_refill: now,
-            });
+            let b = self
+                .rate_buckets
+                .entry(key.to_string())
+                .or_insert(RateBucket {
+                    tokens: capacity,
+                    last_refill: now,
+                });
             let elapsed = now.duration_since(b.last_refill).as_secs_f64();
             b.tokens = (b.tokens + elapsed * refill_per_sec).min(capacity);
             b.last_refill = now;
@@ -486,7 +733,9 @@ mod server_3d {
     }
 
     async fn handle_health() -> impl IntoResponse {
-        Json(serde_json::json!({ "ok": true, "service": "vs-server", "version": env!("CARGO_PKG_VERSION") }))
+        Json(
+            serde_json::json!({ "ok": true, "service": "vs-server", "version": env!("CARGO_PKG_VERSION") }),
+        )
     }
 
     async fn handle_list_models(State(st): State<App3dState>) -> impl IntoResponse {
@@ -537,10 +786,7 @@ mod server_3d {
 
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-        resp_headers.insert(
-            X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
+        resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         resp_headers.insert(
             CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=86400, stale-while-revalidate=604800"),
@@ -559,8 +805,13 @@ mod server_3d {
         headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
         let require_auth = st.cfg.auth_signing_key.is_some();
-        let claims =
-            check_bearer_auth(&st.cfg, &headers, Some(&asset_id), "stream:3d", require_auth)?;
+        let claims = check_bearer_auth(
+            &st.cfg,
+            &headers,
+            Some(&asset_id),
+            "stream:3d",
+            require_auth,
+        )?;
         if !st.catalog.contains(&asset_id) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -596,14 +847,15 @@ mod server_3d {
                     }
                 }
                 let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
-                let entry = inner
-                    .subject_budgets
-                    .entry(subj_key)
-                    .or_insert_with(|| SubjectBudgetEntry {
-                        budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
-                        turntable_mask: 0,
-                        expires_at: now + budget_ttl,
-                    });
+                let entry =
+                    inner
+                        .subject_budgets
+                        .entry(subj_key)
+                        .or_insert_with(|| SubjectBudgetEntry {
+                            budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
+                            turntable_mask: 0,
+                            expires_at: now + budget_ttl,
+                        });
                 if entry.expires_at <= now {
                     entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
                     entry.turntable_mask = 0;
@@ -705,15 +957,7 @@ mod server_3d {
             let _p = permit;
             let scene = catalog.get_scene(&asset_for_render)?;
             render_watermarked_jpeg_with_engine(
-                &scene,
-                cam,
-                512,
-                320,
-                &wm_engine,
-                buyer_id,
-                &proj_seed,
-                anti_3dgs,
-                jpeg_q,
+                &scene, cam, 512, 320, &wm_engine, buyer_id, &proj_seed, anti_3dgs, jpeg_q,
             )
         })
         .await
@@ -893,10 +1137,7 @@ mod server_3d {
 
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        resp_headers.insert(
-            X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
+        resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         Ok((
             StatusCode::OK,
             resp_headers,
@@ -972,41 +1213,40 @@ mod server_3d {
             };
             // Secondary subject+asset spherical budget defeats multi-session 3DGS sweeps (HIGH-04)
             let subj_key = (subject_key, asset_id.clone());
-            let subj_degraded = if !inner.subject_budgets.contains_key(&subj_key)
-                && inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS
-            {
-                inner.subject_budgets.retain(|_, b| b.expires_at > now);
-                if inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS {
-                    true
+            let subj_degraded =
+                if !inner.subject_budgets.contains_key(&subj_key)
+                    && inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS
+                {
+                    inner.subject_budgets.retain(|_, b| b.expires_at > now);
+                    if inner.subject_budgets.len() >= MAX_SUBJECT_BUDGETS {
+                        true
+                    } else {
+                        let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
+                        let entry = inner.subject_budgets.entry(subj_key).or_insert_with(|| {
+                            SubjectBudgetEntry {
+                                budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
+                                turntable_mask: 0,
+                                expires_at: now + budget_ttl,
+                            }
+                        });
+                        entry.budget.record(cam).is_err()
+                    }
                 } else {
                     let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
-                    let entry = inner
-                        .subject_budgets
-                        .entry(subj_key)
-                        .or_insert_with(|| SubjectBudgetEntry {
+                    let entry = inner.subject_budgets.entry(subj_key).or_insert_with(|| {
+                        SubjectBudgetEntry {
                             budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
                             turntable_mask: 0,
                             expires_at: now + budget_ttl,
-                        });
-                    entry.budget.record(cam).is_err()
-                }
-            } else {
-                let budget_ttl = st.cfg.session_ttl.saturating_mul(2);
-                let entry = inner
-                    .subject_budgets
-                    .entry(subj_key)
-                    .or_insert_with(|| SubjectBudgetEntry {
-                        budget: ViewCoverageBudget::new(st.cfg.max_sphere_coverage),
-                        turntable_mask: 0,
-                        expires_at: now + budget_ttl,
+                        }
                     });
-                if entry.expires_at <= now {
-                    entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
-                    entry.turntable_mask = 0;
-                    entry.expires_at = now + budget_ttl;
-                }
-                entry.budget.record(cam).is_err()
-            };
+                    if entry.expires_at <= now {
+                        entry.budget = ViewCoverageBudget::new(st.cfg.max_sphere_coverage);
+                        entry.turntable_mask = 0;
+                        entry.expires_at = now + budget_ttl;
+                    }
+                    entry.budget.record(cam).is_err()
+                };
             (buyer_id, proj_seed, aead, sess_degraded || subj_degraded)
         };
 
@@ -1065,10 +1305,7 @@ mod server_3d {
 
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        resp_headers.insert(
-            X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
+        resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         resp_headers.insert(
             CONTENT_SECURITY_POLICY,
             csp_header_value(&st.cfg.frame_ancestors),
@@ -1360,11 +1597,11 @@ mod server_3d {
             CONTENT_TYPE,
             HeaderValue::from_static("application/javascript; charset=utf-8"),
         );
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         headers.insert(
-            X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=3600"),
         );
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
         headers.insert(
             CONTENT_SECURITY_POLICY,
             csp_header_value(&st.cfg.frame_ancestors),
@@ -1374,10 +1611,14 @@ mod server_3d {
 
     /// Build the hardened async Tokio/Axum router for multi-SKU 3D pixel streaming.
     pub fn build_3d_router(state: App3dState) -> Router {
-        let mut router = Router::new()
-            .route("/healthz", get(handle_health))
+        let veilbreak_verifier = state
+            .cfg
+            .require_veilbreak_key
+            .as_ref()
+            .map(|k| Arc::new(crate::VeilBreakVerifier::new(k.as_str())));
+
+        let mut gated_routes = Router::new()
             .route("/v1/models", get(handle_list_models))
-            .route("/v1/models/{asset_id}/poster", get(handle_poster))
             .route(
                 "/v1/models/{asset_id}/turntable/{angle_idx}",
                 get(handle_turntable),
@@ -1393,13 +1634,23 @@ mod server_3d {
             .route(
                 "/v1/forensics/trace",
                 post(handle_forensics_trace).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-            )
-            .route("/v1/embed/vs-3d-viewer.js", get(handle_embed_js))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(20),
-            ));
+            );
 
+        if let Some(verifier) = veilbreak_verifier {
+            gated_routes = gated_routes.layer(axum::middleware::from_fn_with_state(
+                verifier,
+                crate::veilbreak_handoff_middleware,
+            ));
+        }
+
+        let mut router = Router::new()
+            .route("/healthz", get(handle_health))
+            .route("/v1/embed/vs-3d-viewer.js", get(handle_embed_js))
+            .route("/v1/models/{asset_id}/poster", get(handle_poster))
+            .merge(gated_routes);
+
+        // Attach CorsLayer OUTSIDE veilbreak_handoff_middleware so browser OPTIONS preflights
+        // succeed for allowlisted origins without requiring an X-VeilBreak-Verified header.
         if !state.cfg.allowed_origins.is_empty() {
             let vals: Vec<HeaderValue> = state
                 .cfg
@@ -1420,7 +1671,12 @@ mod server_3d {
             router = router.layer(cors);
         }
 
-        router.with_state(state)
+        router
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(20),
+            ))
+            .with_state(state)
     }
 
     #[cfg(test)]
@@ -1436,13 +1692,13 @@ mod server_3d {
 
         #[test]
         fn trusted_proxy_cidr_resolution_prevents_xff_spoofing() {
-            let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap(), "172.16.0.0/12".parse().unwrap()];
+            let trusted: Vec<IpNet> = vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "172.16.0.0/12".parse().unwrap(),
+            ];
             let peer = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
-            let resolved = resolve_client_ip(
-                peer,
-                Some("1.2.3.4, 203.0.113.42, 172.18.0.5"),
-                &trusted,
-            );
+            let resolved =
+                resolve_client_ip(peer, Some("1.2.3.4, 203.0.113.42, 172.18.0.5"), &trusted);
             assert_eq!(resolved, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)));
 
             let untrusted_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
@@ -1550,8 +1806,12 @@ mod server_3d {
             .await;
             let init_json: serde_json::Value = serde_json::from_slice(&init_raw).unwrap();
             let sid = init_json["session_id"].as_str().unwrap().to_string();
-            let srv_pub_bytes = B64.decode(init_json["server_pub_b64"].as_str().unwrap()).unwrap();
-            let salt = B64.decode(init_json["hkdf_salt_b64"].as_str().unwrap()).unwrap();
+            let srv_pub_bytes = B64
+                .decode(init_json["server_pub_b64"].as_str().unwrap())
+                .unwrap();
+            let salt = B64
+                .decode(init_json["hkdf_salt_b64"].as_str().unwrap())
+                .unwrap();
             let info = init_json["hkdf_info"].as_str().unwrap().as_bytes();
             let expected_bid = init_json["buyer_id_hex"].as_str().unwrap().to_string();
 
@@ -1626,7 +1886,8 @@ mod server_3d {
         }
 
         #[tokio::test]
-        async fn origin_allowlist_enforced_without_auth_key_and_authenticated_turntable_traces_per_buyer() {
+        async fn origin_allowlist_enforced_without_auth_key_and_authenticated_turntable_traces_per_buyer(
+        ) {
             let fixture = StdPath::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../vibeslayer-native-core/tests/fixtures/sample_mesh.glb");
             if !fixture.exists() {
@@ -1692,8 +1953,13 @@ mod server_3d {
             .await;
             assert_eq!(st_bad_frm, 403);
 
-            let (st_bad_tt, _) =
-                http_get_raw(addr1, "/v1/models/hero-sku/turntable/0", None, Some("https://evil.example")).await;
+            let (st_bad_tt, _) = http_get_raw(
+                addr1,
+                "/v1/models/hero-sku/turntable/0",
+                None,
+                Some("https://evil.example"),
+            )
+            .await;
             assert_eq!(st_bad_tt, 403);
             srv1.abort();
 
@@ -1774,11 +2040,22 @@ mod server_3d {
                 http_get_raw(addr2, "/v1/models/hero-sku/turntable/0", Some(&tok_b), None).await;
             assert_eq!(st_a, 200);
             assert_eq!(st_b, 200);
-            assert_ne!(jpg_a, jpg_b, "authenticated turntables must not share cached bytes across buyers");
+            assert_ne!(
+                jpg_a, jpg_b,
+                "authenticated turntables must not share cached bytes across buyers"
+            );
 
-            let (st_bad_aud, _) =
-                http_post_raw(addr2, "/v1/forensics/trace", &jpg_a, Some(&tok_trace_bad_aud)).await;
-            assert_eq!(st_bad_aud, 403, "forensics:trace grant with non-allowlisted aud must be rejected");
+            let (st_bad_aud, _) = http_post_raw(
+                addr2,
+                "/v1/forensics/trace",
+                &jpg_a,
+                Some(&tok_trace_bad_aud),
+            )
+            .await;
+            assert_eq!(
+                st_bad_aud, 403,
+                "forensics:trace grant with non-allowlisted aud must be rejected"
+            );
 
             let (st_ta, tr_a_raw) =
                 http_post_raw(addr2, "/v1/forensics/trace", &jpg_a, Some(&tok_trace)).await;
@@ -1807,13 +2084,167 @@ mod server_3d {
                     break;
                 }
             }
-            assert!(hit_budget_cap, "expected subject ViewCoverageBudget cap on turntable sweep");
+            assert!(
+                hit_budget_cap,
+                "expected subject ViewCoverageBudget cap on turntable sweep"
+            );
             // Another buyer on the same IP still has an independent subject budget
             let (st_b_next, _) =
                 http_get_raw(addr2, "/v1/models/hero-sku/turntable/1", Some(&tok_b), None).await;
             assert_eq!(st_b_next, 200);
 
             srv2.abort();
+        }
+
+        #[tokio::test]
+        async fn server_3d_router_enforces_veilbreak_handoff_with_cors_and_public_embed_exemptions()
+        {
+            let secret = "vb-test-shared-secret-32-bytes!!";
+            assert!(Server3dConfig::new(SecretKey32::generate().unwrap())
+                .with_require_veilbreak_key("too-short-31-bytes-123456789012")
+                .is_err());
+
+            let mut cfg = Server3dConfig::new(SecretKey32::generate().unwrap())
+                .with_require_veilbreak_key(secret)
+                .unwrap();
+            cfg.allowed_origins = vec!["https://shop.example".into()];
+            let app = build_3d_router(App3dState::new(AssetCatalog::new(), cfg));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            // 1. /healthz, /v1/embed/vs-3d-viewer.js (GET & HEAD), and /v1/models/{id}/poster bypass VeilBreak handoff
+            let (st_health, _) = http_get_raw(addr, "/healthz", None, None).await;
+            assert_eq!(st_health, 200);
+            let (st_embed, embed_body) =
+                http_get_raw(addr, "/v1/embed/vs-3d-viewer.js", None, None).await;
+            assert_eq!(st_embed, 200);
+            assert!(String::from_utf8_lossy(&embed_body).contains("vs-3d-viewer"));
+
+            async fn send_raw_req(addr: SocketAddr, raw: &str) -> (u16, String) {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let hdr_str = String::from_utf8_lossy(&resp[..hdr_end]).into_owned();
+                let status = hdr_str
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+                (status, hdr_str)
+            }
+
+            let (st_embed_head, _) = send_raw_req(
+                addr,
+                "HEAD /v1/embed/vs-3d-viewer.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(st_embed_head, 200);
+
+            // Unknown model poster returns 404 (not 403), proving it bypassed veilbreak_handoff_middleware
+            let (st_poster_get, _) =
+                http_get_raw(addr, "/v1/models/missing-sku/poster", None, None).await;
+            assert_eq!(st_poster_get, 404);
+            let (st_poster_head, _) = send_raw_req(
+                addr,
+                "HEAD /v1/models/missing-sku/poster HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(st_poster_head, 404);
+
+            // 1b. Cross-origin CORS OPTIONS preflight succeeds WITHOUT X-VeilBreak-Verified
+            let (st_opt, opt_hdrs) = send_raw_req(
+                addr,
+                "OPTIONS /v1/models/hero-sku/session HTTP/1.1\r\nHost: localhost\r\nOrigin: https://shop.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(st_opt, 200, "CORS preflight failed: {opt_hdrs}");
+            assert!(
+                opt_hdrs
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-origin: https://shop.example"),
+                "missing ACAO header on preflight: {opt_hdrs}"
+            );
+
+            // 2. Missing header on protected 3D API routes -> 403 fail-closed
+            let (st_missing, _) = http_get_raw(addr, "/v1/models", None, None).await;
+            assert_eq!(st_missing, 403);
+            let (st_sess_missing, _) =
+                http_post_raw(addr, "/v1/models/hero-sku/session", b"{}", None).await;
+            assert_eq!(st_sess_missing, 403);
+            let (st_frm_missing, _) =
+                http_post_raw(addr, "/v1/models/hero-sku/frame", b"{}", None).await;
+            assert_eq!(st_frm_missing, 403);
+            let (st_trc_missing, _) =
+                http_post_raw(addr, "/v1/forensics/trace", b"png", None).await;
+            assert_eq!(st_trc_missing, 403);
+            let (st_tt_missing, _) =
+                http_get_raw(addr, "/v1/models/hero-sku/turntable/0", None, None).await;
+            assert_eq!(st_tt_missing, 403);
+
+            let now = now_unix_secs();
+            let sign = |ts: u64, method: &str, path: &str| -> String {
+                let msg = format!("VB_VERIFIED_V1|{ts}|{method}|{path}");
+                let mac = vs_crypto::hmac_sha256(secret.as_bytes(), msg.as_bytes());
+                format!("v1.{ts}.{}", hex::encode(mac))
+            };
+
+            async fn send_with_vb(addr: SocketAddr, path: &str, vb_hdr: &str) -> u16 {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {vb_hdr}\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let hdr_str = String::from_utf8_lossy(&resp[..hdr_end]);
+                hdr_str
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap()
+            }
+
+            // 3. Valid handoff succeeds (including with query string, since MAC signs path without query)
+            let valid_hdr = sign(now, "GET", "/v1/models");
+            assert_eq!(
+                send_with_vb(addr, "/v1/models?page=1", &valid_hdr).await,
+                200
+            );
+
+            // 4. Tampered MAC -> 403
+            let mut tampered = valid_hdr.clone();
+            let last_ch = if tampered.ends_with('0') { '1' } else { '0' };
+            tampered.pop();
+            tampered.push(last_ch);
+            assert_eq!(send_with_vb(addr, "/v1/models", &tampered).await, 403);
+
+            // 5. Wrong path -> 403
+            let wrong_path = sign(now, "GET", "/v1/other");
+            assert_eq!(send_with_vb(addr, "/v1/models", &wrong_path).await, 403);
+
+            // 6. Wrong method -> 403
+            let wrong_method = sign(now, "POST", "/v1/models");
+            assert_eq!(send_with_vb(addr, "/v1/models", &wrong_method).await, 403);
+
+            // 7. Expired timestamp (> 30s skew) -> 403
+            let expired = sign(now.saturating_sub(31), "GET", "/v1/models");
+            assert_eq!(send_with_vb(addr, "/v1/models", &expired).await, 403);
+
+            srv.abort();
         }
 
         async fn http_post_json(
@@ -1933,3 +2364,295 @@ mod server_3d {
 
 #[cfg(feature = "3d")]
 pub use server_3d::{build_3d_router, App3dState, Server3dConfig};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod veilbreak_handoff_tests {
+    use super::*;
+
+    fn sign_vb_v1(key: &str, ts: u64, method: &str, raw_path: &str) -> String {
+        let msg = format!(
+            "VB_VERIFIED_V1|{ts}|{}|{raw_path}",
+            method.to_ascii_uppercase()
+        );
+        let mac = vs_crypto::hmac_sha256(key.as_bytes(), msg.as_bytes());
+        format!("v1.{ts}.{}", hex::encode(mac))
+    }
+
+    #[test]
+    fn key_length_validation_enforces_32_utf8_bytes() {
+        assert!(validate_veilbreak_key("").is_err());
+        assert!(validate_veilbreak_key(&"a".repeat(31)).is_err());
+        assert!(validate_veilbreak_key(&"a".repeat(32)).is_ok());
+        // 16 two-byte UTF-8 chars == 32 UTF-8 bytes
+        assert!(validate_veilbreak_key(&"é".repeat(16)).is_ok());
+        assert!(validate_veilbreak_key(&"é".repeat(15)).is_err());
+    }
+
+    #[test]
+    fn verify_veilbreak_handoff_wire_contract_and_negative_cases() {
+        let key_owned = ["01234567", "89abcdef"].concat().repeat(2);
+        let key = key_owned.as_str();
+        let now = 1_700_000_000u64;
+        let path = "/__vibeslayer/lease";
+
+        let valid = sign_vb_v1(key, now, "POST", path);
+        // Cross-language deterministic vector check (matches Node crypto.createHmac)
+        assert_eq!(
+            valid,
+            "v1.1700000000.11ee1bdaa5181578384aa1289e9339bf354f84f0339f341c517c38295cf83bde"
+        );
+        assert!(verify_veilbreak_handoff(
+            key,
+            &valid,
+            "post",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        // Skew boundary: +-30s accepted, +-31s rejected
+        assert!(verify_veilbreak_handoff(
+            key,
+            &valid,
+            "POST",
+            path,
+            Some(now + 30),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(verify_veilbreak_handoff(
+            key,
+            &valid,
+            "POST",
+            path,
+            Some(now - 30),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &valid,
+            "POST",
+            path,
+            Some(now + 31),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &valid,
+            "POST",
+            path,
+            Some(now - 31),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+
+        // Short (< 32 byte) key always fails closed even if MAC was signed with it
+        let short_key = "short-key-under-32-bytes";
+        let short_hdr = sign_vb_v1(short_key, now, "POST", path);
+        assert!(!verify_veilbreak_handoff(
+            short_key,
+            &short_hdr,
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+
+        // Wrong path, wrong method, tampered MAC, uppercase hex, bad version/format
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &valid,
+            "POST",
+            "/other",
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &valid,
+            "GET",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        let mut tampered = valid.clone();
+        tampered.pop();
+        tampered.push('0');
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &tampered,
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        let uppercase_mac = format!(
+            "v1.{now}.{}",
+            valid.split('.').nth(2).unwrap().to_uppercase()
+        );
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &uppercase_mac,
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &valid.replacen("v1.", "v2.", 1),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!("{valid}.extra"),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        // > 16 digit timestamp rejected
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!("v1.12345678901234567.{}", "a".repeat(64)),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        // Leading-zero timestamp and surrounding whitespace rejected (strict canonical wire format)
+        let lead_zero_ts = format!("0{now}");
+        let lead_zero_mac = hex::encode(vs_crypto::hmac_sha256(
+            key.as_bytes(),
+            format!("VB_VERIFIED_V1|{lead_zero_ts}|POST|{path}").as_bytes(),
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!("v1.{lead_zero_ts}.{lead_zero_mac}"),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!(" {valid}"),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!("{valid} "),
+            "POST",
+            path,
+            Some(now),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        // Single digit "0" timestamp is valid when now == 0, while "00" is rejected
+        let zero_hdr = sign_vb_v1(key, 0, "POST", path);
+        assert!(verify_veilbreak_handoff(
+            key,
+            &zero_hdr,
+            "POST",
+            path,
+            Some(0),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+        let dbl_zero_mac = hex::encode(vs_crypto::hmac_sha256(
+            key.as_bytes(),
+            format!("VB_VERIFIED_V1|00|POST|{path}").as_bytes(),
+        ));
+        assert!(!verify_veilbreak_handoff(
+            key,
+            &format!("v1.00.{dbl_zero_mac}"),
+            "POST",
+            path,
+            Some(0),
+            VEILBREAK_MAX_SKEW_SECS
+        ));
+    }
+
+    #[cfg(any(feature = "web", feature = "3d"))]
+    #[tokio::test]
+    async fn veilbreak_handoff_middleware_strips_public_cache_control() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_owned = ["01234567", "89abcdef"].concat().repeat(2);
+        let key = key_owned.as_str();
+        let verifier = Arc::new(VeilBreakVerifier::new(key));
+        let app = Router::new()
+            .route(
+                "/assets/app.enc",
+                get(|| async {
+                    (
+                        [(
+                            axum::http::header::CACHE_CONTROL,
+                            "public, max-age=31536000, immutable",
+                        )],
+                        "ciphertext",
+                    )
+                }),
+            )
+            .route(
+                "/v1/models/hero/turntable",
+                get(|| async {
+                    (
+                        [(axum::http::header::CACHE_CONTROL, "public, max-age=60")],
+                        "frame",
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                verifier,
+                veilbreak_handoff_middleware,
+            ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let send_get = |path: &str, hdr: &str| {
+            let path = path.to_string();
+            let hdr = hdr.to_string();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{VEILBREAK_VERIFIED_HEADER}: {hdr}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).await.unwrap();
+                String::from_utf8_lossy(&raw).to_ascii_lowercase()
+            }
+        };
+
+        let asset_hdr = sign_vb_v1(key, now, "GET", "/assets/app.enc");
+        let asset_resp = send_get("/assets/app.enc", &asset_hdr).await;
+        assert!(asset_resp.starts_with("http/1.1 200"));
+        assert!(asset_resp.contains("cache-control: private, max-age=31536000, immutable"));
+        assert!(!asset_resp.contains("cache-control: public"));
+
+        let tt_hdr = sign_vb_v1(key, now, "GET", "/v1/models/hero/turntable");
+        let tt_resp = send_get("/v1/models/hero/turntable", &tt_hdr).await;
+        assert!(tt_resp.starts_with("http/1.1 200"));
+        assert!(tt_resp.contains("cache-control: private, no-store"));
+        assert!(!tt_resp.contains("cache-control: public"));
+
+        srv.abort();
+    }
+}

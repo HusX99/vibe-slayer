@@ -46,7 +46,7 @@ jobs:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-fs'
 
-      - name: Enforce CRITICAL gate from single-pass SARIF
+      - name: Enforce HIGH,CRITICAL gate from single-pass SARIF
         shell: bash
         run: |
           set -euo pipefail
@@ -57,8 +57,9 @@ jobs:
               console.error("ERROR: Trivy SARIF report contains no runs (failing closed).");
               process.exit(1);
             }
-            const critMsgRe = /(?:^|\r?\n)Severity:[ \t]*CRITICAL\b/i;
-            const critical = [];
+            const blockedSevs = new Set(["HIGH", "CRITICAL"]);
+            const sevMsgRe = /(?:^|\r?\n)Severity:[ \t]*(HIGH|CRITICAL)\b/i;
+            const findings = [];
             for (const run of sarif.runs) {
               const rules = new Map();
               for (const r of run?.tool?.driver?.rules || []) {
@@ -74,19 +75,25 @@ jobs:
                   ...(Array.isArray(resProps.tags) ? resProps.tags : []),
                 ].map((t) => String(t).toUpperCase());
                 const sevLabel = String(resProps.severity || ruleProps.severity || "").toUpperCase();
-                const score = resProps["security-severity"] ?? ruleProps["security-severity"] ?? "n/a";
-                if (tags.includes("CRITICAL") || sevLabel === "CRITICAL" || critMsgRe.test(msg)) {
+                const msgMatch = msg.match(sevMsgRe);
+                const matchedSev =
+                  tags.find((t) => blockedSevs.has(t)) ||
+                  (blockedSevs.has(sevLabel) ? sevLabel : null) ||
+                  (msgMatch ? msgMatch[1].toUpperCase() : null) ||
+                  (res?.level === "error" ? "HIGH/CRITICAL" : null);
+                if (matchedSev) {
+                  const score = resProps["security-severity"] ?? ruleProps["security-severity"] ?? "n/a";
                   const firstLine = (msg.split(/\r?\n/)[0] || "(no message)").trim();
-                  critical.push(`${rid} (cvss=${score}): ${firstLine}`);
+                  findings.push(`[${matchedSev}] ${rid} (cvss=${score}): ${firstLine}`);
                 }
               }
             }
-            if (critical.length > 0) {
-              console.error("ERROR: Trivy found CRITICAL issue(s):");
-              for (const item of critical) console.error(`  - ${item}`);
+            if (findings.length > 0) {
+              console.error("ERROR: Trivy found HIGH/CRITICAL issue(s):");
+              for (const item of findings) console.error(`  - ${item}`);
               process.exit(1);
             }
-            console.log("Trivy single-pass CRITICAL gate passed (0 CRITICAL findings).");
+            console.log("Trivy single-pass HIGH,CRITICAL gate passed (0 HIGH/CRITICAL findings).");
           '
 
   gitleaks:
@@ -159,28 +166,53 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run npm audit (--omit=dev) on JS SDK packages
+      - name: Verify JS SDK packages maintain zero runtime dependencies
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in vibeslayer-suite vibeslayer-policy-kit; do
-            echo "=== Auditing ${pkg} ==="
-            (
-              cd "$pkg"
-              CREATED_LOCK=0
-              cleanup() {
-                if [ "$CREATED_LOCK" -eq 1 ]; then
-                  rm -f package-lock.json
-                fi
+          node -e '
+            const fs = require("node:fs");
+            const manifests = ["vibeslayer-suite/package.json", "vibeslayer-policy-kit/package.json"];
+            const depFields = ["dependencies", "optionalDependencies", "peerDependencies"];
+            const bundledFields = ["bundledDependencies", "bundleDependencies"];
+            for (const manifest of manifests) {
+              if (!fs.existsSync(manifest)) {
+                console.error(`ERROR: Required JS manifest is missing: ${manifest}`);
+                process.exit(1);
               }
-              trap cleanup EXIT
-              if [ ! -f package-lock.json ]; then
-                npm install --package-lock-only --ignore-scripts --silent
-                CREATED_LOCK=1
-              fi
-              npm audit --omit=dev
-            )
-          done
+              const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
+              for (const field of depFields) {
+                const section = pkg[field];
+                if (section === undefined) continue;
+                if (typeof section !== "object" || section === null || Array.isArray(section)) {
+                  console.error(`ERROR: Malformed "${field}" field in ${manifest}.`);
+                  process.exit(1);
+                }
+                const names = Object.keys(section);
+                if (names.length > 0) {
+                  console.error(`ERROR: Runtime ${field} detected in ${manifest}: ${names.join(", ")}; add lockfile + npm audit gate to security.yml.`);
+                  process.exit(1);
+                }
+              }
+              for (const field of bundledFields) {
+                const section = pkg[field];
+                if (section === undefined || section === false) continue;
+                if (section === true) {
+                  console.error(`ERROR: Runtime ${field} enabled in ${manifest}; add lockfile + npm audit gate to security.yml.`);
+                  process.exit(1);
+                }
+                if (!Array.isArray(section)) {
+                  console.error(`ERROR: Malformed "${field}" field in ${manifest}.`);
+                  process.exit(1);
+                }
+                if (section.length > 0) {
+                  console.error(`ERROR: Runtime ${field} detected in ${manifest}: ${section.join(", ")}; add lockfile + npm audit gate to security.yml.`);
+                  process.exit(1);
+                }
+              }
+              console.log(`Verified zero runtime dependencies in ${manifest}.`);
+            }
+          '
 
       - name: Verify Go SDK maintains zero external module dependencies
         shell: bash

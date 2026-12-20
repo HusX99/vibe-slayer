@@ -98,8 +98,16 @@ impl Texture2D {
             _ => return Vec4::ONE,
         };
         let _ = needed;
-        let u = if u.is_finite() { u.rem_euclid(1.0) } else { 0.0 };
-        let v = if v.is_finite() { v.rem_euclid(1.0) } else { 0.0 };
+        let u = if u.is_finite() {
+            u.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let v = if v.is_finite() {
+            v.rem_euclid(1.0)
+        } else {
+            0.0
+        };
         let fx = (u as f64) * (w as f64) - 0.5;
         let fy = (v as f64) * (h as f64) - 0.5;
         let x0 = (fx.floor() as i64).rem_euclid(w as i64) as usize;
@@ -221,7 +229,10 @@ fn image_format_from_mime(mime: &str) -> Option<ImageFormat> {
     }
 }
 
-fn make_image_reader<'a>(encoded: &'a [u8], mime_type: &str) -> Result<ImageReader<Cursor<&'a [u8]>>, ThreeDError> {
+fn make_image_reader<'a>(
+    encoded: &'a [u8],
+    mime_type: &str,
+) -> Result<ImageReader<Cursor<&'a [u8]>>, ThreeDError> {
     let mut reader = if let Some(fmt) = image_format_from_mime(mime_type) {
         ImageReader::with_format(Cursor::new(encoded), fmt)
     } else {
@@ -246,7 +257,9 @@ fn decode_bounded_glb_image(
     // cannot exhaust RAM prior to enforcing per-image and cumulative RGBA caps.
     let (w, h) = make_image_reader(encoded, mime_type)?
         .into_dimensions()
-        .map_err(|e| ThreeDError::Gltf(format!("invalid or oversized embedded image header: {e}")))?;
+        .map_err(|e| {
+            ThreeDError::Gltf(format!("invalid or oversized embedded image header: {e}"))
+        })?;
 
     if w == 0 || h == 0 {
         *cumulative_rgba_bytes = cumulative_rgba_bytes
@@ -304,10 +317,122 @@ fn decode_bounded_glb_image(
     })
 }
 
+fn validate_buffer_view_span(
+    label: &str,
+    view: &gltf::buffer::View<'_>,
+    acc_offset: usize,
+    count: usize,
+    elem_size: usize,
+    buffers: &[gltf::buffer::Data],
+) -> Result<(), ThreeDError> {
+    let buf = buffers.get(view.buffer().index()).ok_or_else(|| {
+        ThreeDError::Gltf(format!("{label} bufferView references missing buffer"))
+    })?;
+    let view_end = view
+        .offset()
+        .checked_add(view.length())
+        .ok_or_else(|| ThreeDError::Gltf(format!("{label} bufferView range overflow")))?;
+    if view_end > buf.0.len() {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} bufferView range out of bounds ({view_end} > {})",
+            buf.0.len()
+        )));
+    }
+    let stride = view.stride().unwrap_or(elem_size);
+    if stride < elem_size {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} bufferView byteStride ({stride}) is smaller than element size ({elem_size})"
+        )));
+    }
+    let span = (count - 1)
+        .checked_mul(stride)
+        .and_then(|s| s.checked_add(elem_size))
+        .and_then(|s| acc_offset.checked_add(s))
+        .ok_or_else(|| ThreeDError::Gltf(format!("{label} accessor byte range overflow")))?;
+    if span > view.length() {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} accessor byte range ({span}) exceeds bufferView length ({})",
+            view.length()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_accessor(
+    acc: &gltf::Accessor<'_>,
+    label: &str,
+    expected_types: &[gltf::accessor::DataType],
+    expected_dims: gltf::accessor::Dimensions,
+    buffers: &[gltf::buffer::Data],
+) -> Result<(), ThreeDError> {
+    let dt = acc.data_type();
+    if !expected_types.contains(&dt) {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} accessor has unsupported componentType {dt:?}"
+        )));
+    }
+    let dims = acc.dimensions();
+    if dims != expected_dims {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} accessor has unsupported dimensions {dims:?} (expected {expected_dims:?})"
+        )));
+    }
+    let count = acc.count();
+    if count == 0 {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} accessor count must be >= 1"
+        )));
+    }
+    let elem_size = acc.size();
+    if elem_size == 0 {
+        return Err(ThreeDError::Gltf(format!(
+            "{label} accessor has zero element size"
+        )));
+    }
+    if let Some(view) = acc.view() {
+        validate_buffer_view_span(label, &view, acc.offset(), count, elem_size, buffers)?;
+    }
+    if let Some(sparse) = acc.sparse() {
+        let sparse_count = sparse.count();
+        if sparse_count == 0 || sparse_count > count {
+            return Err(ThreeDError::Gltf(format!(
+                "{label} sparse accessor count ({sparse_count}) must be in 1..={count}"
+            )));
+        }
+        let si = sparse.indices();
+        let si_elem = match si.index_type() {
+            gltf::accessor::sparse::IndexType::U8 => 1,
+            gltf::accessor::sparse::IndexType::U16 => 2,
+            gltf::accessor::sparse::IndexType::U32 => 4,
+        };
+        validate_buffer_view_span(
+            &format!("{label}.sparse.indices"),
+            &si.view(),
+            si.offset(),
+            sparse_count,
+            si_elem,
+            buffers,
+        )?;
+        let sv = sparse.values();
+        validate_buffer_view_span(
+            &format!("{label}.sparse.values"),
+            &sv.view(),
+            sv.offset(),
+            sparse_count,
+            elem_size,
+            buffers,
+        )?;
+    }
+    Ok(())
+}
+
 impl Scene3D {
     /// Approximate heap footprint of this loaded scene for catalog byte-budget enforcement.
     pub fn estimated_bytes(&self) -> usize {
-        let tri_bytes = self.triangles.len().saturating_mul(std::mem::size_of::<Triangle>());
+        let tri_bytes = self
+            .triangles
+            .len()
+            .saturating_mul(std::mem::size_of::<Triangle>());
         let mat_bytes = self
             .materials
             .len()
@@ -331,10 +456,50 @@ impl Scene3D {
                 "glTF/GLB asset exceeds 128 MiB limit".into(),
             ));
         }
+        // Parse without validation first to guard against gltf-json's `primitive_validate_hook`
+        // indexing `root.accessors[pos_accessor_index]` before bounds validation rejects OOB indices.
         let gltf::Gltf {
-            document: doc,
+            document: unvalidated_doc,
             blob,
-        } = gltf::Gltf::from_slice(glb_bytes).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
+        } = gltf::Gltf::from_slice_without_validation(glb_bytes)
+            .map_err(|e| ThreeDError::Gltf(e.to_string()))?;
+        let root = unvalidated_doc.into_json();
+        let accessor_count = root.accessors.len();
+        for mesh in &root.meshes {
+            for prim in &mesh.primitives {
+                for idx in prim.attributes.values() {
+                    if idx.value() >= accessor_count {
+                        return Err(ThreeDError::Gltf(format!(
+                            "primitive attribute references out-of-bounds accessor {} (len {})",
+                            idx.value(),
+                            accessor_count
+                        )));
+                    }
+                }
+            }
+        }
+        // Validate every image entry BEFORE gltf::Image::source(), which panics in gltf 1.4.1
+        // on empty `{}` or missing-mimeType `{"bufferView": 0}` entries.
+        for img in &root.images {
+            if img.uri.is_some() {
+                return Err(ThreeDError::Gltf(
+                    "external or URI image sources are forbidden in self-contained GLB".into(),
+                ));
+            }
+            let (Some(bv), Some(_mime)) = (img.buffer_view, img.mime_type.as_ref()) else {
+                return Err(ThreeDError::Gltf(
+                    "embedded glTF image must specify both bufferView and mimeType".into(),
+                ));
+            };
+            if bv.value() >= root.buffer_views.len() {
+                return Err(ThreeDError::Gltf(format!(
+                    "image references out-of-bounds bufferView {} (len {})",
+                    bv.value(),
+                    root.buffer_views.len()
+                )));
+            }
+        }
+        let doc = gltf::Document::from_json(root).map_err(|e| ThreeDError::Gltf(e.to_string()))?;
 
         // Validate declared buffer sizes and forbid external file/URL buffer references before import.
         let mut total_declared_buf_bytes: usize = 0;
@@ -372,9 +537,9 @@ impl Scene3D {
                         ThreeDError::Gltf("image bufferView references missing buffer".into())
                     })?;
                     let start = view.offset();
-                    let end = start
-                        .checked_add(view.length())
-                        .ok_or_else(|| ThreeDError::Gltf("image bufferView range overflow".into()))?;
+                    let end = start.checked_add(view.length()).ok_or_else(|| {
+                        ThreeDError::Gltf("image bufferView range overflow".into())
+                    })?;
                     let encoded = buf.0.get(start..end).ok_or_else(|| {
                         ThreeDError::Gltf("image bufferView range out of bounds".into())
                     })?;
@@ -407,9 +572,7 @@ impl Scene3D {
                     metallic_roughness_texture: pbr
                         .metallic_roughness_texture()
                         .map(|t| t.texture().source().index()),
-                    emissive_texture: m
-                        .emissive_texture()
-                        .map(|t| t.texture().source().index()),
+                    emissive_texture: m.emissive_texture().map(|t| t.texture().source().index()),
                     double_sided: m.double_sided(),
                 }
             })
@@ -448,15 +611,32 @@ impl Scene3D {
                 let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
                     continue;
                 };
+                validate_accessor(
+                    &pos_acc,
+                    "POSITION",
+                    &[gltf::accessor::DataType::F32],
+                    gltf::accessor::Dimensions::Vec3,
+                    &buffers,
+                )?;
                 if pos_acc.count() > max_verts_per_prim {
                     return Err(ThreeDError::Gltf(format!(
                         "primitive vertex count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
                     )));
                 }
-                let idx_count = prim
-                    .indices()
-                    .map(|a| a.count())
-                    .unwrap_or(pos_acc.count());
+                if let Some(idx_acc) = prim.indices() {
+                    validate_accessor(
+                        &idx_acc,
+                        "indices",
+                        &[
+                            gltf::accessor::DataType::U8,
+                            gltf::accessor::DataType::U16,
+                            gltf::accessor::DataType::U32,
+                        ],
+                        gltf::accessor::Dimensions::Scalar,
+                        &buffers,
+                    )?;
+                }
+                let idx_count = prim.indices().map(|a| a.count()).unwrap_or(pos_acc.count());
                 if idx_count > max_verts_per_prim {
                     return Err(ThreeDError::Gltf(format!(
                         "primitive index count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
@@ -471,6 +651,13 @@ impl Scene3D {
                     )));
                 }
                 if let Some(norm_acc) = prim.get(&gltf::Semantic::Normals) {
+                    validate_accessor(
+                        &norm_acc,
+                        "NORMAL",
+                        &[gltf::accessor::DataType::F32],
+                        gltf::accessor::Dimensions::Vec3,
+                        &buffers,
+                    )?;
                     if norm_acc.count() > max_verts_per_prim {
                         return Err(ThreeDError::Gltf(format!(
                             "primitive normal count exceeds max triangle limit {MAX_SCENE_TRIANGLES}"
@@ -484,6 +671,19 @@ impl Scene3D {
                             "cumulative unique mesh normals exceed max triangle limit {MAX_SCENE_TRIANGLES}"
                         )));
                     }
+                }
+                if let Some(uv_acc) = prim.get(&gltf::Semantic::TexCoords(0)) {
+                    validate_accessor(
+                        &uv_acc,
+                        "TEXCOORD_0",
+                        &[
+                            gltf::accessor::DataType::U8,
+                            gltf::accessor::DataType::U16,
+                            gltf::accessor::DataType::F32,
+                        ],
+                        gltf::accessor::Dimensions::Vec2,
+                        &buffers,
+                    )?;
                 }
                 let uv_count = prim
                     .get(&gltf::Semantic::TexCoords(0))
@@ -643,7 +843,11 @@ impl Scene3D {
                                     };
                                     let uv_at = |idx: usize| -> Vec2 {
                                         let v = uvs.get(idx).copied().unwrap_or(Vec2::ZERO);
-                                        if v.is_finite() { v } else { Vec2::ZERO }
+                                        if v.is_finite() {
+                                            v
+                                        } else {
+                                            Vec2::ZERO
+                                        }
                                     };
                                     out.push(Triangle {
                                         pos: [p0, p1, p2],
@@ -744,7 +948,9 @@ impl Scene3D {
         }
 
         if triangles.is_empty() {
-            return Err(ThreeDError::Gltf("glTF asset contains 0 valid triangles".into()));
+            return Err(ThreeDError::Gltf(
+                "glTF asset contains 0 valid triangles".into(),
+            ));
         }
 
         // Compute bounding box & normalization in f64 to prevent f32 overflow on large coordinates
@@ -774,7 +980,9 @@ impl Scene3D {
             .max(1e-6);
         let scale = 1.7 / extent;
         if !(scale.is_finite() && center.iter().all(|v| v.is_finite())) {
-            return Err(ThreeDError::Gltf("degenerate non-finite scene bounds".into()));
+            return Err(ThreeDError::Gltf(
+                "degenerate non-finite scene bounds".into(),
+            ));
         }
 
         for t in &mut triangles {
@@ -909,14 +1117,20 @@ pub mod anti_3dgs {
 
         // Smooth continuous session-seeded phases (eliminates quantized angle step jitter)
         let h = hmac_sha256_parts(session_seed, &[b"VS3D_HARMONIC_PHASES"]);
-        let p0 = (u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
-        let p1 = (u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
-        let p2 = (u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
-        let p3 = (u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
+        let p0 =
+            (u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
+        let p1 =
+            (u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
+        let p2 =
+            (u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as f32) / (u32::MAX as f32) * 2.0 * PI;
+        let p3 = (u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as f32) / (u32::MAX as f32)
+            * 2.0
+            * PI;
 
         let (fov_y, cx_shift, cy_shift, light_phase) = if enable_perturbation {
             let base_fov = 42.0f32.to_radians();
-            let df = 1.0 + 0.04 * (cam.yaw * 2.0 + p0).sin() * (0.75 + 0.25 * (cam.pitch + p1).cos());
+            let df =
+                1.0 + 0.04 * (cam.yaw * 2.0 + p0).sin() * (0.75 + 0.25 * (cam.pitch + p1).cos());
             (
                 (base_fov / df).clamp(32.0f32.to_radians(), 54.0f32.to_radians()),
                 0.022 * (cam.yaw * 3.0 + p1).cos(),
@@ -953,12 +1167,8 @@ pub mod anti_3dgs {
         let comp_target = target - right * (r * cx_shift / fx) - up * (r * cy_shift / fy);
         let comp_view = Mat4::look_at_rh(eye, comp_target, Vec3::Y);
 
-        let key_light_dir = Vec3::new(
-            (0.65 + light_phase).sin(),
-            0.82,
-            (0.65 + light_phase).cos(),
-        )
-        .normalize();
+        let key_light_dir =
+            Vec3::new((0.65 + light_phase).sin(), 0.82, (0.65 + light_phase).cos()).normalize();
 
         PerturbedCamera {
             view_proj: proj * comp_view,
@@ -1072,7 +1282,8 @@ pub fn render_scene_rgb(
         }
     }
 
-    let pc = anti_3dgs::build_perturbed_camera(cam, width, height, session_seed, enable_perturbation);
+    let pc =
+        anti_3dgs::build_perturbed_camera(cam, width, height, session_seed, enable_perturbation);
     let fill_dir = Vec3::new(-0.7, 0.35, -0.55).normalize();
     let rim_dir = Vec3::new(0.1, 0.6, -0.9).normalize();
     let w_f = width as f32;
@@ -1178,7 +1389,8 @@ pub fn render_scene_rgb(
                 let b2 = pw2 * inv_pw;
 
                 let world_p = tri.pos[0] * b0 + tri.pos[1] * b1 + tri.pos[2] * b2;
-                let mut n = (tri.norm[0] * b0 + tri.norm[1] * b1 + tri.norm[2] * b2).normalize_or_zero();
+                let mut n =
+                    (tri.norm[0] * b0 + tri.norm[1] * b1 + tri.norm[2] * b2).normalize_or_zero();
                 let vdir = (pc.eye - world_p).normalize_or_zero();
                 if mat.double_sided && n.dot(vdir) < 0.0 {
                     n = -n;
@@ -1228,7 +1440,10 @@ pub fn render_scene_rgb(
                     (n.y * 0.5 + 0.5).clamp(0.0, 1.0),
                 );
 
-                let color = diff_albedo * (hemi + Vec3::splat(ndl_key * 1.15) + Vec3::new(0.35, 0.42, 0.55) * ndl_fill * 0.55)
+                let color = diff_albedo
+                    * (hemi
+                        + Vec3::splat(ndl_key * 1.15)
+                        + Vec3::new(0.35, 0.42, 0.55) * ndl_fill * 0.55)
                     + spec_key * 1.3
                     + fresnel * ndl_rim * 0.25
                     + emissive;
@@ -1313,8 +1528,15 @@ pub fn render_watermarked_jpeg(
     jpeg_quality: u8,
 ) -> Result<Vec<u8>, ThreeDError> {
     let mut rgb = render_scene_rgb(scene, cam, width, height, session_seed, enable_perturbation);
-    embed_frame_rgb(&mut rgb, width, height, wm_key, buyer_id, EmbedConfig::default())
-        .map_err(|e| ThreeDError::Encode(e.to_string()))?;
+    embed_frame_rgb(
+        &mut rgb,
+        width,
+        height,
+        wm_key,
+        buyer_id,
+        EmbedConfig::default(),
+    )
+    .map_err(|e| ThreeDError::Encode(e.to_string()))?;
     encode_jpeg_rgb(&rgb, width, height, jpeg_quality)
 }
 
@@ -1606,12 +1828,8 @@ mod tests {
             .unwrap()
             .to_rgb8();
         let cropped = image::imageops::crop_imm(&img70, 53, 41, 512, 384).to_image();
-        let resized = image::imageops::resize(
-            &cropped,
-            435,
-            326,
-            image::imageops::FilterType::Triangle,
-        );
+        let resized =
+            image::imageops::resize(&cropped, 435, 326, image::imageops::FilterType::Triangle);
         let wm_torture = decode_frame_rgb_blind(
             resized.as_raw(),
             resized.width() as usize,

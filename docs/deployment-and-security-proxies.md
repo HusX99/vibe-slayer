@@ -7,7 +7,9 @@
 ## 1. Recommended production stack
 
 1. **TLS & edge caching:** Terminate HTTPS at Nginx, Caddy, or Cloudflare.
-2. **Active anti-bot & anti-proxy gate (optional):** Place [ProxySnare](https://github.com/HusX99/proxysnare) and [VeilBreak](https://github.com/HusX99/veilbreak) in front of VibeSlayer if you want to actively block automated browsers, `curl`, and Burp/Caido replay tools.
+2. **Active anti-bot & anti-proxy gate (optional):** Place [ProxySnare](https://github.com/HusX99/proxysnare) and [VeilBreak](https://github.com/HusX99/veilbreak) in front of VibeSlayer if you want to actively block automated browsers, `curl`, and Burp/Caido replay tools. Share a `>= 32`-byte secret via `VEILBREAK_UPSTREAM_SIGN_KEY` (on `veilbreak protect`) and `VS_VEILBREAK_KEY` (on `vibe-slayer serve` / `serve-3d`) to enforce `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) origin handoff—see [`docker-compose.yml`](../docker-compose.yml). Match VeilBreak's `--paths` to the upstream server you are fronting:
+   - **Sealed web (`vibe-slayer serve`)**: run `veilbreak protect --mode balanced --paths /__vibeslayer/lease,/assets`. The empty HTML bootstrap shell (`/`, `/__vibeslayer/loader.js`, `/healthz`, and SPA fallback) remains reachable so VeilBreak can inject its browser gate, while `POST /__vibeslayer/lease` and `GET /assets/*` fail closed (`403`) without a valid MAC.
+   - **3D pixel streaming (`vibe-slayer serve-3d`)**: run `veilbreak protect --mode balanced --paths /v1/models,/v1/forensics/trace`. `/healthz`, `/v1/embed/vs-3d-viewer.js`, `/v1/models/{id}/poster`, and CORS `OPTIONS` preflights remain reachable on `serve-3d`, while session, frame, turntable, and forensic trace APIs fail closed (`403`) without a valid MAC. For cross-origin embeds behind Nginx/Caddy (or when tightening VeilBreak beyond `balanced`), pass `OPTIONS` preflights directly to `serve-3d` (which enforces `--allow-origin` before the handoff layer) while routing all `GET`/`POST` API traffic through VeilBreak so verified requests receive `X-VeilBreak-Verified`.
 3. **VibeSlayer origin (`127.0.0.1`):** Run `vibe-slayer serve` (for `.vsweb` sites) or `vibe-slayer serve-3d` (for 3D streaming) bound only to loopback.
 
 ## 2. Reverse proxy examples
@@ -76,7 +78,7 @@ app.example.com {
 3. **Never enable dev flags in production:** Do not pass `--allow-unauthenticated-trace`, `--allow-any-origin`, or `--allow-insecure-key-file` on public servers.
 4. **Pin origins and frame ancestors on `serve-3d`:** Set `--allow-origin https://your-site.example` and `--frame-ancestors "'self' https://your-site.example"` explicitly.
 5. **Run `audit-ux` before deploy:** Catch blocking cursor prompts, broken routes, or low tablet/mobile contrast with `vibe-slayer audit-ux ./dist --strict`.
-6. **Health checks:** Point your load balancer or uptime probe at `GET /healthz` (`serve-3d`) or `GET /` (`serve`).
+6. **Health checks:** Point your load balancer or container health probe at `GET /healthz` (supported on both `serve` and `serve-3d`, and exempt from `VS_VEILBREAK_KEY` handoff verification).
 
 ## 4. Common errors and fixes
 

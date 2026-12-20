@@ -1,0 +1,75 @@
+# Minimal production pairing: VeilBreak anti-bot gate -> VibeSlayer sealed origin.
+# Both containers communicate over an internal-only Docker network: VeilBreak injects
+# its silent gate on initial HTML loads while authenticating `/__vibeslayer/lease` and
+# `/assets/*` with the VB_VERIFIED_V1 (`X-VeilBreak-Verified`) MAC.
+#
+# Quickstart (never hardcode real secrets in compose files):
+#   1. Seal your site once:
+#        vibe-slayer website ./dist --out ./site.vsweb --key-out ./site.key --site-id my-site
+#   2. Export your bundle key and a >= 32-byte shared handoff secret:
+#        export VIBESLAYER_KEY="$(cat ./site.key)"
+#        export VEILBREAK_UPSTREAM_SIGN_KEY="$(openssl rand -hex 32)"
+#   3. Start both services:
+#        docker compose up -d
+
+services:
+  vibe-slayer:
+    image: ghcr.io/husx99/vibe-slayer:${VIBESLAYER_VERSION:-v2.6.0}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      VIBESLAYER_KEY: ${VIBESLAYER_KEY:?Set VIBESLAYER_KEY to your 64-hex-char .vsweb master key}
+      VS_VEILBREAK_KEY: ${VEILBREAK_UPSTREAM_SIGN_KEY:?Set VEILBREAK_UPSTREAM_SIGN_KEY (>= 32 bytes)}
+    volumes:
+      - ./site.vsweb:/srv/site.vsweb:ro
+    command:
+      - serve
+      - /srv/site.vsweb
+      - --bind
+      - 0.0.0.0:8080
+      - --allow-anonymous-public-site
+    networks:
+      - internal
+    restart: unless-stopped
+
+  veilbreak:
+    image: ghcr.io/husx99/veilbreak:${VEILBREAK_VERSION:-v2.5.0}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      VEILBREAK_UPSTREAM_SIGN_KEY: ${VEILBREAK_UPSTREAM_SIGN_KEY:?Set VEILBREAK_UPSTREAM_SIGN_KEY (>= 32 bytes)}
+    command:
+      - protect
+      - --target
+      - http://vibe-slayer:8080
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - --mode
+      - balanced
+      - --paths
+      - /__vibeslayer/lease,/assets
+      - --hardness
+      - hardened
+      - --stealth
+      - --no-debug-headers
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      - vibe-slayer
+    networks:
+      - internal
+      - edge
+    restart: unless-stopped
+
+networks:
+  internal:
+    internal: true
+  edge: {}

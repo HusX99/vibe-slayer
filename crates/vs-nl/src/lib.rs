@@ -223,10 +223,7 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
     // 1. Explicit `audit-ux` command takes priority before generic keyword matching
     let explicit_audit_ux = has_word(&prose_words, &["audit-ux", "audit_ux"]);
     if explicit_audit_ux {
-        let target = paths
-            .first()
-            .cloned()
-            .unwrap_or_else(|| ".".to_string());
+        let target = paths.first().cloned().unwrap_or_else(|| ".".to_string());
         return Ok(NaturalPlan {
             input: trimmed.into(),
             intent: "audit-ux".into(),
@@ -274,11 +271,9 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
 
     // 3. Explicit scan/audit verbs ONLY (never bare nouns "secrets"/"leaks" — Loop 3 MED-15)
     if has_word(&prose_words, &["scan", "audit"]) {
-        let target = paths
-            .first()
-            .cloned()
-            .unwrap_or_else(|| ".".to_string());
-        let explicit_scan = has_word(&prose_words, &["scan"]) && !has_word(&prose_words, &["audit"]);
+        let target = paths.first().cloned().unwrap_or_else(|| ".".to_string());
+        let explicit_scan =
+            has_word(&prose_words, &["scan"]) && !has_word(&prose_words, &["audit"]);
         let asks_secret_scan = explicit_scan
             || has_word(
                 &prose_words,
@@ -389,7 +384,8 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
             goal: format!("Stream-unseal VSPK3 v2 vault {target} -> {out}"),
             argv: vec!["vault".into(), "unseal".into(), target, "-o".into(), out],
             reasons: vec![
-                "64-bit STREAM chunked AEAD + atomic 0600 temp staging + constant-time CMT-4".into(),
+                "64-bit STREAM chunked AEAD + atomic 0600 temp staging + constant-time CMT-4"
+                    .into(),
                 "Reads key from VIBESLAYER_KEY env or pass --key-file <path>".into(),
             ],
             next_command: None,
@@ -400,7 +396,9 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
 
     // 6. Serve .vsweb BEFORE `website` bundling so "serve website ./app.vsweb" routes to `serve`!
     if has_word(&prose_words, &["serve"])
-        && paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".vsweb"))
+        && paths
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with(".vsweb"))
     {
         let bundle = paths
             .iter()
@@ -452,7 +450,9 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
         return Ok(NaturalPlan {
             input: trimmed.into(),
             intent: "website".into(),
-            goal: format!("Bundle web directory {dir} into authenticated .vsweb v2 archive -> {out}"),
+            goal: format!(
+                "Bundle web directory {dir} into authenticated .vsweb v2 archive -> {out}"
+            ),
             argv: vec!["website".into(), dir, "--out".into(), out.clone()],
             reasons: vec![
                 "Per-asset HKDF AES-256-GCM sealing + HMAC-SHA256 manifest authenticator".into(),
@@ -466,7 +466,9 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
 
     // 8. Generic file sealing into VSPK3 v2 STREAM
     if has_word(&prose_words, &["seal", "encrypt", "vault", "protect"])
-        && !paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".glb"))
+        && !paths
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with(".glb"))
     {
         let target = paths
             .first()
@@ -499,7 +501,9 @@ pub fn translate(input: &str) -> Result<NaturalPlan, String> {
     // 9. Server-side 3D pixel streaming
     if is_streaming_3d
         || has_word(&prose_words, &["model"])
-        || paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".glb"))
+        || paths
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with(".glb"))
     {
         let target = paths.first().cloned().ok_or_else(|| {
             "Specify a .glb file or directory of .glb models (e.g. ./hero.glb)".to_string()
@@ -579,28 +583,60 @@ mod tests {
         assert_eq!(p5.intent, "demo");
 
         // Loop 3 regressions: contractions, precedence, flag injection, POSIX shell escaping
-        assert_eq!(translate("let's stream ./hero.glb with watermark").unwrap().intent, "serve-3d");
-        assert_eq!(translate("encrypt secrets in ./keys.bin").unwrap().intent, "vault-seal");
-        assert_eq!(translate("trace leaks in ./leaked.png").unwrap().intent, "trace-3d");
+        assert_eq!(
+            translate("let's stream ./hero.glb with watermark")
+                .unwrap()
+                .intent,
+            "serve-3d"
+        );
+        assert_eq!(
+            translate("encrypt secrets in ./keys.bin").unwrap().intent,
+            "vault-seal"
+        );
+        assert_eq!(
+            translate("trace leaks in ./leaked.png").unwrap().intent,
+            "trace-3d"
+        );
         let p_serve_auth = translate("serve website ./app.vsweb on port 8080").unwrap();
         assert_eq!(p_serve_auth.intent, "serve");
         assert_eq!(
             p_serve_auth.argv,
-            vec!["serve", "./app.vsweb", "--bind", "127.0.0.1:8080", "--auth-key-file", "./auth.key"]
+            vec![
+                "serve",
+                "./app.vsweb",
+                "--bind",
+                "127.0.0.1:8080",
+                "--auth-key-file",
+                "./auth.key"
+            ]
         );
 
         let p_serve_pub = translate("serve public website ./app.vsweb on port 8080").unwrap();
         assert_eq!(
             p_serve_pub.argv,
-            vec!["serve", "./app.vsweb", "--bind", "127.0.0.1:8080", "--allow-anonymous-public-site"]
+            vec![
+                "serve",
+                "./app.vsweb",
+                "--bind",
+                "127.0.0.1:8080",
+                "--allow-anonymous-public-site"
+            ]
         );
 
         let p_web = translate("protect website ./dist").unwrap();
         assert_eq!(p_web.intent, "website");
-        assert!(p_web.next_command.as_deref().unwrap().contains("--auth-key-file ./auth.key"));
+        assert!(p_web
+            .next_command
+            .as_deref()
+            .unwrap()
+            .contains("--auth-key-file ./auth.key"));
 
         let p_web_pub = translate("protect anonymous website ./dist").unwrap();
-        assert!(p_web_pub.next_command.as_deref().unwrap().contains("--allow-anonymous-public-site"));
+        assert!(p_web_pub
+            .next_command
+            .as_deref()
+            .unwrap()
+            .contains("--allow-anonymous-public-site"));
 
         // Negated public/anonymous phrases MUST fail closed to --auth-key-file ./auth.key
         for negated in [
@@ -617,7 +653,9 @@ mod tests {
             assert_eq!(p_neg.intent, "serve", "failed intent for: {negated}");
             assert!(
                 p_neg.argv.contains(&"--auth-key-file".to_string())
-                    && !p_neg.argv.contains(&"--allow-anonymous-public-site".to_string()),
+                    && !p_neg
+                        .argv
+                        .contains(&"--allow-anonymous-public-site".to_string()),
                 "negated prompt leaked anonymous flag: {negated} -> {:?}",
                 p_neg.argv
             );
@@ -627,9 +665,15 @@ mod tests {
         let p_dot_dir = translate("bundle website .").unwrap();
         assert_eq!(p_dot_dir.argv, vec!["website", ".", "--out", "site.vsweb"]);
         let p_dotdot_dir = translate("bundle website ..").unwrap();
-        assert_eq!(p_dotdot_dir.argv, vec!["website", "..", "--out", "site.vsweb"]);
-        let p_pub_unrelated_neg = translate("serve public website ./app.vsweb without logging").unwrap();
-        assert!(p_pub_unrelated_neg.argv.contains(&"--allow-anonymous-public-site".to_string()));
+        assert_eq!(
+            p_dotdot_dir.argv,
+            vec!["website", "..", "--out", "site.vsweb"]
+        );
+        let p_pub_unrelated_neg =
+            translate("serve public website ./app.vsweb without logging").unwrap();
+        assert!(p_pub_unrelated_neg
+            .argv
+            .contains(&"--allow-anonymous-public-site".to_string()));
         for negated_web in [
             "protect website ./dist without anonymous",
             "bundle website ./dist not public",
@@ -644,7 +688,10 @@ mod tests {
             );
         }
 
-        assert_eq!(translate("mint token for ./hero.glb").unwrap().intent, "token-mint");
+        assert_eq!(
+            translate("mint token for ./hero.glb").unwrap().intent,
+            "token-mint"
+        );
         assert!(translate("inspect --in=/etc/passwd.vsp3").is_err());
         let p_shell = translate("seal \"./a.bin; id\"").unwrap();
         assert!(p_shell.display_command().contains("'./a.bin; id'"));

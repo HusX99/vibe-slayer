@@ -159,7 +159,7 @@ npx skills add HusX99/vibe-slayer
 Guides, CLI flags, SDK references, benchmarks, and security limits live in `docs/`:
 
 - [Beginner's Guide](docs/getting-started-beginners.md) | [CLI & Configuration](docs/cli-and-configuration.md) | [AI Agent Skill](skills/vibe-slayer/SKILL.md)
-- [Websites & Web Components](docs/web-and-web-components.md) | [Native Binaries & SDKs](docs/native-binaries-and-sdks.md) | [3D Streaming](docs/3d-shield-and-stream.md)
+- [Websites & Web Components](docs/web-and-web-components.md) | [Browser WASM Vault (`vs-web-wasm`)](crates/vs-web-wasm/README.md) | [Native Binaries & SDKs](docs/native-binaries-and-sdks.md) | [3D Streaming](docs/3d-shield-and-stream.md)
 - [Vision & Benchmarks](docs/vision-and-benchmarks.md) | [Threat Model](docs/threat-model-and-benchmarks.md) | [Deployment & Proxies](docs/deployment-and-security-proxies.md) | [Packaging](docs/PACKAGING.md) | [Security Policy](SECURITY.md)
 
 ## License

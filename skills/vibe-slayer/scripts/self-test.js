@@ -220,11 +220,11 @@ if (hasNativeAudit) {
 
   const flagChecks = [
     [["website", "--help"], ["--out", "--key-out", "--site-id"]],
-    [["serve", "--help"], ["--bind", "--key-file", "--auth-key-file", "--allow-anonymous-public-site"]],
+    [["serve", "--help"], ["--bind", "--key-file", "--auth-key-file", "--allow-anonymous-public-site", "--require-veilbreak-key"]],
     [["vault", "seal", "--help"], ["--out", "--key-file", "--asset-id"]],
     [["vault", "inspect", "--help"], ["--key-file", "--asset-id"]],
     [["vault", "unseal", "--help"], ["--out", "--key-file", "--asset-id"]],
-    [["serve-3d", "--help"], ["--bind", "--key-out", "--auth-key-file", "--allow-origin", "--max-sphere-coverage"]],
+    [["serve-3d", "--help"], ["--bind", "--key-out", "--auth-key-file", "--allow-origin", "--max-sphere-coverage", "--require-veilbreak-key"]],
     [["trace-3d", "--help"], ["--image", "--key-file"]],
     [["token", "mint", "--help"], ["--key-file", "--subject", "--origin", "--asset-id", "--scope", "--ttl"]],
     [["audit-ux", "--help"], ["--json", "--strict"]],

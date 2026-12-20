@@ -644,7 +644,7 @@ test("v2 observe mode, onDecision audit hook, and reusable Node/Fetch middleware
   const decisions = [];
   const secret = crypto.randomBytes(32);
   const policy = definePolicy({
-    version: "2.5.0",
+    version: "2.6.0",
     enabled: true,
     antiStealth: "observe",
     signingSecret: secret,
@@ -765,4 +765,336 @@ test("v2 observe mode, onDecision audit hook, and reusable Node/Fetch middleware
   await tinyGw.close();
 
   await gateway.close();
+});
+
+test("VB_VERIFIED_V1 handoff verification: wire parity, skew, key bounds, verifyStealthRequest, and gateway", async () => {
+  const {
+    verifyVeilBreakHandoff,
+    verifyStealthRequest,
+    createFetchHandler,
+  } = require("../src/index.js");
+
+  const signVb = (key, ts, method, rawPath) => {
+    const mac = crypto
+      .createHmac("sha256", Buffer.isBuffer(key) ? key : Buffer.from(key, "utf8"))
+      .update(`VB_VERIFIED_V1|${ts}|${method.toUpperCase()}|${rawPath}`, "utf8")
+      .digest("hex");
+    return `v1.${ts}.${mac}`;
+  };
+
+  // 1. Exact cross-language deterministic vector (matches Rust crates/vs-server)
+  const vecKey = ["01234567", "89abcdef"].join("").repeat(2);
+  const vecTs = 1700000000;
+  const vecHdr = "v1.1700000000.11ee1bdaa5181578384aa1289e9339bf354f84f0339f341c517c38295cf83bde";
+  assert.equal(signVb(vecKey, vecTs, "POST", "/__vibeslayer/lease"), vecHdr);
+  assert.equal(
+    verifyVeilBreakHandoff(vecKey, vecHdr, "post", "/__vibeslayer/lease?foo=bar", { nowSec: vecTs }),
+    true
+  );
+  // Accept Buffer & Uint8Array keys and +-30s skew boundary
+  assert.equal(
+    verifyVeilBreakHandoff(Buffer.from(vecKey, "utf8"), vecHdr, "POST", "/__vibeslayer/lease", { nowSec: vecTs + 30 }),
+    true
+  );
+  assert.equal(
+    verifyVeilBreakHandoff(new Uint8Array(Buffer.from(vecKey, "utf8")), vecHdr, "POST", "/__vibeslayer/lease", { nowSec: vecTs - 30 }),
+    true
+  );
+
+  // 2. Reject expired/future skew (> 30s), tampered MAC, uppercase MAC, wrong path/method, malformed, < 32B key
+  assert.equal(verifyVeilBreakHandoff(vecKey, vecHdr, "POST", "/__vibeslayer/lease", { nowSec: vecTs + 31 }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, vecHdr, "POST", "/__vibeslayer/lease", { nowSec: vecTs - 31 }), false);
+  const tampered = vecHdr.slice(0, -1) + (vecHdr.endsWith("0") ? "1" : "0");
+  assert.equal(verifyVeilBreakHandoff(vecKey, tampered, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  const upperMac = `v1.${vecTs}.${vecHdr.split(".")[2].toUpperCase()}`;
+  assert.equal(verifyVeilBreakHandoff(vecKey, upperMac, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, vecHdr, "GET", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, vecHdr, "POST", "/other", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, vecHdr.replace("v1.", "v2."), "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, [vecHdr], "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, null, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(
+    verifyVeilBreakHandoff(vecKey, `v1.12345678901234567.${"a".repeat(64)}`, "POST", "/__vibeslayer/lease", { nowSec: vecTs }),
+    false
+  );
+  const shortKey = "short-key-under-32-bytes";
+  const shortHdr = signVb(shortKey, vecTs, "POST", "/__vibeslayer/lease");
+  assert.equal(verifyVeilBreakHandoff(shortKey, shortHdr, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  // UTF-8 byte-length boundary: 16 x 2-byte chars == 32 bytes (accepted), 15 x 2-byte chars == 30 bytes (rejected)
+  const utf8Key32 = "é".repeat(16);
+  const utf8Hdr = signVb(utf8Key32, vecTs, "GET", "/");
+  assert.equal(verifyVeilBreakHandoff(utf8Key32, utf8Hdr, "GET", "/", { nowSec: vecTs }), true);
+  assert.equal(verifyVeilBreakHandoff("é".repeat(15), signVb("é".repeat(15), vecTs, "GET", "/"), "GET", "/", { nowSec: vecTs }), false);
+
+  // Leading-zero timestamps and surrounding whitespace MUST be rejected (strict canonical wire format)
+  const leadZeroTs = `0${vecTs}`;
+  const leadZeroMac = crypto
+    .createHmac("sha256", Buffer.from(vecKey, "utf8"))
+    .update(`VB_VERIFIED_V1|${leadZeroTs}|POST|/__vibeslayer/lease`, "utf8")
+    .digest("hex");
+  assert.equal(
+    verifyVeilBreakHandoff(vecKey, `v1.${leadZeroTs}.${leadZeroMac}`, "POST", "/__vibeslayer/lease", { nowSec: vecTs }),
+    false
+  );
+  const dblZeroMac = crypto
+    .createHmac("sha256", Buffer.from(vecKey, "utf8"))
+    .update("VB_VERIFIED_V1|00|POST|/__vibeslayer/lease", "utf8")
+    .digest("hex");
+  assert.equal(
+    verifyVeilBreakHandoff(vecKey, `v1.00.${dblZeroMac}`, "POST", "/__vibeslayer/lease", { nowSec: 0 }),
+    false
+  );
+  assert.equal(
+    verifyVeilBreakHandoff(vecKey, signVb(vecKey, 0, "POST", "/__vibeslayer/lease"), "POST", "/__vibeslayer/lease", { nowSec: 0 }),
+    true
+  );
+  assert.equal(verifyVeilBreakHandoff(vecKey, ` ${vecHdr}`, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+  assert.equal(verifyVeilBreakHandoff(vecKey, `${vecHdr} `, "POST", "/__vibeslayer/lease", { nowSec: vecTs }), false);
+
+  // 3. verifyStealthRequest with optional veilbreakKey (including duplicate case-variant header fail-closed)
+  assert.throws(
+    () =>
+      verifyStealthRequest({
+        mode: "off",
+        headers: {},
+        veilbreakKey: "too-short",
+        method: "POST",
+        urlPath: "/v1/action/quote",
+      }),
+    (err) => err && err.status === 500 && err.code === "INVALID_POLICY"
+  );
+  assert.throws(
+    () =>
+      verifyStealthRequest({
+        mode: "off",
+        headers: {},
+        veilbreakKey: vecKey,
+        method: "POST",
+        urlPath: "/v1/action/quote",
+        nowSec: vecTs,
+      }),
+    (err) => err && err.status === 403 && err.code === "VEILBREAK_HANDOFF_DENIED"
+  );
+  assert.throws(
+    () =>
+      verifyStealthRequest({
+        mode: "strict",
+        headers: {
+          "X-VeilBreak-Verified": vecHdr,
+          "x-veilbreak-verified": vecHdr,
+        },
+        attest: null,
+        veilbreakKey: vecKey,
+        method: "POST",
+        urlPath: "/__vibeslayer/lease",
+        nowSec: vecTs,
+      }),
+    (err) => err && err.status === 403 && err.code === "VEILBREAK_HANDOFF_DENIED"
+  );
+  const okStealth = verifyStealthRequest({
+    mode: "strict",
+    headers: { "X-VeilBreak-Verified": vecHdr },
+    attest: null,
+    veilbreakKey: vecKey,
+    method: "POST",
+    urlPath: "/__vibeslayer/lease",
+    nowSec: vecTs,
+  });
+  assert.equal(okStealth.blocked, false);
+  assert.equal(okStealth.veilbreakVerified, true);
+  assert.ok(okStealth.signals.includes("VEILBREAK_VERIFIED"));
+
+  // 4. definePolicy({ veilbreakKey }) fails closed on < 32B key and enforces X-VeilBreak-Verified end-to-end
+  assert.throws(
+    () =>
+      definePolicy({
+        enabled: true,
+        signingSecret: crypto.randomBytes(32),
+        veilbreakKey: "under-32-bytes",
+        actions: { ping: { mode: "public-preview", handler: () => ({ ok: true }) } },
+      }),
+    /veilbreakKey must be at least 32 bytes/
+  );
+  const vbSecret = "policy-kit-gateway-vb-key-32byte";
+  const vbPolicy = definePolicy({
+    enabled: true,
+    signingSecret: crypto.randomBytes(32),
+    veilbreakKey: vbSecret,
+    actions: {
+      ping: {
+        mode: "public-preview",
+        allowedOrigins: ["https://app.example"],
+        params: {},
+        handler: async () => ({ pong: true }),
+      },
+    },
+  });
+  const vbGw = createGateway(vbPolicy);
+  const vbFetch = createFetchHandler(vbGw);
+  try {
+    // 4a. Pure CORS OPTIONS preflight is allowed under veilbreakKey for allowlisted origins (204)
+    //     and rejected with 403 ORIGIN_DENIED for unallowlisted origins
+    const optAllowed = await vbFetch(
+      new Request("https://edge.example/v1/action/ping", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://app.example",
+          "access-control-request-method": "POST",
+        },
+      })
+    );
+    assert.equal(optAllowed.status, 204);
+    assert.equal(optAllowed.headers.get("access-control-allow-origin"), "https://app.example");
+
+    const optDenied = await vbFetch(
+      new Request("https://edge.example/v1/action/ping", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://evil.example",
+          "access-control-request-method": "POST",
+        },
+      })
+    );
+    assert.equal(optDenied.status, 403);
+    assert.equal((await optDenied.json()).code, "ORIGIN_DENIED");
+
+    // 4b. Unauthenticated POST to UNKNOWN action returns 403 VEILBREAK_HANDOFF_DENIED (NOT 404!)
+    //     AND does NOT buffer or read the request body stream!
+    let bodyPulled = false;
+    const spyStream = new ReadableStream(
+      {
+        pull(controller) {
+          bodyPulled = true;
+          controller.enqueue(new TextEncoder().encode('{"huge":"payload"}'));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const spyReq = new Request("https://edge.example/v1/action/does.not.exist", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: spyStream,
+      duplex: "half",
+    });
+    const resUnknownUnauth = await vbFetch(spyReq);
+    assert.equal(resUnknownUnauth.status, 403);
+    assert.equal((await resUnknownUnauth.json()).code, "VEILBREAK_HANDOFF_DENIED");
+    assert.equal(bodyPulled, false, "unauthenticated POST must not buffer or read request body");
+    assert.equal(spyReq.bodyUsed, false, "unauthenticated POST must leave Request.bodyUsed false");
+
+    // 4c. Same top-of-dispatch check directly via handleNodeRequest (including duplicate case-variant headers)
+    const nowSec = Math.floor(Date.now() / 1000);
+    const goodGwHdr = signVb(vbSecret, nowSec, "POST", "/v1/action/ping");
+    let nodeBodyRead = false;
+    const mockNodeReq = {
+      method: "POST",
+      url: "/v1/action/ping",
+      headers: {
+        "X-VeilBreak-Verified": goodGwHdr,
+        "x-veilbreak-verified": goodGwHdr,
+      },
+      on(ev) {
+        if (ev === "data") nodeBodyRead = true;
+      },
+    };
+    const nodeResp = await new Promise((resolve) => {
+      let status = 0;
+      let out = "";
+      const mockNodeRes = {
+        headersSent: false,
+        writeHead(code) {
+          status = code;
+          this.headersSent = true;
+        },
+        end(data) {
+          out += data ? String(data) : "";
+          resolve({ status, body: JSON.parse(out) });
+        },
+      };
+      vbGw.handleNodeRequest(mockNodeReq, mockNodeRes);
+    });
+    assert.equal(nodeResp.status, 403);
+    assert.equal(nodeResp.body.code, "VEILBREAK_HANDOFF_DENIED");
+    assert.equal(nodeBodyRead, false);
+
+    const resMissing = await vbFetch(
+      new Request("https://edge.example/v1/action/ping", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://app.example" },
+        body: "{}",
+      })
+    );
+    assert.equal(resMissing.status, 403);
+
+    const resOk = await vbFetch(
+      new Request("https://edge.example/v1/action/ping?trace=1", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example",
+          "X-VeilBreak-Verified": goodGwHdr,
+        },
+        body: "{}",
+      })
+    );
+    assert.equal(resOk.status, 200);
+    const data = await resOk.json();
+    assert.deepEqual(data, { ok: true, data: { pong: true } });
+
+    // 4d. Verified VeilBreak handoff skips legacy x-vs-attest JSON parsing (malformed legacy header ignored)
+    const resLegacyIgnored = await vbFetch(
+      new Request("https://edge.example/v1/action/ping", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example",
+          "X-VeilBreak-Verified": goodGwHdr,
+          "x-vs-attest": "{not-valid-json",
+        },
+        body: "{}",
+      })
+    );
+    assert.equal(resLegacyIgnored.status, 200);
+    assert.deepEqual(await resLegacyIgnored.json(), { ok: true, data: { pong: true } });
+
+    // 4e. Single arrival timestamp across pre-read and dispatch checks: 30s-skewed handoff survives slow body read
+    //     Use a deterministic stubbed clock so advancing past the 30s skew window mid-body-read never flakes.
+    const realDateNow = Date.now;
+    let fakeNowMs = 1_700_000_000_000;
+    Date.now = () => fakeNowMs;
+    try {
+      const edgeSkewTs = Math.floor(fakeNowMs / 1000) - 30;
+      const edgeSkewHdr = signVb(vbSecret, edgeSkewTs, "POST", "/v1/action/ping");
+      let slowChunkSent = false;
+      const slowBody = new ReadableStream({
+        pull(controller) {
+          if (!slowChunkSent) {
+            slowChunkSent = true;
+            fakeNowMs += 5_000; // Advance 5s past the 30s skew boundary while reading the body
+            controller.enqueue(new TextEncoder().encode("{}"));
+          } else {
+            controller.close();
+          }
+        },
+      });
+      const resSlowSkew = await vbFetch(
+        new Request("https://edge.example/v1/action/ping", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example",
+            "X-VeilBreak-Verified": edgeSkewHdr,
+          },
+          body: slowBody,
+          duplex: "half",
+        })
+      );
+      assert.equal(resSlowSkew.status, 200, "handoff verified before body read must not expire mid-body-read");
+    } finally {
+      Date.now = realDateNow;
+    }
+  } finally {
+    await vbGw.close();
+  }
 });

@@ -336,7 +336,15 @@ pub extern "C" fn vs_harden_process() -> c_int {
         #[cfg(target_os = "linux")]
         {
             // SAFETY: Calls variadic `libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` with exact C ABI.
-            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -366,10 +374,9 @@ pub unsafe extern "C" fn vs_unseal_vspk2(
             let Some(key) = (unsafe { key_from_raw(master_key32) }) else {
                 return VS_ERR_AUTH;
             };
-            let (Some(domain), Some(context)) = (
-                unsafe { cstr_to_str(expected_domain) },
-                unsafe { cstr_to_str(expected_context) },
-            ) else {
+            let (Some(domain), Some(context)) = (unsafe { cstr_to_str(expected_domain) }, unsafe {
+                cstr_to_str(expected_context)
+            }) else {
                 return VS_ERR_AUTH;
             };
             let Some(blob) = (unsafe { slice_from_raw(vspk_bytes, vspk_len) }) else {
@@ -764,8 +771,14 @@ pub unsafe extern "C" fn vs_seal_vspk3_v2_stream_cb(
         ) else {
             return VS_ERR_AUTH_I64;
         };
-        let reader = CallbackReader { cb: rf, ctx: read_ctx };
-        let writer = CallbackWriter { cb: wf, ctx: write_ctx };
+        let reader = CallbackReader {
+            cb: rf,
+            ctx: read_ctx,
+        };
+        let writer = CallbackWriter {
+            cb: wf,
+            ctx: write_ctx,
+        };
         match seal_vspk3_v2_stream(&key, alg, dom, aid, ctx, reader, writer) {
             Ok(written) => i64::try_from(written).unwrap_or(VS_ERR_AUTH_I64),
             Err(_) => VS_ERR_AUTH_I64,
@@ -807,8 +820,14 @@ pub unsafe extern "C" fn vs_unseal_vspk3_v2_stream_cb(
         ) else {
             return VS_ERR_AUTH_I64;
         };
-        let reader = CallbackReader { cb: rf, ctx: read_ctx };
-        let writer = CallbackWriter { cb: wf, ctx: write_ctx };
+        let reader = CallbackReader {
+            cb: rf,
+            ctx: read_ctx,
+        };
+        let writer = CallbackWriter {
+            cb: wf,
+            ctx: write_ctx,
+        };
         match unseal_vspk3_v2_stream(&key, alg, dom, aid, ctx, reader, writer) {
             Ok(plain_bytes) => i64::try_from(plain_bytes).unwrap_or(VS_ERR_AUTH_I64),
             Err(_) => VS_ERR_AUTH_I64,
@@ -850,8 +869,14 @@ pub unsafe extern "C" fn vs_seal_vspk3_v2_stream_cb_bytes(
         ) else {
             return VS_ERR_AUTH_I64;
         };
-        let reader = CallbackReader { cb: rf, ctx: read_ctx };
-        let writer = CallbackWriter { cb: wf, ctx: write_ctx };
+        let reader = CallbackReader {
+            cb: rf,
+            ctx: read_ctx,
+        };
+        let writer = CallbackWriter {
+            cb: wf,
+            ctx: write_ctx,
+        };
         match seal_vspk3_v2_stream(&key, alg, dom, aid, ctx, reader, writer) {
             Ok(written) => i64::try_from(written).unwrap_or(VS_ERR_AUTH_I64),
             Err(_) => VS_ERR_AUTH_I64,
@@ -893,8 +918,14 @@ pub unsafe extern "C" fn vs_unseal_vspk3_v2_stream_cb_bytes(
         ) else {
             return VS_ERR_AUTH_I64;
         };
-        let reader = CallbackReader { cb: rf, ctx: read_ctx };
-        let writer = CallbackWriter { cb: wf, ctx: write_ctx };
+        let reader = CallbackReader {
+            cb: rf,
+            ctx: read_ctx,
+        };
+        let writer = CallbackWriter {
+            cb: wf,
+            ctx: write_ctx,
+        };
         match unseal_vspk3_v2_stream(&key, alg, dom, aid, ctx, reader, writer) {
             Ok(plain_bytes) => i64::try_from(plain_bytes).unwrap_or(VS_ERR_AUTH_I64),
             Err(_) => VS_ERR_AUTH_I64,
@@ -1123,10 +1154,9 @@ pub unsafe extern "C" fn vs_chacha20_poly1305_open_in_place(
         }
         let (key_arr, nonce_arr) = {
             // SAFETY: Input borrows end before forming mutable slice for `in_out_ct_and_tag`.
-            let (Some(key_s), Some(nonce_s)) = (
-                unsafe { slice_from_raw(key32, 32) },
-                unsafe { slice_from_raw(nonce12, 12) },
-            ) else {
+            let (Some(key_s), Some(nonce_s)) = (unsafe { slice_from_raw(key32, 32) }, unsafe {
+                slice_from_raw(nonce12, 12)
+            }) else {
                 return VS_ERR_AUTH;
             };
             let mut k = Zeroizing::new([0u8; 32]);
@@ -1159,7 +1189,11 @@ mod tests {
     fn make_private_temp_dir(prefix: &str) -> PathBuf {
         for _ in 0..16 {
             let r = random_bytes::<8>().unwrap();
-            let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), hex::encode(r)));
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}_{}_{}",
+                std::process::id(),
+                hex::encode(r)
+            ));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1241,7 +1275,9 @@ mod tests {
         // 3. VSPK3 v2 file seal & unseal (both AES-GCM and ChaCha20-Poly1305)
         let dir = make_private_temp_dir("vs_ffi_test");
         let in_f = dir.join("plain.bin");
-        let big: Vec<u8> = (0..150_000usize).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        let big: Vec<u8> = (0..150_000usize)
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
         fs::write(&in_f, &big).unwrap();
 
         for alg in [VS_ALG_AES256_GCM, VS_ALG_CHACHA20_POLY1305] {
@@ -1303,7 +1339,10 @@ mod tests {
                 .filter_map(|e| e.ok())
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".vstmp"))
                 .collect();
-            assert!(leftover_tmps.is_empty(), "leftover staging files: {leftover_tmps:?}");
+            assert!(
+                leftover_tmps.is_empty(),
+                "leftover staging files: {leftover_tmps:?}"
+            );
         }
 
         // Symlink input must be rejected (O_NOFOLLOW)
@@ -1355,7 +1394,8 @@ mod tests {
 
     #[test]
     fn ffi_primitives_rfc8439_kat_in_place_and_iovec_sha256() {
-        let key = hex::decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").unwrap();
+        let key = hex::decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+            .unwrap();
         let nonce = hex::decode("070000004041424344454647").unwrap();
         let aad = hex::decode("50515253c0c1c2c3c4c5c6c7").unwrap();
         let ct = hex::decode(
@@ -1418,8 +1458,14 @@ mod tests {
         let lens = [p1.len(), p2.len()];
         let mut d_iov = [0u8; 32];
         let mut d_one = [0u8; 32];
-        assert_eq!(unsafe { vs_sha256_iovec(ptrs.as_ptr(), lens.as_ptr(), 2, d_iov.as_mut_ptr()) }, 0);
-        assert_eq!(unsafe { vs_sha256(b"hello vibe-slayer".as_ptr(), 17, d_one.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { vs_sha256_iovec(ptrs.as_ptr(), lens.as_ptr(), 2, d_iov.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(
+            unsafe { vs_sha256(b"hello vibe-slayer".as_ptr(), 17, d_one.as_mut_ptr()) },
+            0
+        );
         assert_eq!(d_iov, d_one);
 
         // Zero-allocation in-place ChaCha20-Poly1305 AEAD open (success, tamper zeroization, alias rejection)

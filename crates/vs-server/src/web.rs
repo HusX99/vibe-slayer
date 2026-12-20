@@ -70,7 +70,8 @@ mod blob_serde {
                 B64.decode(v).map_err(E::custom)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16 * 1024 * 1024));
+                let mut out =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16 * 1024 * 1024));
                 while let Some(b) = seq.next_element::<u8>()? {
                     out.push(b);
                 }
@@ -184,8 +185,8 @@ impl WebBundle {
         if !ct_eq(provided_mac, &expected_mac) {
             return Err("bundle authentication failed".into());
         }
-        let disk: WebBundleDisk =
-            serde_json::from_slice(json_bytes).map_err(|e| format!("invalid .vsweb v2 json: {e}"))?;
+        let disk: WebBundleDisk = serde_json::from_slice(json_bytes)
+            .map_err(|e| format!("invalid .vsweb v2 json: {e}"))?;
         if disk.version != 2 {
             return Err(format!("unsupported .vsweb version {}", disk.version));
         }
@@ -238,7 +239,13 @@ impl WebBundle {
             let info = encode_asset_info(&site_id, &norm, &ct_type);
             let asset_key = hkdf_sha256_32(master_key.as_bytes(), &asset_salt, &info)?;
             let nonce = random_bytes::<12>()?;
-            let ct = aead_seal(AeadAlg::Aes256Gcm, asset_key.as_bytes(), &nonce, &info, &plain)?;
+            let ct = aead_seal(
+                AeadAlg::Aes256Gcm,
+                asset_key.as_bytes(),
+                &nonce,
+                &info,
+                &plain,
+            )?;
             let mut blob = Vec::with_capacity(12 + ct.len());
             blob.extend_from_slice(&nonce);
             blob.extend_from_slice(&ct);
@@ -298,7 +305,9 @@ impl WebLeaseGuardState {
     }
 
     fn allow_lease_rate(&mut self, ip_key: &str, now: Instant) -> bool {
-        let g_elapsed = now.duration_since(self.global_bucket.last_refill).as_secs_f64();
+        let g_elapsed = now
+            .duration_since(self.global_bucket.last_refill)
+            .as_secs_f64();
         self.global_bucket.tokens = (self.global_bucket.tokens + g_elapsed * 50.0).min(200.0);
         self.global_bucket.last_refill = now;
         if self.global_bucket.tokens < 1.0 {
@@ -338,6 +347,11 @@ impl WebLeaseGuardState {
 pub struct WebServerState {
     pub bundle: Arc<WebBundle>,
     pub auth_signing_key: Option<SecretKey32>,
+    /// Optional shared secret (>= 32 UTF-8 bytes) requiring `X-VeilBreak-Verified` (`VB_VERIFIED_V1`)
+    /// on sensitive fetch routes (`POST /__vibeslayer/lease` and `GET /assets/*`) while keeping the
+    /// empty HTML shell (`/`, `/__vibeslayer/loader.js`, `/healthz`, SPA fallback) reachable for
+    /// VeilBreak gate injection.
+    pub require_veilbreak_key: Option<Arc<Zeroizing<String>>>,
     /// Must be explicitly `true` to serve `/__vibeslayer/lease` without a signed bearer grant.
     pub allow_anonymous_public_site: bool,
     pub spa_fallback: bool,
@@ -372,6 +386,7 @@ impl WebServerState {
         Self {
             bundle,
             auth_signing_key,
+            require_veilbreak_key: None,
             allow_anonymous_public_site,
             spa_fallback,
             guard_mode,
@@ -385,6 +400,13 @@ impl WebServerState {
     pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpNet>) -> Self {
         self.trusted_proxies = trusted_proxies;
         self
+    }
+
+    pub fn with_require_veilbreak_key(mut self, key: impl Into<String>) -> Result<Self, String> {
+        let key = Zeroizing::new(key.into());
+        crate::validate_veilbreak_key(key.as_str())?;
+        self.require_veilbreak_key = Some(Arc::new(key));
+        Ok(self)
     }
 }
 
@@ -441,10 +463,7 @@ async fn handle_shell(State(st): State<WebServerState>) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHELL_CSP),
-    );
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SHELL_CSP));
     (StatusCode::OK, headers, Html(html))
 }
 
@@ -476,7 +495,10 @@ async fn handle_asset(
         }
     }
     let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         CACHE_CONTROL,
@@ -513,9 +535,7 @@ fn origin_matches_host(headers: &HeaderMap, require_https: bool) -> bool {
     };
     match rest {
         Some(authority)
-            if !authority.is_empty()
-                && !authority.contains('/')
-                && !authority.contains('@') =>
+            if !authority.is_empty() && !authority.contains('/') && !authority.contains('@') =>
         {
             authority.eq_ignore_ascii_case(host)
         }
@@ -552,13 +572,9 @@ async fn handle_lease(
             .filter(|s| !s.is_empty());
 
         if let Some(auth) = bearer_opt {
-            if let Ok(claims) = verify_session_grant(
-                signing_key,
-                auth,
-                Some(&st.bundle.site_id),
-                None,
-                Some(now),
-            ) {
+            if let Ok(claims) =
+                verify_session_grant(signing_key, auth, Some(&st.bundle.site_id), None, Some(now))
+            {
                 if !claims.scopes.iter().any(|s| s == "web:lease") {
                     return Err(StatusCode::FORBIDDEN);
                 }
@@ -615,7 +631,9 @@ async fn handle_lease(
     let peer_is_trusted_proxy = connect
         .as_ref()
         .map(|Extension(ConnectInfo(addr))| {
-            st.trusted_proxies.iter().any(|net| net.contains(&addr.ip()))
+            st.trusted_proxies
+                .iter()
+                .any(|net| net.contains(&addr.ip()))
         })
         .unwrap_or(false);
     let behind_https_proxy = peer_is_trusted_proxy
@@ -677,13 +695,10 @@ async fn handle_lease(
     }
 
     // Offload P-256 ECDH + per-asset HKDF + manifest sealing to spawn_blocking under bounded semaphore.
-    let permit = tokio::time::timeout(
-        Duration::from_secs(5),
-        st.lease_sem.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let permit = tokio::time::timeout(Duration::from_secs(5), st.lease_sem.clone().acquire_owned())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
     // Recheck resume grant expiry after waiting for admission permit (CWE-613).
     if let Some(res_exp) = verified_resume_exp {
@@ -1475,8 +1490,19 @@ async fn handle_loader_js() -> impl IntoResponse {
         HeaderValue::from_static("application/javascript; charset=utf-8"),
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
     (StatusCode::OK, headers, LOADER_JS)
+}
+
+async fn handle_web_health() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "vs-server",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn handle_spa_fallback(State(st): State<WebServerState>) -> Response {
@@ -1487,15 +1513,31 @@ async fn handle_spa_fallback(State(st): State<WebServerState>) -> Response {
     }
 }
 
-pub fn build_web_router(state: WebServerState) -> Router {
-    Router::new()
-        .route("/", get(handle_shell))
-        .route("/__vibeslayer/loader.js", get(handle_loader_js))
+pub fn build_web_router(mut state: WebServerState) -> Router {
+    let veilbreak_verifier = state
+        .require_veilbreak_key
+        .take()
+        .map(|k| Arc::new(crate::VeilBreakVerifier::new(k.as_str())));
+
+    let mut gated_routes = Router::new()
         .route(
             "/__vibeslayer/lease",
             post(handle_lease).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/assets/{*asset_path}", get(handle_asset))
+        .route("/assets/{*asset_path}", get(handle_asset));
+
+    if let Some(verifier) = veilbreak_verifier {
+        gated_routes = gated_routes.layer(axum::middleware::from_fn_with_state(
+            verifier,
+            crate::veilbreak_handoff_middleware,
+        ));
+    }
+
+    Router::new()
+        .route("/", get(handle_shell))
+        .route("/healthz", get(handle_web_health))
+        .route("/__vibeslayer/loader.js", get(handle_loader_js))
+        .merge(gated_routes)
         .fallback(get(handle_spa_fallback))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1566,13 +1608,23 @@ mod tests {
         });
 
         // 1. SPA deep-link fallback returns 200 HTML shell + CSP header
-        let resp_spa = raw_http(addr, "GET /products/watch-42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        let resp_spa = raw_http(
+            addr,
+            "GET /products/watch-42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(resp_spa.contains("200 OK"));
         assert!(resp_spa.contains("/__vibeslayer/loader.js"));
-        assert!(resp_spa.to_ascii_lowercase().contains("content-security-policy:"));
+        assert!(resp_spa
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"));
 
         // 1b. loader.js includes vibeSlayerDecryptAsset, vibeSlayerSeal, and #app / index.html / vs_token bootstrap
-        let resp_loader = raw_http(addr, "GET /__vibeslayer/loader.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        let resp_loader = raw_http(
+            addr,
+            "GET /__vibeslayer/loader.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(resp_loader.contains("vibeSlayerDecryptAsset"));
         assert!(resp_loader.contains("vibeSlayerSeal"));
         assert!(resp_loader.contains("lease sealed"));
@@ -1613,7 +1665,8 @@ mod tests {
 
         // 3. CRIT-01: unauthenticated lease request MUST fail closed with 401!
         let rng = ring::rand::SystemRandom::new();
-        let kp = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let kp = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+            .unwrap();
         let pub_b64 = B64.encode(kp.compute_public_key().unwrap().as_ref());
         let lease_body = format!("{{\"client_pub_b64\":\"{pub_b64}\"}}");
         let resp_unauth = raw_http(
@@ -1644,7 +1697,10 @@ mod tests {
             bad_pub_body.len()
         );
         let resp_bad_pub = raw_http(addr, &bad_pub_req).await;
-        assert!(resp_bad_pub.contains("400"), "expected 400 on bad pubkey, got: {resp_bad_pub}");
+        assert!(
+            resp_bad_pub.contains("400"),
+            "expected 400 on bad pubkey, got: {resp_bad_pub}"
+        );
 
         let auth_req = format!(
             "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
@@ -1659,7 +1715,10 @@ mod tests {
             .expect("authenticated lease must return resume_token");
 
         let resp_replay = raw_http(addr, &auth_req).await;
-        assert!(resp_replay.contains("409"), "expected 409 on jti replay, got: {resp_replay}");
+        assert!(
+            resp_replay.contains("409"),
+            "expected 409 on jti replay, got: {resp_replay}"
+        );
 
         // 5. Reloads using X-VibeSlayer-Resume succeed cleanly without resending single-use jti,
         //    while cross-site resume requests are blocked with 403!
@@ -1668,16 +1727,25 @@ mod tests {
             lease_body.len()
         );
         let resp_resume_1 = raw_http(addr, &resume_req).await;
-        assert!(resp_resume_1.contains("200 OK"), "expected 200 on reload #1, got: {resp_resume_1}");
+        assert!(
+            resp_resume_1.contains("200 OK"),
+            "expected 200 on reload #1, got: {resp_resume_1}"
+        );
         let resp_resume_2 = raw_http(addr, &resume_req).await;
-        assert!(resp_resume_2.contains("200 OK"), "expected 200 on reload #2, got: {resp_resume_2}");
+        assert!(
+            resp_resume_2.contains("200 OK"),
+            "expected 200 on reload #2, got: {resp_resume_2}"
+        );
 
         let resume_cross_evil = format!(
             "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nX-VibeSlayer-Resume: {resume_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
             lease_body.len()
         );
         let resp_resume_evil = raw_http(addr, &resume_cross_evil).await;
-        assert!(resp_resume_evil.contains("403"), "expected 403 on cross-site resume, got: {resp_resume_evil}");
+        assert!(
+            resp_resume_evil.contains("403"),
+            "expected 403 on cross-site resume, got: {resp_resume_evil}"
+        );
 
         assert!(!resp_loader.contains("nextScript.textContent ="));
         assert!(resp_loader.contains("vs_resume"));
@@ -1747,7 +1815,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(same_host.contains("200 OK"), "expected 200, got: {same_host}");
+        assert!(
+            same_host.contains("200 OK"),
+            "expected 200, got: {same_host}"
+        );
 
         // Burst flood hits per-IP ECDH rate limit (429)
         let mut saw_429 = false;
@@ -1766,6 +1837,175 @@ mod tests {
             }
         }
         assert!(saw_429, "expected 429 from lease token-bucket rate limiter");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_router_enforces_veilbreak_handoff_on_lease_and_assets_while_allowing_shell_boot() {
+        let mk = SecretKey32::generate().unwrap();
+        let bundle = Arc::new(
+            WebBundle::seal_files(
+                "vb-site",
+                mk,
+                vec![(
+                    "app.js".into(),
+                    "application/javascript".into(),
+                    b"console.log('ok');".to_vec(),
+                )],
+            )
+            .unwrap(),
+        );
+        // Key < 32 UTF-8 bytes fails closed at config init
+        assert!(
+            WebServerState::new(Arc::clone(&bundle), None, true, true, GuardMode::Observe,)
+                .with_require_veilbreak_key("short-key-under-32-bytes")
+                .is_err()
+        );
+
+        let secret = "vb-web-router-shared-secret-32b!";
+        let state = WebServerState::new(Arc::clone(&bundle), None, true, true, GuardMode::Observe)
+            .with_require_veilbreak_key(secret)
+            .unwrap();
+        let app = build_web_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = now_unix_secs();
+        let sign = |ts: u64, method: &str, path: &str| -> String {
+            let msg = format!("VB_VERIFIED_V1|{ts}|{method}|{path}");
+            let mac = vs_crypto::hmac_sha256(secret.as_bytes(), msg.as_bytes());
+            format!("v1.{ts}.{}", hex::encode(mac))
+        };
+
+        // 1. Public shell & health routes stay reachable without X-VeilBreak-Verified so
+        //    VeilBreak can inject /__veilbreak/gate.js on initial browser load (no plaintext secrets!).
+        for public_path in ["/healthz", "/", "/__vibeslayer/loader.js", "/pricing"] {
+            let resp = raw_http(
+                addr,
+                &format!(
+                    "GET {public_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                resp.contains("200 OK"),
+                "expected 200 on public shell route {public_path}, got: {resp}"
+            );
+            assert!(
+                !resp.contains("console.log('ok')"),
+                "public route {public_path} must never leak sealed plaintext"
+            );
+        }
+
+        // 2. Missing header on GET /assets/* -> 403 fail-closed
+        let asset_etag: String = state
+            .bundle
+            .assets
+            .get("app.js")
+            .unwrap()
+            .etag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(16)
+            .collect();
+        let resp_asset_no_hdr = raw_http(
+            addr,
+            &format!("GET /assets/app.js?v={asset_etag} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            resp_asset_no_hdr.contains("403"),
+            "expected 403 on unsigned asset: {resp_asset_no_hdr}"
+        );
+
+        // 3. Valid handoff (case-insensitive header name, query string excluded from MAC) -> 200
+        let asset_hdr = sign(now, "GET", "/assets/app.js");
+        let resp_asset = raw_http(
+            addr,
+            &format!("GET /assets/app.js?v={asset_etag} HTTP/1.1\r\nHost: localhost\r\nx-veilbreak-verified: {asset_hdr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            resp_asset.contains("200 OK"),
+            "expected 200 on signed versioned asset: {resp_asset}"
+        );
+
+        // 4. Tampered MAC, wrong path, wrong method, expired timestamp, duplicate headers on /assets/* -> 403
+        let mut tampered = asset_hdr.clone();
+        let flip = if tampered.ends_with('0') { '1' } else { '0' };
+        tampered.pop();
+        tampered.push(flip);
+        let resp_tampered = raw_http(
+            addr,
+            &format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {tampered}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_tampered.contains("403"));
+
+        let wrong_path = sign(now, "GET", "/assets/other.js");
+        let resp_wrong_path = raw_http(
+            addr,
+            &format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {wrong_path}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_wrong_path.contains("403"));
+
+        let wrong_method = sign(now, "POST", "/assets/app.js");
+        let resp_wrong_method = raw_http(
+            addr,
+            &format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {wrong_method}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_wrong_method.contains("403"));
+
+        let expired = sign(now.saturating_sub(31), "GET", "/assets/app.js");
+        let resp_expired = raw_http(
+            addr,
+            &format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {expired}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_expired.contains("403"));
+
+        let resp_dup = raw_http(
+            addr,
+            &format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {asset_hdr}\r\nX-VeilBreak-Verified: {asset_hdr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_dup.contains("403"));
+
+        // 5. POST /__vibeslayer/lease blocked without header (or wrong method/path), allowed with valid POST header
+        let rng = ring::rand::SystemRandom::new();
+        let kp = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+            .unwrap();
+        let pub_b64 = B64.encode(kp.compute_public_key().unwrap().as_ref());
+        let lease_body = format!("{{\"client_pub_b64\":\"{pub_b64}\"}}");
+        let resp_lease_no_hdr = raw_http(
+            addr,
+            &format!(
+                "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
+                lease_body.len()
+            ),
+        )
+        .await;
+        assert!(resp_lease_no_hdr.contains("403"));
+
+        let lease_hdr = sign(now, "POST", "/__vibeslayer/lease");
+        let resp_lease_ok = raw_http(
+            addr,
+            &format!(
+                "POST /__vibeslayer/lease HTTP/1.1\r\nHost: localhost\r\nX-VeilBreak-Verified: {lease_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lease_body}",
+                lease_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            resp_lease_ok.contains("200 OK"),
+            "expected 200 on signed lease: {resp_lease_ok}"
+        );
 
         srv.abort();
     }

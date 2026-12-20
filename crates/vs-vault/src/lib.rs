@@ -154,10 +154,7 @@ fn derive_v2_subkeys(
         .map_err(|_| VaultError::AuthenticationFailed)?;
     let cmt_key = hkdf_sha256_32(master_key.as_bytes(), salt, &cmt_info)
         .map_err(|_| VaultError::AuthenticationFailed)?;
-    let hdr_cmt = hmac_sha256_parts(
-        cmt_key.as_bytes(),
-        &[b"VSPK3_V2_HDR|", salt, alg_tag, info],
-    );
+    let hdr_cmt = hmac_sha256_parts(cmt_key.as_bytes(), &[b"VSPK3_V2_HDR|", salt, alg_tag, info]);
     Ok((enc_key, cmt_key, hdr_cmt))
 }
 
@@ -173,7 +170,15 @@ fn chunk_ctx_commitment_with_key(
 ) -> [u8; 32] {
     let flag = [if is_final { 1u8 } else { 0u8 }];
     let idx_be = chunk_index.to_be_bytes();
-    cmt_hmac.sign_parts(&[b"VSPK3_V2_CTX|", salt, nonce, &idx_be, &flag, info, aead_tag])
+    cmt_hmac.sign_parts(&[
+        b"VSPK3_V2_CTX|",
+        salt,
+        nonce,
+        &idx_be,
+        &flag,
+        info,
+        aead_tag,
+    ])
 }
 
 /// Reusable AAD scratch buffer (`salt || hdr_cmt || chunk_index_be || is_final || info`).
@@ -227,7 +232,8 @@ pub fn seal_vspk3_v2_stream<R: Read, W: Write>(
     let salt = random_bytes::<32>().map_err(|_| VaultError::AuthenticationFailed)?;
     let (enc_key, cmt_key, hdr_cmt) = derive_v2_subkeys(master_key, &salt, &info, alg)?;
 
-    let aead_key = StreamAeadKey::new(alg, &enc_key).map_err(|_| VaultError::AuthenticationFailed)?;
+    let aead_key =
+        StreamAeadKey::new(alg, &enc_key).map_err(|_| VaultError::AuthenticationFailed)?;
     let cmt_hmac = HmacKey::new(&cmt_key);
     let mut aad_scratch = ChunkAadScratch::new(&salt, &hdr_cmt, &info);
 
@@ -237,7 +243,10 @@ pub fn seal_vspk3_v2_stream<R: Read, W: Write>(
 
     let max_chunks = max_chunks_for_alg(alg);
     let mut buf = Zeroizing::new(vec![0u8; VSPK3_V2_CHUNK_PLAIN + 1]);
-    let mut final_plain = Zeroizing::new(vec![0u8; VSPK3_V2_MAX_FINAL_RECORD_LEN - VSPK3_V2_TRAILER_LEN]);
+    let mut final_plain = Zeroizing::new(vec![
+        0u8;
+        VSPK3_V2_MAX_FINAL_RECORD_LEN - VSPK3_V2_TRAILER_LEN
+    ]);
     let mut carried: Option<u8> = None;
     let mut chunk_index: u64 = 0;
 
@@ -299,15 +308,8 @@ pub fn seal_vspk3_v2_stream<R: Read, W: Write>(
         let tag = aead_key
             .seal_in_place_separate_tag(&nonce, aad, fslice)
             .map_err(|_| VaultError::AuthenticationFailed)?;
-        let ctx_cmt = chunk_ctx_commitment_with_key(
-            &cmt_hmac,
-            &salt,
-            &nonce,
-            &info,
-            chunk_index,
-            true,
-            &tag,
-        );
+        let ctx_cmt =
+            chunk_ctx_commitment_with_key(&cmt_hmac, &salt, &nonce, &info, chunk_index, true, &tag);
 
         writer.write_all(fslice)?;
         writer.write_all(&tag)?;
@@ -395,7 +397,8 @@ pub fn unseal_vspk3_v2_stream<R: Read, W: Write>(
         return Err(VaultError::AuthenticationFailed);
     }
 
-    let aead_key = StreamAeadKey::new(alg, &enc_key).map_err(|_| VaultError::AuthenticationFailed)?;
+    let aead_key =
+        StreamAeadKey::new(alg, &enc_key).map_err(|_| VaultError::AuthenticationFailed)?;
     let cmt_hmac = HmacKey::new(&cmt_key);
     let mut aad_scratch = ChunkAadScratch::new(&salt, &hdr_cmt, &info);
     let max_chunks = max_chunks_for_alg(alg);
@@ -706,15 +709,9 @@ impl<R: Read + Seek> Vspk3V2RandomAccess<R> {
         }
         let mut aad_scratch = ChunkAadScratch::new(&self.salt, &self.hdr_cmt, &self.info);
         let aad = aad_scratch.update(chunk_index, is_final);
-        let mut plain = aead_open_detached(
-            self.alg,
-            self.enc_key.as_bytes(),
-            &nonce,
-            aad,
-            ct,
-            &tag,
-        )
-        .map_err(|_| VaultError::AuthenticationFailed)?;
+        let mut plain =
+            aead_open_detached(self.alg, self.enc_key.as_bytes(), &nonce, aad, ct, &tag)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
 
         if !is_final {
             return Ok(plain);
@@ -1008,8 +1005,8 @@ pub fn unseal_vspk2_bounded(
     if blob.len() < hdr_end || blob.len() - hdr_end > max_plain_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let dom = std::str::from_utf8(&blob[40..40 + dlen])
-        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let dom =
+        std::str::from_utf8(&blob[40..40 + dlen]).map_err(|_| VaultError::AuthenticationFailed)?;
     let aid = std::str::from_utf8(&blob[40 + dlen..40 + dlen + alen])
         .map_err(|_| VaultError::AuthenticationFailed)?;
     let ctx = std::str::from_utf8(&blob[40 + dlen + alen..hdr_end])
@@ -1058,8 +1055,10 @@ mod tests {
         for alg in [AeadAlg::Aes256Gcm, AeadAlg::ChaCha20Poly1305] {
             for &sz in &[0usize, 1, 1020, 1024, 65_535, 65_536, 65_537, 200_000] {
                 let plain: Vec<u8> = (0..sz).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-                let sealed = seal_vspk3_v2(&mk, alg, "weights", "llama-7b", "prod", &plain).unwrap();
-                let opened = unseal_vspk3_v2(&mk, alg, "weights", "llama-7b", "prod", &sealed).unwrap();
+                let sealed =
+                    seal_vspk3_v2(&mk, alg, "weights", "llama-7b", "prod", &plain).unwrap();
+                let opened =
+                    unseal_vspk3_v2(&mk, alg, "weights", "llama-7b", "prod", &sealed).unwrap();
                 assert_eq!(opened, plain, "mismatch at size {sz} alg {alg:?}");
 
                 let mut ra = Vspk3V2RandomAccess::open(
@@ -1091,21 +1090,46 @@ mod tests {
         let gap_blob = &sealed[..VSPK3_V2_PREFIX_LEN + VSPK3_V2_MAX_FINAL_RECORD_LEN + 1];
         let mut sink = Vec::new();
         assert!(matches!(
-            unseal_vspk3_v2_stream(&mk, AeadAlg::Aes256Gcm, "cad", "gearbox", "prod", Cursor::new(gap_blob), &mut sink),
+            unseal_vspk3_v2_stream(
+                &mk,
+                AeadAlg::Aes256Gcm,
+                "cad",
+                "gearbox",
+                "prod",
+                Cursor::new(gap_blob),
+                &mut sink
+            ),
             Err(VaultError::AuthenticationFailed)
         ));
-        assert!(sink.is_empty(), "must not emit chunk 0 before rejecting gap truncation");
+        assert!(
+            sink.is_empty(),
+            "must not emit chunk 0 before rejecting gap truncation"
+        );
 
         // HIGH-02 regression: Vspk3V2RandomAccess::open rejects truncated & extended vaults!
         let trunc_1chunk = &sealed[..VSPK3_V2_PREFIX_LEN + VSPK3_V2_INTERMEDIATE_RECORD_LEN];
         assert!(matches!(
-            Vspk3V2RandomAccess::open(&mk, AeadAlg::Aes256Gcm, "cad", "gearbox", "prod", Cursor::new(trunc_1chunk)),
+            Vspk3V2RandomAccess::open(
+                &mk,
+                AeadAlg::Aes256Gcm,
+                "cad",
+                "gearbox",
+                "prod",
+                Cursor::new(trunc_1chunk)
+            ),
             Err(VaultError::AuthenticationFailed)
         ));
         let mut extended = sealed.clone();
         extended.extend_from_slice(&[0u8; 1024]);
         assert!(matches!(
-            Vspk3V2RandomAccess::open(&mk, AeadAlg::Aes256Gcm, "cad", "gearbox", "prod", Cursor::new(&extended)),
+            Vspk3V2RandomAccess::open(
+                &mk,
+                AeadAlg::Aes256Gcm,
+                "cad",
+                "gearbox",
+                "prod",
+                Cursor::new(&extended)
+            ),
             Err(VaultError::AuthenticationFailed)
         ));
 
@@ -1117,7 +1141,14 @@ mod tests {
         reordered.copy_within(c1..c1 + VSPK3_V2_INTERMEDIATE_RECORD_LEN, c0);
         reordered[c1..c1 + VSPK3_V2_INTERMEDIATE_RECORD_LEN].copy_from_slice(&first_chunk);
         assert!(matches!(
-            unseal_vspk3_v2(&mk, AeadAlg::Aes256Gcm, "cad", "gearbox", "prod", &reordered),
+            unseal_vspk3_v2(
+                &mk,
+                AeadAlg::Aes256Gcm,
+                "cad",
+                "gearbox",
+                "prod",
+                &reordered
+            ),
             Err(VaultError::AuthenticationFailed)
         ));
     }
@@ -1129,10 +1160,16 @@ mod tests {
         let s1 = seal_vspk3_v1(&mk, "backend", "cfg", "prod", msg).unwrap();
         let p92: &[u8; VSPK3_V1_PREFIX_LEN] = s1[..VSPK3_V1_PREFIX_LEN].try_into().unwrap();
         verify_vspk3_v1_header_commitment(&mk, "backend", "cfg", "prod", p92).unwrap();
-        assert_eq!(unseal_vspk3_v1(&mk, "backend", "cfg", "prod", &s1).unwrap(), msg);
+        assert_eq!(
+            unseal_vspk3_v1(&mk, "backend", "cfg", "prod", &s1).unwrap(),
+            msg
+        );
 
         let s2 = pack_vspk2(&mk, "backend", "cfg", "prod", msg).unwrap();
-        assert_eq!(unseal_vspk2(&mk, "backend", Some("cfg"), "prod", &s2).unwrap(), msg);
+        assert_eq!(
+            unseal_vspk2(&mk, "backend", Some("cfg"), "prod", &s2).unwrap(),
+            msg
+        );
         assert!(unseal_vspk2(&mk, "backend", Some("other"), "prod", &s2).is_err());
         // VSPK2 rejects pipe delimiter on both pack and unseal (even when decoded header matches expected values)
         assert!(matches!(
@@ -1167,7 +1204,10 @@ mod tests {
             out
         };
         let ctrl = build_raw_vspk2("dom", "aid", "ctx");
-        assert_eq!(unseal_vspk2(&mk, "dom", Some("aid"), "ctx", &ctrl).unwrap(), msg);
+        assert_eq!(
+            unseal_vspk2(&mk, "dom", Some("aid"), "ctx", &ctrl).unwrap(),
+            msg
+        );
         assert!(matches!(
             unseal_vspk2_bounded(&mk, "dom", Some("aid"), "ctx", &ctrl, msg.len() - 1),
             Err(VaultError::AuthenticationFailed)
@@ -1176,7 +1216,11 @@ mod tests {
             unseal_vspk2_bounded(&mk, "dom", Some("aid"), "ctx", &ctrl, msg.len()).unwrap(),
             msg
         );
-        for (d, a, c) in [("d|1", "aid", "ctx"), ("dom", "a|1", "ctx"), ("dom", "aid", "c|1")] {
+        for (d, a, c) in [
+            ("d|1", "aid", "ctx"),
+            ("dom", "a|1", "ctx"),
+            ("dom", "aid", "c|1"),
+        ] {
             let piped = build_raw_vspk2(d, a, c);
             assert!(matches!(
                 unseal_vspk2(&mk, d, Some(a), c, &piped),
@@ -1204,7 +1248,8 @@ mod tests {
                 *b = (next_u64() & 0xff) as u8;
             }
             for &alg in &[AeadAlg::Aes256Gcm, AeadAlg::ChaCha20Poly1305] {
-                let sealed = seal_vspk3_v2(&mk, alg, "dom|with|pipe", "asset-1", "prod", &plain).unwrap();
+                let sealed =
+                    seal_vspk3_v2(&mk, alg, "dom|with|pipe", "asset-1", "prod", &plain).unwrap();
                 assert_eq!(
                     unseal_vspk3_v2(&mk, alg, "dom|with|pipe", "asset-1", "prod", &sealed).unwrap(),
                     plain
@@ -1237,8 +1282,11 @@ mod tests {
         }
 
         // 500 seeded single-bit flips, truncations, appends, and random garbage blobs
-        let base_plain: Vec<u8> = (0..70_000usize).map(|i| (i.wrapping_mul(37) & 0xff) as u8).collect();
-        let base_sealed = seal_vspk3_v2(&mk, AeadAlg::Aes256Gcm, "fuzz", "v2", "prod", &base_plain).unwrap();
+        let base_plain: Vec<u8> = (0..70_000usize)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        let base_sealed =
+            seal_vspk3_v2(&mk, AeadAlg::Aes256Gcm, "fuzz", "v2", "prod", &base_plain).unwrap();
         for iter in 0..500usize {
             let mode = iter % 4;
             let mutated = match mode {
@@ -1285,7 +1333,10 @@ mod tests {
                         break;
                     }
                 }
-                assert!(!all_ok, "mutation iter={iter} mode={mode} passed all random-access chunks");
+                assert!(
+                    !all_ok,
+                    "mutation iter={iter} mode={mode} passed all random-access chunks"
+                );
             }
         }
     }

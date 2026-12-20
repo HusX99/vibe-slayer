@@ -625,7 +625,8 @@ impl WatermarkEngine {
                     if rw >= 64 && rh >= 64 {
                         let (folded, var) = whiten_and_fold_128(&rs, rw, rh);
                         if var >= 1e-2 {
-                            let (_, z) = locate_sync_offset(&folded, &self.sync_fft_conj, &mut planner);
+                            let (_, z) =
+                                locate_sync_offset(&folded, &self.sync_fft_conj, &mut planner);
                             best_candidates.push((inv_scale, z));
                         }
                     }
@@ -643,13 +644,8 @@ impl WatermarkEngine {
                 }
                 if let Some((rs, rw, rh)) = resample_luma(fine_luma, fw, fh, fine_inv) {
                     if rw >= 64 && rh >= 64 {
-                        let cand = self.try_decode_at_luma(
-                            &rs,
-                            rw,
-                            rh,
-                            1.0 / fine_inv,
-                            &mut planner,
-                        );
+                        let cand =
+                            self.try_decode_at_luma(&rs, rw, rh, 1.0 / fine_inv, &mut planner);
                         if cand.verified_mac {
                             return Ok(cand);
                         }
@@ -685,7 +681,9 @@ pub fn decode_frame_rgb_blind(
 }
 
 fn rgb_to_luma(rgb: &[u8], width: usize, height: usize) -> Result<Vec<f32>, WatermarkError> {
-    let n = width.checked_mul(height).ok_or(WatermarkError::InvalidBuffer)?;
+    let n = width
+        .checked_mul(height)
+        .ok_or(WatermarkError::InvalidBuffer)?;
     let mut luma = Vec::with_capacity(n);
     for i in 0..n {
         let p = i * 3;
@@ -696,7 +694,12 @@ fn rgb_to_luma(rgb: &[u8], width: usize, height: usize) -> Result<Vec<f32>, Wate
     Ok(luma)
 }
 
-fn resample_luma(src: &[f32], sw: usize, sh: usize, scale: f32) -> Option<(Vec<f32>, usize, usize)> {
+fn resample_luma(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    scale: f32,
+) -> Option<(Vec<f32>, usize, usize)> {
     let dw = ((sw as f32) * scale).round().max(1.0) as usize;
     let dh = ((sh as f32) * scale).round().max(1.0) as usize;
     let total = dw.checked_mul(dh)?;
@@ -892,7 +895,8 @@ pub mod tardos {
             for i in 0..safe_len {
                 let idx = (i as u64).to_le_bytes();
                 let h = hmac_sha256_parts(master_key.as_bytes(), &[b"VS_TARDOS_BIAS|", &idx]);
-                let u = (u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]) as f64)
+                let u = (u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+                    as f64)
                     / (u64::MAX as f64);
                 let theta = t_min + u * (t_max - t_min);
                 let p = theta.sin().powi(2).clamp(safe_delta, 1.0 - safe_delta);
@@ -907,14 +911,16 @@ pub mod tardos {
 
         pub fn codeword(&self, user_id: u64) -> Vec<u8> {
             let uid = user_id.to_le_bytes();
-            let user_seed = hmac_sha256_parts(self.master_key.as_bytes(), &[b"VS_TARDOS_USER|", &uid]);
+            let user_seed =
+                hmac_sha256_parts(self.master_key.as_bytes(), &[b"VS_TARDOS_USER|", &uid]);
             let mut bits = Vec::with_capacity(self.biases.len());
             for (i, &p) in self.biases.iter().enumerate() {
                 let mut input = [0u8; 40];
                 input[..32].copy_from_slice(&user_seed);
                 input[32..40].copy_from_slice(&(i as u64).to_le_bytes());
                 let h = sha256(&input);
-                let u = (u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]) as f64)
+                let u = (u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+                    as f64)
                     / (u64::MAX as f64);
                 bits.push(if u < p { 1 } else { 0 });
             }
@@ -923,7 +929,12 @@ pub mod tardos {
 
         /// Symmetric Tardos accusation score normalized by $\sqrt{m}$. Requires `n >= 128`
         /// segments before accusing any user to prevent small-sample false accusations.
-        pub fn score_user(&self, user_id: u64, observed_bits: &[u8], z_threshold: f64) -> TardosScore {
+        pub fn score_user(
+            &self,
+            user_id: u64,
+            observed_bits: &[u8],
+            z_threshold: f64,
+        ) -> TardosScore {
             let cw = self.codeword(user_id);
             let n = cw.len().min(observed_bits.len());
             if n < MIN_TARDOS_SEGMENTS
@@ -1012,7 +1023,8 @@ mod tests {
                     let v11 = src[(y1 * sw + x1) * 3 + ch] as f32;
                     let top = v00 + (v10 - v00) * fx;
                     let bot = v01 + (v11 - v01) * fx;
-                    out[(y * dw + x) * 3 + ch] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+                    out[(y * dw + x) * 3 + ch] =
+                        (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }

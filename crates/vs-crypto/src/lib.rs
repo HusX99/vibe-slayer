@@ -239,7 +239,11 @@ impl StreamAeadKey {
     ) -> Result<[u8; 16], CryptoError> {
         let tag = self
             .lsk
-            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), in_out)
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::from(aad),
+                in_out,
+            )
             .map_err(|_| CryptoError::AuthenticationFailed)?;
         let mut out = [0u8; 16];
         out.copy_from_slice(tag.as_ref());
@@ -269,15 +273,19 @@ impl StreamAeadKey {
     }
 }
 
-/// Pre-expanded HMAC-SHA256 key for streaming commitment computation.
+/// Pre-expanded HMAC-SHA256 key for streaming commitment computation and constant-time verification.
 pub struct HmacKey {
     key: hmac::Key,
 }
 
 impl HmacKey {
     pub fn new(key: &SecretKey32) -> Self {
+        Self::from_slice(key.as_bytes())
+    }
+
+    pub fn from_slice(key: &[u8]) -> Self {
         Self {
-            key: hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()),
+            key: hmac::Key::new(hmac::HMAC_SHA256, key),
         }
     }
 
@@ -290,6 +298,25 @@ impl HmacKey {
         let mut out = [0u8; 32];
         out.copy_from_slice(tag.as_ref());
         out
+    }
+
+    pub fn verify(&self, msg: &[u8], expected_tag: &[u8]) -> Result<(), CryptoError> {
+        if expected_tag.len() != 32 {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        hmac::verify(&self.key, msg, expected_tag).map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    pub fn verify_parts(&self, parts: &[&[u8]], expected_tag: &[u8]) -> Result<(), CryptoError> {
+        if expected_tag.len() != 32 {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        let expected = self.sign_parts(parts);
+        if ct_eq(&expected, expected_tag) {
+            Ok(())
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 }
 
@@ -305,7 +332,11 @@ pub fn aead_seal_detached(
     let lsk = LessSafeKey::new(unbound);
     let mut buf = plaintext.to_vec();
     let tag = lsk
-        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            &mut buf,
+        )
         .map_err(|_| CryptoError::AuthenticationFailed)?;
     let mut tag_bytes = [0u8; 16];
     tag_bytes.copy_from_slice(tag.as_ref());
@@ -326,7 +357,11 @@ pub fn aead_open_detached(
     let mut in_out = Vec::with_capacity(ciphertext.len() + 16);
     in_out.extend_from_slice(ciphertext);
     in_out.extend_from_slice(tag16);
-    match lsk.open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut in_out) {
+    match lsk.open_in_place(
+        Nonce::assume_unique_for_key(*nonce),
+        Aad::from(aad),
+        &mut in_out,
+    ) {
         Ok(pt) => {
             let len = pt.len();
             in_out.truncate(len);
@@ -356,7 +391,11 @@ pub fn aead_open_in_place(
     let unbound = UnboundKey::new(alg.ring_alg(), key).map_err(|_| CryptoError::InvalidKey)?;
     let lsk = LessSafeKey::new(unbound);
     let plain_len = ct_and_tag.len() - 16;
-    match lsk.open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), ct_and_tag) {
+    match lsk.open_in_place(
+        Nonce::assume_unique_for_key(*nonce),
+        Aad::from(aad),
+        ct_and_tag,
+    ) {
         Ok(pt) => {
             let n = pt.len();
             if n != plain_len {
@@ -442,7 +481,11 @@ impl SessionAead {
     }
 
     /// Seal plaintext with the next strictly monotonic nonce. Returns `(nonce12, ct_with_tag)`.
-    pub fn seal_next(&self, aad: &[u8], plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), CryptoError> {
+    pub fn seal_next(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<([u8; 12], Vec<u8>), CryptoError> {
         let mut cur = self.counter.load(Ordering::Relaxed);
         let seq = loop {
             if cur >= MAX_SESSION_NONCE_COUNTER {
@@ -462,14 +505,23 @@ impl SessionAead {
         nonce[..8].copy_from_slice(&self.nonce_prefix);
         nonce[8..].copy_from_slice(&(seq as u32).to_be_bytes());
         let mut buf = plaintext.to_vec();
-        let tag = self.stream_key.seal_in_place_separate_tag(&nonce, aad, &mut buf)?;
+        let tag = self
+            .stream_key
+            .seal_in_place_separate_tag(&nonce, aad, &mut buf)?;
         buf.extend_from_slice(&tag);
         Ok((nonce, buf))
     }
 
-    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    pub fn open(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ct_and_tag: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let mut buf = ct_and_tag.to_vec();
-        let len = self.stream_key.open_in_place_detached(nonce, aad, &mut buf)?;
+        let len = self
+            .stream_key
+            .open_in_place_detached(nonce, aad, &mut buf)?;
         buf.truncate(len);
         Ok(buf)
     }
@@ -616,7 +668,10 @@ mod tests {
         assert_eq!(&n0[8..], &0u32.to_be_bytes());
         assert_eq!(&n1[8..], &1u32.to_be_bytes());
 
-        assert_eq!(sess.open(&n0, b"aad-0", &ct0).unwrap(), b"hello zero-geometry");
+        assert_eq!(
+            sess.open(&n0, b"aad-0", &ct0).unwrap(),
+            b"hello zero-geometry"
+        );
         assert_eq!(sess.open(&n1, b"aad-1", &ct1).unwrap(), b"second frame");
         assert!(sess.open(&n0, b"wrong-aad", &ct0).is_err());
 

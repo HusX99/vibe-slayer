@@ -27,6 +27,14 @@ export interface StealthVerdict {
   riskScore: number;
   signals: string[];
   blocked: boolean;
+  veilbreakVerified?: boolean;
+}
+
+export interface VeilBreakHandoffOptions {
+  /** Override current UNIX epoch seconds (defaults to `Math.floor(Date.now() / 1000)`). */
+  nowSec?: number;
+  /** Maximum allowed clock skew in seconds (defaults to `30`). */
+  maxSkewSec?: number;
 }
 
 export interface PolicyDecisionEvent {
@@ -69,8 +77,17 @@ export interface ActionDefinition<P = Record<string, unknown>, R = unknown> {
 export interface PolicyConfig {
   version?: string;
   enabled?: boolean;
+  /**
+   * @deprecated Legacy standalone `antiStealth` heuristics are deprecated when fronted by
+   * `veilbreak` + `X-VeilBreak-Verified` (`VB_VERIFIED_V1`); configure `veilbreakKey` instead.
+   */
   antiStealth?: AntiStealthMode;
   signingSecret: Buffer | string;
+  /**
+   * Optional shared secret (>= 32 UTF-8 bytes) enforcing `X-VeilBreak-Verified` (`VB_VERIFIED_V1`)
+   * upstream handoff verification fail-closed on gateway action requests.
+   */
+  veilbreakKey?: Buffer | Uint8Array | string | null;
   defaultLeaseTtlMs?: number;
   maxBodyBytes?: number;
   bodyTimeoutMs?: number;
@@ -101,12 +118,36 @@ export declare function validateActionParams(
   paramRules: Record<string, ParamRule>,
   candidate: unknown
 ): Record<string, unknown>;
+/**
+ * Verify a VeilBreak `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) upstream handoff header in constant time.
+ * Requires a key of at least 32 UTF-8 bytes; fails closed (`false`) on invalid key, malformed header,
+ * MAC mismatch, wrong method/path, or clock skew exceeding `maxSkewSec` (default 30s).
+ */
+export declare function verifyVeilBreakHandoff(
+  key: Buffer | Uint8Array | string,
+  headerValue: unknown,
+  method: string,
+  urlPath: string,
+  opts?: VeilBreakHandoffOptions
+): boolean;
+/**
+ * Verify request anti-stealth posture.
+ *
+ * When `veilbreakKey` (>= 32 UTF-8 bytes) is set, enforces `X-VeilBreak-Verified` (`VB_VERIFIED_V1`)
+ * fail-closed and short-circuits legacy heuristics on valid handoff.
+ * Standalone `antiStealth` heuristics are legacy/deprecated when fronted by `veilbreak` + `X-VeilBreak-Verified`.
+ */
 export declare function verifyStealthRequest(opts: {
   mode?: AntiStealthMode;
   headers?: Record<string, unknown>;
   attest?: StealthAttestation | null;
   actionName?: string;
   origin?: string;
+  veilbreakKey?: Buffer | Uint8Array | string | null;
+  method?: string;
+  urlPath?: string;
+  nowSec?: number;
+  maxSkewSec?: number;
 }): StealthVerdict;
 export declare function buildBoundingBoxPreviewGlb(
   sourceGlbBytes: Buffer | Uint8Array,
@@ -135,6 +176,10 @@ export declare function createFetchHandler(
   gateway: PolicyGateway,
   opts?: { prefix?: string; getClientIp?: ((request: Request) => string | null | undefined) | null }
 ): (request: Request) => Promise<Response>;
+/**
+ * @deprecated Legacy standalone `antiStealth` heuristics are deprecated when fronted by
+ * `veilbreak` + `X-VeilBreak-Verified` (`VB_VERIFIED_V1`).
+ */
 export declare function buildStealthAttestation(opts?: {
   mode?: AntiStealthMode;
   actionName?: string;

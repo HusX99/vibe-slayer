@@ -47,7 +47,8 @@ Every command below matches the live CLI `--help` contracts:
 # Seal & serve a static website or SPA (.vsweb v2)
 vibe-slayer website ./dist --out ./site.vsweb --key-out ./site.key --site-id my-site
 vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8780 --key-file ./site.key --allow-anonymous-public-site
-# (For authenticated .vsweb sites, swap --allow-anonymous-public-site for --auth-key-file ./auth.key)
+# (For private .vsweb sites, swap --allow-anonymous-public-site for --auth-key-file ./auth.key;
+#  when fronted by VeilBreak, set VS_VEILBREAK_KEY / --require-veilbreak-key to require X-VeilBreak-Verified)
 
 # Seal, inspect & unseal AI model weights / binaries (VSPK3 v2 STREAM AEAD)
 [ -e ./vault.key ] || (set -C; umask 077; openssl rand -hex 32 > ./vault.key)

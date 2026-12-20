@@ -24,10 +24,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain with clippy
+      - name: Install Rust toolchain with clippy & rustfmt
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Rust workspace
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -46,6 +46,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Rust workspace formatting check (rustfmt)
+        run: cargo fmt --all -- --check
+
       - name: Rust workspace clippy (--locked, -D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -62,6 +65,24 @@ jobs:
         run: |
           make -C vibeslayer-native-core all
           ./vibeslayer-native-core/bin/test_c_sdk
+
+      - name: JS auto-protect native CLI delegation tests
+        run: VIBESLAYER_BIN="$PWD/vibeslayer-native-core/bin/vibe-slayer" node --test vibeslayer-suite/test/auto.test.js
+
+      - name: C99 SDK & FFI ASan + UBSan sanitizer check
+        run: |
+          set -euo pipefail
+          tmpbin="$(mktemp "${RUNNER_TEMP:-/tmp}/test_c_sdk_asan.XXXXXX")"
+          trap 'rm -f "$tmpbin"' EXIT
+          gcc -O1 -g -std=c99 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror \
+            vibeslayer-native-core/sdk_c/test_c_sdk.c \
+            -Lvibeslayer-native-core/bin -lvibeslayer \
+            -Wl,-rpath,"$PWD/vibeslayer-native-core/bin" \
+            -o "$tmpbin"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            "$tmpbin"
 
       - name: VibeSlayer AI Skill deterministic self-tests (advisor + native audit-ux + CLI parity)
         run: node skills/vibe-slayer/scripts/self-test.js
@@ -85,10 +106,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain with clippy & wasm32 target
+      - name: Install Rust toolchain with clippy, rustfmt & wasm32 target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
       - name: Cache Rust feature-split & WASM crates
@@ -100,12 +121,16 @@ jobs:
             . -> target
             crates/vs-web-wasm -> target
 
-      - name: Rust vs-server feature-split checks (web-only & 3d-only)
+      - name: Rust vs-server feature-split checks (no-default, web-only & 3d-only)
         run: |
+          cargo clippy --locked -p vs-server --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p vs-server --no-default-features --features web --all-targets -- -D warnings
           cargo clippy --locked -p vs-server --no-default-features --features 3d --all-targets -- -D warnings
           cargo test --locked -p vs-server --no-default-features --features web
           cargo test --locked -p vs-server --no-default-features --features 3d
+
+      - name: Pure-Rust WASM vault formatting check (rustfmt)
+        run: cargo fmt --manifest-path crates/vs-web-wasm/Cargo.toml -- --check
 
       - name: Pure-Rust WASM vault clippy, tests & wasm32-unknown-unknown build
         run: |

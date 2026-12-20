@@ -3,8 +3,10 @@
 const crypto = require("node:crypto");
 const http = require("node:http");
 
+const VEILBREAK_VERIFIED_AT_SYM = Symbol("vibeslayer.veilbreakVerifiedAt");
+
 const CONFIG = Object.freeze({
-  VERSION: "2.5.0",
+  VERSION: "2.6.0",
   DEFAULT_ENABLED: false,
   DEFAULT_LEASE_TTL_MS: 30_000,
   DEFAULT_REPLAY_WINDOW_MS: 30_000,
@@ -17,8 +19,66 @@ const CONFIG = Object.freeze({
   MODES: new Set(["public-preview", "server-only", "client-sealed"]),
   ANTI_STEALTH_MODES: new Set(["off", "observe", "balanced", "strict"]),
   ANTI_STEALTH_THRESHOLDS: Object.freeze({ off: Infinity, observe: Infinity, balanced: 4, strict: 2 }),
+  VEILBREAK_KEY_MIN_BYTES: 32,
+  VEILBREAK_MAX_SKEW_SEC: 30,
   PARAM_TYPES: new Set(["int", "number", "string", "boolean", "enum"]),
 });
+
+function toUtf8KeyBuffer(key) {
+  if (Buffer.isBuffer(key)) return key;
+  if (key instanceof Uint8Array) return Buffer.from(key.buffer, key.byteOffset, key.byteLength);
+  if (typeof key === "string") return Buffer.from(key, "utf8");
+  return null;
+}
+
+/**
+ * Verify a VeilBreak `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) upstream handoff MAC in constant time.
+ *
+ * Wire format: `v1.<ts_unix_sec>.<mac_hex>` where:
+ * - `ts_unix_sec` is 1..16 ASCII digits within `maxSkewSec` (default 30s) of `nowSec`.
+ * - `mac_hex` is 64 lowercase hex chars of
+ *   `HMAC-SHA256(UTF8(key), UTF8("VB_VERIFIED_V1|" + ts + "|" + METHOD_UPPER + "|" + raw_path_without_query))`.
+ * - `key` must be at least 32 UTF-8 bytes; fails closed (`false`) otherwise.
+ */
+function verifyVeilBreakHandoff(key, headerValue, method, urlPath, opts = {}) {
+  const keyBuf = toUtf8KeyBuffer(key);
+  if (!keyBuf || keyBuf.length < CONFIG.VEILBREAK_KEY_MIN_BYTES) return false;
+  if (typeof headerValue !== "string" || typeof method !== "string" || method.length === 0) return false;
+  if (typeof urlPath !== "string" || urlPath.length === 0) return false;
+
+  const parts = headerValue.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const tsStr = parts[1];
+  const macHex = parts[2];
+  if (!/^(?:0|[1-9][0-9]{0,15})$/.test(tsStr) || !/^[0-9a-f]{64}$/.test(macHex)) return false;
+
+  const maxSkewSec = opts && opts.maxSkewSec !== undefined ? opts.maxSkewSec : CONFIG.VEILBREAK_MAX_SKEW_SEC;
+  const nowSec = opts && opts.nowSec !== undefined ? opts.nowSec : Math.floor(Date.now() / 1000);
+  if (
+    typeof maxSkewSec !== "number" || !Number.isInteger(maxSkewSec) || maxSkewSec < 0 ||
+    typeof nowSec !== "number" || !Number.isInteger(nowSec) || nowSec < 0
+  ) {
+    return false;
+  }
+
+  const tsBig = BigInt(tsStr);
+  const nowBig = BigInt(nowSec);
+  const skew = tsBig >= nowBig ? tsBig - nowBig : nowBig - tsBig;
+  if (skew > BigInt(maxSkewSec)) return false;
+
+  const qIdx = urlPath.indexOf("?");
+  const hIdx = urlPath.indexOf("#");
+  let cut = urlPath.length;
+  if (qIdx !== -1 && qIdx < cut) cut = qIdx;
+  if (hIdx !== -1 && hIdx < cut) cut = hIdx;
+  const rawPath = urlPath.slice(0, cut);
+  if (rawPath.length === 0) return false;
+
+  const msg = `VB_VERIFIED_V1|${tsStr}|${method.toUpperCase()}|${rawPath}`;
+  const expected = crypto.createHmac("sha256", keyBuf).update(msg, "utf8").digest();
+  const provided = Buffer.from(macHex, "hex");
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
 
 function normalizeAntiStealth(val = "off") {
   const s = String(val ?? "off").trim().toLowerCase();
@@ -55,11 +115,22 @@ function normalizeHeaderBag(headers) {
   const out = Object.create(null);
   if (!headers || typeof headers !== "object") return out;
   for (const [k, v] of Object.entries(headers)) {
-    out[String(k).toLowerCase()] = v;
+    const low = String(k).toLowerCase();
+    if (low === "x-veilbreak-verified" && Object.hasOwn(out, low)) {
+      out[low] = Array.isArray(out[low]) ? [...out[low], v] : [out[low], v];
+    } else {
+      out[low] = v;
+    }
   }
   return out;
 }
 
+/**
+ * Build a client-side stealth attestation digest.
+ * @deprecated Legacy standalone `antiStealth` heuristics are deprecated when fronted by
+ * `veilbreak` + `X-VeilBreak-Verified` (`VB_VERIFIED_V1`); prefer `verifyVeilBreakHandoff`
+ * or `veilbreakKey` in `verifyStealthRequest` / `definePolicy`.
+ */
 function buildStealthAttestation({
   mode = "off",
   actionName = "",
@@ -94,10 +165,47 @@ function buildStealthAttestation({
   return { s, f, p, d };
 }
 
-function verifyStealthRequest({ mode = "off", headers = {}, attest = null, actionName = "", origin = "" }) {
+/**
+ * Verify request anti-stealth posture.
+ *
+ * When `veilbreakKey` (>= 32 UTF-8 bytes) is supplied, enforces the signed `X-VeilBreak-Verified`
+ * (`VB_VERIFIED_V1`) upstream handoff header fail-closed (403 on missing/invalid MAC or skew > 30s)
+ * and short-circuits legacy client heuristics on valid handoff.
+ *
+ * @note Standalone `antiStealth` header/attestation heuristics are legacy/deprecated when fronted by
+ * `veilbreak` + `X-VeilBreak-Verified`; configure `veilbreakKey` for cryptographic origin gating.
+ */
+function verifyStealthRequest({
+  mode = "off",
+  headers = {},
+  attest = null,
+  actionName = "",
+  origin = "",
+  veilbreakKey = null,
+  method = "POST",
+  urlPath = "",
+  nowSec,
+  maxSkewSec,
+} = {}) {
   const m = normalizeAntiStealth(mode);
-  if (m === "off") return { mode: m, riskScore: 0, signals: [], blocked: false };
+  if ((veilbreakKey === null || veilbreakKey === undefined) && m === "off") {
+    return { mode: m, riskScore: 0, signals: [], blocked: false };
+  }
   const hdrs = normalizeHeaderBag(headers);
+  if (veilbreakKey !== null && veilbreakKey !== undefined) {
+    const vbKeyBuf = toUtf8KeyBuffer(veilbreakKey);
+    if (!vbKeyBuf || vbKeyBuf.length < CONFIG.VEILBREAK_KEY_MIN_BYTES) {
+      throw policyError("INVALID_POLICY", 500, "veilbreakKey must be at least 32 bytes");
+    }
+    const vbOk = verifyVeilBreakHandoff(vbKeyBuf, hdrs["x-veilbreak-verified"], method, urlPath, {
+      nowSec,
+      maxSkewSec,
+    });
+    if (!vbOk) {
+      throw policyError("VEILBREAK_HANDOFF_DENIED", 403, "Missing or invalid X-VeilBreak-Verified handoff header");
+    }
+    return { mode: m, riskScore: 0, signals: ["VEILBREAK_VERIFIED"], blocked: false, veilbreakVerified: true };
+  }
   const signals = [];
   let riskScore = 0;
   const ua = String(hdrs["user-agent"] || "");
@@ -295,6 +403,14 @@ function definePolicy(raw) {
     throw policyError("INVALID_POLICY", 500, "bodyTimeoutMs must be a positive finite number <= 2147483647");
   }
 
+  let veilbreakKey = null;
+  if (raw.veilbreakKey !== undefined && raw.veilbreakKey !== null) {
+    const vbBuf = toUtf8KeyBuffer(raw.veilbreakKey);
+    if (!vbBuf || vbBuf.length < CONFIG.VEILBREAK_KEY_MIN_BYTES) {
+      throw policyError("INVALID_POLICY", 500, "veilbreakKey must be at least 32 bytes");
+    }
+    veilbreakKey = Buffer.from(vbBuf);
+  }
   const defaultAntiStealth = normalizeAntiStealth(raw.antiStealth ?? "off");
   const actions = Object.create(null);
   for (const [actionName, spec] of Object.entries(raw.actions)) {
@@ -349,6 +465,7 @@ function definePolicy(raw) {
     enabled: Boolean(raw.enabled ?? CONFIG.DEFAULT_ENABLED),
     antiStealth: normalizeAntiStealth(raw.antiStealth ?? "off"),
     signingSecret: secret,
+    veilbreakKey,
     defaultLeaseTtlMs,
     maxBodyBytes,
     bodyTimeoutMs,
@@ -666,6 +783,7 @@ function redactResult(value, redactFields) {
 
 function createGateway(policy) {
   const gatewaySecret = Buffer.from(policy.signingSecret);
+  const gatewayVeilbreakKey = policy.veilbreakKey ? Buffer.from(policy.veilbreakKey) : null;
   const leaseUses = new Map();
   const rateBuckets = new Map();
   let server = null;
@@ -866,6 +984,7 @@ function createGateway(policy) {
     } catch {
       throw policyError("BAD_URL", 400, "Malformed request URL");
     }
+    const rawPathNoQuery = rawUrl.split(/[?#]/)[0] || "/";
     if (req.method === "OPTIONS" && url.pathname.startsWith(prefix)) {
       const name = decodeActionName(url.pathname.slice(prefix.length));
       const optAction = Object.hasOwn(policy.actions, name) ? policy.actions[name] : null;
@@ -891,6 +1010,17 @@ function createGateway(policy) {
       return;
     }
 
+    // Enforce VeilBreak upstream handoff at the VERY TOP of POST dispatch — BEFORE action
+    // lookup, checkOrigin, and readJsonBody (prevents action enumeration and unauthenticated body buffering).
+    if (gatewayVeilbreakKey) {
+      const vbHdr = normalizeHeaderBag(req.headers)["x-veilbreak-verified"];
+      const verifiedAtSec = req[VEILBREAK_VERIFIED_AT_SYM];
+      const verifyOpts = Number.isInteger(verifiedAtSec) ? { nowSec: verifiedAtSec } : undefined;
+      if (!verifyVeilBreakHandoff(gatewayVeilbreakKey, vbHdr, req.method, rawPathNoQuery, verifyOpts)) {
+        throw policyError("VEILBREAK_HANDOFF_DENIED", 403, "Missing or invalid X-VeilBreak-Verified handoff header");
+      }
+    }
+
     const actionName = decodeActionName(url.pathname.slice(prefix.length));
     const action = Object.hasOwn(policy.actions, actionName) ? policy.actions[actionName] : null;
     if (!action) {
@@ -906,21 +1036,34 @@ function createGateway(policy) {
     req._vsCorsHdrs = corsHdrs;
     checkOrigin(action, originHeader);
     const body = await readJsonBody(req);
-    let attestObj = body && typeof body === "object" ? body.attest ?? null : null;
-    if (!attestObj && req.headers["x-vs-attest"]) {
-      try {
-        attestObj = JSON.parse(String(req.headers["x-vs-attest"]));
-      } catch {
-        throw policyError("STEALTH_ATTEST_INVALID", 403, "Invalid x-vs-attest JSON header");
+    let stealthVerdict;
+    if (gatewayVeilbreakKey) {
+      stealthVerdict = {
+        mode: action.antiStealth,
+        riskScore: 0,
+        signals: ["VEILBREAK_VERIFIED"],
+        blocked: false,
+        veilbreakVerified: true,
+      };
+    } else {
+      let attestObj = body && typeof body === "object" ? body.attest ?? null : null;
+      if (!attestObj && req.headers["x-vs-attest"]) {
+        try {
+          attestObj = JSON.parse(String(req.headers["x-vs-attest"]));
+        } catch {
+          throw policyError("STEALTH_ATTEST_INVALID", 403, "Invalid x-vs-attest JSON header");
+        }
       }
+      stealthVerdict = verifyStealthRequest({
+        mode: action.antiStealth,
+        headers: req.headers,
+        attest: attestObj,
+        actionName: action.name,
+        origin: originHeader,
+        method: req.method,
+        urlPath: rawPathNoQuery,
+      });
     }
-    const stealthVerdict = verifyStealthRequest({
-      mode: action.antiStealth,
-      headers: req.headers,
-      attest: attestObj,
-      actionName: action.name,
-      origin: originHeader,
-    });
     if (policy.onDecision) {
       try {
         policy.onDecision({
@@ -1090,6 +1233,7 @@ function createGateway(policy) {
       leaseUses.clear();
       rateBuckets.clear();
       gatewaySecret.fill(0);
+      if (gatewayVeilbreakKey) gatewayVeilbreakKey.fill(0);
       if (!server) return;
       await new Promise((resolve) => server.close(() => resolve()));
       server = null;
@@ -1211,6 +1355,44 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
       headers[k.toLowerCase()] = v;
     });
 
+    // Fail closed on VeilBreak upstream handoff BEFORE reading any request body or inspecting action names.
+    // Capture one receipt timestamp so slow body reads cannot cause timestamp drift between pre-read and dispatch checks.
+    let handoffCheckedAtSec = undefined;
+    if (
+      gateway.policy?.enabled &&
+      gateway.policy?.veilbreakKey &&
+      request.method === "POST" &&
+      url.pathname.startsWith(prefix)
+    ) {
+      handoffCheckedAtSec = Math.floor(Date.now() / 1000);
+      if (
+        !verifyVeilBreakHandoff(gateway.policy.veilbreakKey, headers["x-veilbreak-verified"], "POST", url.pathname, {
+          nowSec: handoffCheckedAtSec,
+        })
+      ) {
+        if (gateway.policy.onDecision) {
+          try {
+            gateway.policy.onDecision({
+              action: `${url.pathname}${url.search}`,
+              origin: headers.origin || headers["x-vs-origin"] || "",
+              blocked: true,
+              code: "VEILBREAK_HANDOFF_DENIED",
+              status: 403,
+              ts: Date.now(),
+            });
+          } catch {}
+        }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "VEILBREAK_HANDOFF_DENIED",
+            error: "VEILBREAK_HANDOFF_DENIED: Missing or invalid X-VeilBreak-Verified handoff header",
+          }),
+          { status: 403, headers: { "content-type": "application/json" } }
+        );
+      }
+    }
+
     // Compute CORS headers for early 400/413 responses only when policy is enabled and origin is explicitly allowlisted.
     let earlyCors = {};
     const browserOrigin = headers.origin || "";
@@ -1310,6 +1492,9 @@ function createFetchHandler(gateway, { prefix = "/v1/action/", getClientIp = nul
     mockReq.url = `${url.pathname}${url.search}`;
     mockReq.originalUrl = mockReq.url;
     mockReq.headers = headers;
+    if (handoffCheckedAtSec !== undefined) {
+      mockReq[VEILBREAK_VERIFIED_AT_SYM] = handoffCheckedAtSec;
+    }
     let resolvedIp = "fetch-anon";
     if (typeof getClientIp === "function") {
       try {
@@ -1358,6 +1543,7 @@ module.exports = {
   definePolicy,
   validateActionParams,
   buildStealthAttestation,
+  verifyVeilBreakHandoff,
   verifyStealthRequest,
   createGateway,
   createNodeMiddleware,

@@ -3,6 +3,26 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.6.0] - 2026-12-20
+
+### Added
+- **Cryptographic VeilBreak Upstream Handoff (`VB_VERIFIED_V1` / `X-VeilBreak-Verified`):**
+  - Added pre-expanded constant-time HMAC-SHA256 verification (`vs_crypto::HmacKey::verify_parts`, `crates/vs-server/src/lib.rs`, `web.rs`, `--require-veilbreak-key` / `VS_VEILBREAK_KEY` on `serve` & `serve-3d`, `>= 32` UTF-8 bytes, `<= 30s` skew, duplicate-header rejection, zeroized key storage) gating sensitive lease/asset/3D API routes while allowing initial browser bootstrap shells, `/healthz`, and CORS `OPTIONS` preflights.
+  - Added `verifyVeilBreakHandoff` and pre-body `veilbreakKey` enforcement (with CORS `OPTIONS` exemption and deprecation note for standalone `antiStealth`) in `vibeslayer-policy-kit`.
+  - Added hardened root `docker-compose.yml` pairing `veilbreak` + `vibe-slayer` over an internal Docker network with `VEILBREAK_UPSTREAM_SIGN_KEY` / `VS_VEILBREAK_KEY`.
+- **Standalone Native Binary Resolution & Streaming File Delegation (`vibeslayer-suite/src/auto.js`):**
+  - Updated `ensureNativeBinary()` with fail-closed `VIBESLAYER_BIN` override and absolute-only `PATH` resolution (restricting Windows candidates to directly spawnable `.exe` binaries).
+  - Added native-first streaming `sealVspk3V2File` / `unsealVspk3V2File` (`--key-stdin`, `nativeCliBin` override), atomic verify-before-rename `unsealTarget`, and 64 KiB streaming `sha256File` / entropy calculation.
+- **Security Testing & Fuzzing Coverage:**
+  - Added deterministic zero-dependency untrusted-input fuzz suites (`crates/{vs-vault,vs-3d,vs-server}/tests/fuzz_invariants.rs`), cross-OS Cargo CLI E2E integration tests (`vibeslayer-native-core/rust_core/tests/cli_e2e.rs`), C99 SDK + Rust FFI ASan/UBSan CI sanitizer checks, `cargo fmt --check`, and Trivy `HIGH,CRITICAL` SARIF + zero-dep JS supply-chain gates.
+  - Added `crates/vs-web-wasm/README.md` documenting standalone browser WebAssembly vault usage and deduplicated `docs/threat-model-and-benchmarks.md` vs `docs/vision-and-benchmarks.md`.
+
+### Changed
+- **Thin Modular Rust CLI Facade:** Decomposed `vibeslayer-native-core/rust_core/src/main.rs` (`2,577 -> 294` lines) into focused `#![forbid(unsafe_code)]` modules under `src/commands/{mod,vault,web,stream3d,security}.rs` with byte-identical `--help` output across all subcommands.
+
+### Fixed
+- **Untrusted GLB Parser Hardening (`crates/vs-3d/src/lib.rs`):** Fixed 6 uncaught panic vectors in `Scene3D::from_glb_bytes` via upstream `gltf 1.4.1` (out-of-bounds primitive attribute accessors, empty/missing-MIME images, invalid `indices`/`TEXCOORD_0` component types, undersized `byteStride`, and zero-count/overflowing accessor & sparse spans).
+
 ## [2.5.0] - 2026-12-15
 
 ### Added

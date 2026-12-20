@@ -1,4 +1,4 @@
-//! `vibeslayer-core` (`v2.5.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
+//! `vibeslayer-core` (`v2.6.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
 //!
 //! All core capabilities live in standalone, reusable workspace crates:
 //! - [`vs_crypto`]: Audited `ring` (BoringSSL) P-256 ECDH, AES-256-GCM, ChaCha20-Poly1305, HKDF,
@@ -147,8 +147,16 @@ pub mod scan {
 
     const RULES: &[(&str, &str, &str)] = &[
         ("PRIVATE_KEY_PEM", "HIGH", "-----BEGIN PRIVATE KEY-----"),
-        ("RSA_PRIVATE_KEY_PEM", "HIGH", "-----BEGIN RSA PRIVATE KEY-----"),
-        ("EC_PRIVATE_KEY_PEM", "HIGH", "-----BEGIN EC PRIVATE KEY-----"),
+        (
+            "RSA_PRIVATE_KEY_PEM",
+            "HIGH",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ),
+        (
+            "EC_PRIVATE_KEY_PEM",
+            "HIGH",
+            "-----BEGIN EC PRIVATE KEY-----",
+        ),
         ("AWS_ACCESS_KEY", "HIGH", "AKIA"),
         ("GITHUB_PAT", "HIGH", "ghp_"),
         ("STRIPE_LIVE_SECRET", "HIGH", "sk_live_"),
@@ -156,7 +164,10 @@ pub mod scan {
     ];
 
     fn is_skipped_dir(name: &str) -> bool {
-        matches!(name, ".git" | "node_modules" | "target" | ".vibeslayer" | "dist")
+        matches!(
+            name,
+            ".git" | "node_modules" | "target" | ".vibeslayer" | "dist"
+        )
     }
 
     fn scan_file_inner(path: &Path, findings: &mut Vec<ScanFinding>) -> usize {

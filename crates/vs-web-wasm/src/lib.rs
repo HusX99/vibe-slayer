@@ -379,11 +379,10 @@ mod tests {
     // NIST SP 800-38D Test Case 13 (AES-256-GCM, empty plaintext & AAD)
     #[test]
     fn nist_sp800_38d_tc13_empty_plaintext() {
-        let key: [u8; 32] = hex_decode(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        .try_into()
-        .unwrap();
+        let key: [u8; 32] =
+            hex_decode("0000000000000000000000000000000000000000000000000000000000000000")
+                .try_into()
+                .unwrap();
         let nonce: [u8; 12] = hex_decode("000000000000000000000000").try_into().unwrap();
         let tag = hex_decode("530f8afbc74536b9a963b4f1c4cb738b");
         let mut out = [0u8; 0];
@@ -391,33 +390,37 @@ mod tests {
 
         let mut bad_tag = tag.clone();
         bad_tag[15] ^= 0x01;
-        assert_eq!(aes256_gcm_open(&key, &nonce, &[], &bad_tag, &mut out), Err(()));
+        assert_eq!(
+            aes256_gcm_open(&key, &nonce, &[], &bad_tag, &mut out),
+            Err(())
+        );
     }
 
     // NIST SP 800-38D Test Case 14 (AES-256-GCM, 16-byte plaintext, empty AAD)
     #[test]
     fn nist_sp800_38d_tc14_single_block() {
-        let key: [u8; 32] = hex_decode(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        .try_into()
-        .unwrap();
+        let key: [u8; 32] =
+            hex_decode("0000000000000000000000000000000000000000000000000000000000000000")
+                .try_into()
+                .unwrap();
         let nonce: [u8; 12] = hex_decode("000000000000000000000000").try_into().unwrap();
         let mut ct_tag = hex_decode("cea7403d4d606b6e074ec5d3baf39d18");
         ct_tag.extend_from_slice(&hex_decode("d0d1c8a799996bf0265b98b5d48ab919"));
         let mut out = [0u8; 16];
-        assert_eq!(aes256_gcm_open(&key, &nonce, &[], &ct_tag, &mut out), Ok(16));
+        assert_eq!(
+            aes256_gcm_open(&key, &nonce, &[], &ct_tag, &mut out),
+            Ok(16)
+        );
         assert_eq!(out, [0u8; 16]);
     }
 
     // NIST SP 800-38D Test Case 16 (AES-256-GCM, non-block-aligned 60B plaintext + 20B AAD)
     #[test]
     fn nist_sp800_38d_tc16_unaligned_plaintext_and_aad() {
-        let key: [u8; 32] = hex_decode(
-            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
-        )
-        .try_into()
-        .unwrap();
+        let key: [u8; 32] =
+            hex_decode("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+                .try_into()
+                .unwrap();
         let nonce: [u8; 12] = hex_decode("cafebabefacedbaddecaf888").try_into().unwrap();
         let aad = hex_decode("feedfacedeadbeeffeedfacedeadbeefabaddad2");
         let expected_pt = hex_decode(
@@ -438,22 +441,30 @@ mod tests {
         // 1-bit flip in AAD, CT, nonce, and tag must all fail
         let mut bad_aad = aad.clone();
         bad_aad[0] ^= 0x80;
-        assert_eq!(aes256_gcm_open(&key, &nonce, &bad_aad, &ct_tag, &mut out), Err(()));
+        assert_eq!(
+            aes256_gcm_open(&key, &nonce, &bad_aad, &ct_tag, &mut out),
+            Err(())
+        );
         let mut bad_ct = ct_tag.clone();
         bad_ct[5] ^= 0x01;
-        assert_eq!(aes256_gcm_open(&key, &nonce, &aad, &bad_ct, &mut out), Err(()));
+        assert_eq!(
+            aes256_gcm_open(&key, &nonce, &aad, &bad_ct, &mut out),
+            Err(())
+        );
         let mut bad_nonce = nonce;
         bad_nonce[11] ^= 0x01;
-        assert_eq!(aes256_gcm_open(&key, &bad_nonce, &aad, &ct_tag, &mut out), Err(()));
+        assert_eq!(
+            aes256_gcm_open(&key, &bad_nonce, &aad, &ct_tag, &mut out),
+            Err(())
+        );
     }
 
     #[test]
     fn ffi_rejects_overlapping_buffers_and_trailing_vault_bytes() {
-        let key = hex_decode(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        );
+        let key = hex_decode("0000000000000000000000000000000000000000000000000000000000000000");
         let nonce = hex_decode("000000000000000000000000");
-        let mut buf = hex_decode("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
+        let mut buf =
+            hex_decode("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
         // In-place overlap must fail cleanly (-1) instead of creating aliasing slices
         let rc = unsafe {
             vs_open_aead(
@@ -474,7 +485,8 @@ mod tests {
         vault_with_trailer.extend_from_slice(&key);
         vault_with_trailer.extend_from_slice(&0u16.to_le_bytes());
         vault_with_trailer.push(0xAA); // illegal trailing byte
-        let load_rc = unsafe { vs_load_vault(vault_with_trailer.as_mut_ptr(), vault_with_trailer.len()) };
+        let load_rc =
+            unsafe { vs_load_vault(vault_with_trailer.as_mut_ptr(), vault_with_trailer.len()) };
         assert_eq!(load_rc, -1);
         assert!(vault_with_trailer.iter().all(|&b| b == 0));
 

@@ -2,6 +2,8 @@
 
 [Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Threat Model](./threat-model-and-benchmarks.md)
 
+This page covers why VibeSlayer replaces static obfuscation with encryption, server-side execution, and watermarking, along with measured throughput and footprint benchmarks. For the attacker matrix, client-side boundaries, and where secrets belong, see [Threat Model & Security Boundaries](./threat-model-and-benchmarks.md).
+
 ## 1. Why static obfuscation is no longer enough
 
 Traditional code protection relied on renaming variables, flattening control flow, and padding small scripts into huge unreadable files. That worked against casual manual reading, but AI coding agents bypass it quickly:
@@ -78,6 +80,17 @@ Archived baseline measurements in [`benchmarks/results.json`](../benchmarks/resu
 | Mobile (`mobileProduct`) | 44 B | 24 KiB `.so` + 143 B | 1.30 ms | Bound to APK signing certificate |
 | AI weights (`dataAiProduct`) | 256 KiB | 256 KiB (+165 B) | 1.45 ms | Random-access 64 KiB chunk unseal + weight watermark |
 
-## 5. Honest security boundary
+## 5. Reproducing benchmarks locally
 
-No client-side tool can make JavaScript, native binaries, or local pixels mathematically unreadable to an attacker who owns the device and holds a valid lease key during an authorized session (for example, the native kit's live `PF_X` code hash stops binary patching and breakpoint injection, not offline decryption by someone who already has the unmodified binary and lease key). VibeSlayer stops static ripping, CDN scraping, and unauthenticated extraction, keeps truly sensitive formulas and 3D geometry on your server, and embeds watermarks so authorized leaks can still be traced.
+```bash
+# Built-in vault + watermark latency self-check
+./target/release/vibe-slayer demo
+
+# 7-target footprint & unseal latency benchmarks
+npm run bench --prefix vibeslayer-suite
+
+# API policy gateway mode comparison benchmarks
+npm run bench --prefix vibeslayer-policy-kit
+```
+
+For full verification test commands and the canonical client-side security boundary, see [Threat Model & Security Boundaries](./threat-model-and-benchmarks.md).

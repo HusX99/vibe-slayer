@@ -52,8 +52,8 @@ impl Ui {
         let is_dumb = term.eq_ignore_ascii_case("dumb");
         let stderr_tty = io::stderr().is_terminal() && !is_dumb;
         let stdout_tty = io::stdout().is_terminal() && !is_dumb;
-        let no_anim_env = env::var_os("VIBESLAYER_NO_ANIM")
-            .is_some_and(|v| !v.is_empty() && v != "0");
+        let no_anim_env =
+            env::var_os("VIBESLAYER_NO_ANIM").is_some_and(|v| !v.is_empty() && v != "0");
         let no_anim = no_anim_flag || no_anim_env || !stderr_tty;
 
         let color = detect_color_mode(stderr_tty, is_dumb);
@@ -138,58 +138,126 @@ impl Ui {
     }
 
     fn sym_top(&self) -> &'static str {
-        if self.utf8 { "┌" } else { "+" }
+        if self.utf8 {
+            "┌"
+        } else {
+            "+"
+        }
     }
     fn sym_bar(&self) -> &'static str {
-        if self.utf8 { "│" } else { "|" }
+        if self.utf8 {
+            "│"
+        } else {
+            "|"
+        }
     }
     fn sym_tee(&self) -> &'static str {
-        if self.utf8 { "├" } else { "+" }
+        if self.utf8 {
+            "├"
+        } else {
+            "+"
+        }
     }
     fn sym_end(&self) -> &'static str {
-        if self.utf8 { "└" } else { "+" }
+        if self.utf8 {
+            "└"
+        } else {
+            "+"
+        }
     }
     fn sym_diam(&self) -> &'static str {
-        if self.utf8 { "◆" } else { "*" }
+        if self.utf8 {
+            "◆"
+        } else {
+            "*"
+        }
     }
     fn sym_node(&self) -> &'static str {
-        if self.utf8 { "◇" } else { "o" }
+        if self.utf8 {
+            "◇"
+        } else {
+            "o"
+        }
     }
     fn sym_ok(&self) -> &'static str {
-        if self.utf8 { "✓" } else { "+" }
+        if self.utf8 {
+            "✓"
+        } else {
+            "+"
+        }
     }
     fn sym_err(&self) -> &'static str {
-        if self.utf8 { "✗" } else { "x" }
+        if self.utf8 {
+            "✗"
+        } else {
+            "x"
+        }
     }
     fn sym_warn(&self) -> &'static str {
         "!"
     }
     pub fn dot(&self) -> &'static str {
-        if self.utf8 { "·" } else { "-" }
+        if self.utf8 {
+            "·"
+        } else {
+            "-"
+        }
     }
     pub fn ellip(&self) -> &'static str {
-        if self.utf8 { "…" } else { "..." }
+        if self.utf8 {
+            "…"
+        } else {
+            "..."
+        }
     }
     fn box_tr(&self) -> &'static str {
-        if self.utf8 { "╮" } else { "+" }
+        if self.utf8 {
+            "╮"
+        } else {
+            "+"
+        }
     }
     fn box_br(&self) -> &'static str {
-        if self.utf8 { "╯" } else { "+" }
+        if self.utf8 {
+            "╯"
+        } else {
+            "+"
+        }
     }
     fn box_h(&self) -> &'static str {
-        if self.utf8 { "─" } else { "-" }
+        if self.utf8 {
+            "─"
+        } else {
+            "-"
+        }
     }
     fn box_v(&self) -> &'static str {
-        if self.utf8 { "│" } else { "|" }
+        if self.utf8 {
+            "│"
+        } else {
+            "|"
+        }
     }
     fn bar_full(&self) -> &'static str {
-        if self.utf8 { "━" } else { "=" }
+        if self.utf8 {
+            "━"
+        } else {
+            "="
+        }
     }
     fn bar_tip(&self) -> &'static str {
-        if self.utf8 { "╸" } else { ">" }
+        if self.utf8 {
+            "╸"
+        } else {
+            ">"
+        }
     }
     fn bar_empty(&self) -> &'static str {
-        if self.utf8 { "─" } else { "-" }
+        if self.utf8 {
+            "─"
+        } else {
+            "-"
+        }
     }
 
     fn spinner_frame(&self, idx: usize) -> &'static str {
@@ -558,7 +626,12 @@ impl Ui {
         if !self.persistent_rail(server_mode) {
             return;
         }
-        let line = format!("  {}{}{}  {text}\n", self.c_rail(), self.sym_bar(), self.c_reset());
+        let line = format!(
+            "  {}{}{}  {text}\n",
+            self.c_rail(),
+            self.sym_bar(),
+            self.c_reset()
+        );
         self.write_stderr(&line);
     }
 
@@ -746,13 +819,7 @@ pub struct Spinner {
 }
 
 impl Spinner {
-    fn spawn(
-        ui: Ui,
-        label: &str,
-        message: &str,
-        with_pulse: bool,
-        server_mode: bool,
-    ) -> Self {
+    fn spawn(ui: Ui, label: &str, message: &str, with_pulse: bool, server_mode: bool) -> Self {
         let persistent_rail = ui.persistent_rail(server_mode);
         let detail = Arc::new(Mutex::new(message.to_string()));
         let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
@@ -766,10 +833,7 @@ impl Spinner {
                 let mut idx = 0usize;
                 let (lock, cvar) = &*t_stop;
                 loop {
-                    let msg = t_detail
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    let msg = t_detail.lock().map(|g| g.clone()).unwrap_or_default();
                     let frame = t_ui.spinner_frame(idx);
                     let line = if with_pulse {
                         let bw = t_ui.bar_width().min(18);
@@ -920,13 +984,7 @@ pub struct ProgressBar {
 }
 
 impl ProgressBar {
-    fn spawn(
-        ui: Ui,
-        label: &str,
-        total_val: u64,
-        kind: ProgressKind,
-        server_mode: bool,
-    ) -> Self {
+    fn spawn(ui: Ui, label: &str, total_val: u64, kind: ProgressKind, server_mode: bool) -> Self {
         let persistent_rail = ui.persistent_rail(server_mode);
         let current = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(total_val));
@@ -965,18 +1023,10 @@ impl ProgressBar {
                                 } else {
                                     String::new()
                                 };
-                                format!(
-                                    "{} / {}{}",
-                                    human_bytes(clamped),
-                                    human_bytes(tot),
-                                    spd
-                                )
+                                format!("{} / {}{}", human_bytes(clamped), human_bytes(tot), spd)
                             }
                             ProgressKind::Items(unit) => {
-                                let hint_str = t_hint
-                                    .lock()
-                                    .map(|g| g.clone())
-                                    .unwrap_or_default();
+                                let hint_str = t_hint.lock().map(|g| g.clone()).unwrap_or_default();
                                 if !hint_str.is_empty() && t_ui.cols >= 84 {
                                     let budget = t_ui.cols.saturating_sub(38 + bar_w).max(8);
                                     format!(
@@ -1007,10 +1057,7 @@ impl ProgressBar {
                         )
                     } else {
                         let pulse = t_ui.render_pulse_bar(bar_w, idx);
-                        let hint_str = t_hint
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
+                        let hint_str = t_hint.lock().map(|g| g.clone()).unwrap_or_default();
                         let status = if hint_str.is_empty() {
                             format!("working{}", t_ui.ellip())
                         } else {
@@ -1525,7 +1572,10 @@ mod tests {
     #[test]
     fn truncate_helpers_respect_utf8_boundaries() {
         assert_eq!(truncate_end("abcdefghij", 6, "…"), "abcde…");
-        assert_eq!(truncate_middle("src/very/deep/path/file.rs", 16, "…"), "src/ver…/file.rs");
+        assert_eq!(
+            truncate_middle("src/very/deep/path/file.rs", 16, "…"),
+            "src/ver…/file.rs"
+        );
         assert_eq!(truncate_end("short", 10, "…"), "short");
     }
 

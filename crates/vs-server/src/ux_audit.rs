@@ -64,11 +64,7 @@ fn alpha_composite(fg: (u8, u8, u8), alpha: f64, bg: (u8, u8, u8)) -> (u8, u8, u
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    (
-        blend(fg.0, bg.0),
-        blend(fg.1, bg.1),
-        blend(fg.2, bg.2),
-    )
+    (blend(fg.0, bg.0), blend(fg.1, bg.1), blend(fg.2, bg.2))
 }
 
 /// Parse `#rgb` or `#rrggbb` into `(r, g, b)` sRGB bytes.
@@ -650,10 +646,7 @@ fn extract_attr_values<'a>(html: &'a str, attr: &str) -> Vec<(usize, &'a str)> {
             line_no += 1;
         }
         if !in_tag {
-            if b == b'<'
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_alphabetic()
-            {
+            if b == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
                 in_tag = true;
             }
             i += 1;
@@ -910,7 +903,12 @@ fn audit_blocking_interstitials(
     }
 
     // In shield/stage1 JS files, also flag bare "move cursor" overlays (avoids false positives on docs HTML prose).
-    if is_shield_file && !is_html && lower.contains("move cursor") && !lower.contains("move cursor or tap") && !lower.contains("move cursor to continue") {
+    if is_shield_file
+        && !is_html
+        && lower.contains("move cursor")
+        && !lower.contains("move cursor or tap")
+        && !lower.contains("move cursor to continue")
+    {
         findings.push(AuditFinding {
             rule: "UX_BLOCKING_INTERSTITIAL".to_string(),
             severity: Severity::Error,
@@ -947,11 +945,8 @@ fn audit_blocking_interstitials(
             });
         }
 
-        const DEV_BYPASS_TOKENS: &[&str] = &[
-            "allow_playwright",
-            "playwright_bypass",
-            "dev_bypass_token",
-        ];
+        const DEV_BYPASS_TOKENS: &[&str] =
+            &["allow_playwright", "playwright_bypass", "dev_bypass_token"];
         for tok in DEV_BYPASS_TOKENS {
             if lower.contains(tok) {
                 findings.push(AuditFinding {
@@ -1111,7 +1106,8 @@ fn audit_html_file(
                         file: rel.to_string(),
                         line: Some(line_no),
                         message: format!("Unsafe parent-traversal route `{trimmed}`"),
-                        fix: "Use canonical root-relative routes without `..` segments.".to_string(),
+                        fix: "Use canonical root-relative routes without `..` segments."
+                            .to_string(),
                     });
                 }
                 continue;
@@ -1165,7 +1161,8 @@ fn audit_html_file(
                     file: rel.to_string(),
                     line: Some(line_no),
                     message: format!("Unsafe or missing parent-traversal asset path `{trimmed}`"),
-                    fix: "Reference assets inside the site root without `..` traversal.".to_string(),
+                    fix: "Reference assets inside the site root without `..` traversal."
+                        .to_string(),
                 });
             } else {
                 findings.push(AuditFinding {
@@ -1462,7 +1459,10 @@ where
             continue;
         }
 
-        if !matches!(ext.as_str(), "html" | "htm" | "js" | "mjs" | "cjs" | "ts" | "css") {
+        if !matches!(
+            ext.as_str(),
+            "html" | "htm" | "js" | "mjs" | "cjs" | "ts" | "css"
+        ) {
             continue;
         }
         let content = match read_text_bounded(&path) {
@@ -1486,14 +1486,7 @@ where
                 has_animated_hero_bg = true;
             }
             let mut extra_refs = Vec::new();
-            audit_html_file(
-                &ctx,
-                &path,
-                &rel,
-                &content,
-                &mut extra_refs,
-                &mut findings,
-            );
+            audit_html_file(&ctx, &path, &rel, &content, &mut extra_refs, &mut findings);
             for extra in extra_refs {
                 let extra_key = fs::canonicalize(&extra).unwrap_or_else(|_| extra.clone());
                 if queued_canon.insert(extra_key) {
@@ -1501,7 +1494,9 @@ where
                     total_expected += 1;
                 }
             }
-            for (line_offset, style_css) in extract_embedded_style_blocks(&strip_html_comments(&content)) {
+            for (line_offset, style_css) in
+                extract_embedded_style_blocks(&strip_html_comments(&content))
+            {
                 css_sources.push((rel.clone(), line_offset, style_css));
             }
             audit_blocking_interstitials(&rel, &content, true, &mut findings);
@@ -1643,7 +1638,10 @@ html[data-hero-ground='light'] .hero-sub { font-size: 16px; color: rgba(15, 23, 
         assert!(rules.contains(&"UX_BLOCKING_INTERSTITIAL"), "{rules:?}");
         assert!(rules.contains(&"UX_DEFAULT_KINEMATICS_GATE"), "{rules:?}");
         assert!(rules.contains(&"SEC_DEV_BYPASS_IN_SHIELD"), "{rules:?}");
-        assert!(rules.contains(&"UX_MISSING_SESSION_CONTINUITY"), "{rules:?}");
+        assert!(
+            rules.contains(&"UX_MISSING_SESSION_CONTINUITY"),
+            "{rules:?}"
+        );
         assert!(rules.contains(&"UX_MISSING_VIEWPORT"), "{rules:?}");
         assert!(rules.contains(&"UX_CLEAN_ROUTES"), "{rules:?}");
         assert!(rules.contains(&"UX_BROKEN_LOCAL_ASSET"), "{rules:?}");
@@ -1719,7 +1717,10 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
 
         assert!(!report.ok);
         assert!(
-            report.findings.iter().any(|f| f.rule == "SEC_SYMLINK_ESCAPE"),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == "SEC_SYMLINK_ESCAPE"),
             "expected SEC_SYMLINK_ESCAPE, got {:?}",
             report.findings
         );
@@ -1777,9 +1778,15 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
         assert_eq!(parse_css_color("#éabc", (248, 250, 252)), None);
 
         // 2. `@media (max-width: 480px)` does NOT cover 768px tablet, while `max-width: 1024px` does.
-        assert!(!media_prelude_covers_tablet_width("@media (max-width: 480px)"));
-        assert!(media_prelude_covers_tablet_width("@media (max-width: 1024px)"));
-        assert!(media_prelude_covers_tablet_width("@media (max-width: 48rem)"));
+        assert!(!media_prelude_covers_tablet_width(
+            "@media (max-width: 480px)"
+        ));
+        assert!(media_prelude_covers_tablet_width(
+            "@media (max-width: 1024px)"
+        ));
+        assert!(media_prelude_covers_tablet_width(
+            "@media (max-width: 48rem)"
+        ));
 
         // 3. HTML referencing `/assets/dist/shield.js` MUST still inspect that script;
         //    `blog/post.html` referencing `logo.png` when only `/logo.png` exists MUST flag UX_BROKEN_LOCAL_ASSET;
@@ -1809,14 +1816,30 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
             ".rb-hero-bg::after { content: ''; }\n@media (max-width: 480px) { .rb-hero-bg::after { opacity: 1; } }\n",
         )
         .unwrap();
-        fs::write(dir.join("huge.js"), vec![b'a'; (MAX_AUDIT_FILE_BYTES as usize) + 16]).unwrap();
+        fs::write(
+            dir.join("huge.js"),
+            vec![b'a'; (MAX_AUDIT_FILE_BYTES as usize) + 16],
+        )
+        .unwrap();
 
         let report = audit_site_ux(&dir, true).unwrap();
         let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
-        assert!(rules.contains(&"SEC_DEV_BYPASS_IN_SHIELD"), "linked dist/shield.js skipped: {rules:?}");
-        assert!(rules.contains(&"UX_BROKEN_LOCAL_ASSET"), "page-relative logo.png fell back to root: {rules:?}");
-        assert!(rules.contains(&"UX_TABLET_HERO_CONTRAST"), "480px media query wrongly passed tablet check: {rules:?}");
-        assert!(rules.contains(&"AUDIT_UNINSPECTED_FILE"), "oversized >4MiB JS silently skipped: {rules:?}");
+        assert!(
+            rules.contains(&"SEC_DEV_BYPASS_IN_SHIELD"),
+            "linked dist/shield.js skipped: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"UX_BROKEN_LOCAL_ASSET"),
+            "page-relative logo.png fell back to root: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"UX_TABLET_HERO_CONTRAST"),
+            "480px media query wrongly passed tablet check: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"AUDIT_UNINSPECTED_FILE"),
+            "oversized >4MiB JS silently skipped: {rules:?}"
+        );
 
         // 4. Auditing `sealed-deploy/` directly MUST NOT flag its own `.key`/`.vsweb`!
         fs::write(dir.join("sealed-deploy/origin.key"), "deadbeef").unwrap();
@@ -1837,7 +1860,11 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
             "<!doctype html><html data-hero-bg=dither-wave><head><meta name=viewport content=\"width=device-width\">\n<style>html[data-hero-ground=\"light\"] .hero-sub { color: #ffffff; }</style></head><body><a href=/docs>Docs</a></body></html>",
         )
         .unwrap();
-        fs::write(dir2.join("base.css"), ".rb-hero-bg::after { content: ''; }\n").unwrap();
+        fs::write(
+            dir2.join("base.css"),
+            ".rb-hero-bg::after { content: ''; }\n",
+        )
+        .unwrap();
         fs::write(
             dir2.join("responsive.css"),
             "@media (max-width: 1024px) { .rb-hero-bg::after { opacity: 0.95; } }\n",
@@ -1852,10 +1879,22 @@ function build({ requireHumanKinematics = false }) { return 'silent'; }"#,
         let rep2 = audit_site_ux(&dir2, true).unwrap();
         fs::remove_dir_all(&dir2).ok();
         let rules2: Vec<&str> = rep2.findings.iter().map(|f| f.rule.as_str()).collect();
-        assert!(!rules2.contains(&"UX_MISSING_VIEWPORT"), "unquoted name=viewport wrongly flagged: {rules2:?}");
-        assert!(!rules2.contains(&"UX_TABLET_HERO_CONTRAST"), "cross-stylesheet tablet guard missed: {rules2:?}");
-        assert!(!rules2.contains(&"UX_DEFAULT_KINEMATICS_GATE"), "if (...) /'/ regex broke comment stripping: {rules2:?}");
-        assert!(rules2.contains(&"UX_HERO_CONTRAST"), "embedded <style> white-on-light contrast missed: {rules2:?}");
+        assert!(
+            !rules2.contains(&"UX_MISSING_VIEWPORT"),
+            "unquoted name=viewport wrongly flagged: {rules2:?}"
+        );
+        assert!(
+            !rules2.contains(&"UX_TABLET_HERO_CONTRAST"),
+            "cross-stylesheet tablet guard missed: {rules2:?}"
+        );
+        assert!(
+            !rules2.contains(&"UX_DEFAULT_KINEMATICS_GATE"),
+            "if (...) /'/ regex broke comment stripping: {rules2:?}"
+        );
+        assert!(
+            rules2.contains(&"UX_HERO_CONTRAST"),
+            "embedded <style> white-on-light contrast missed: {rules2:?}"
+        );
     }
 
     #[test]

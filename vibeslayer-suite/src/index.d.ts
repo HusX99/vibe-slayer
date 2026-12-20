@@ -698,10 +698,58 @@ export interface DataAiProductModule {
   };
 }
 
+export interface Vspk3FileDelegationOptions {
+  preferNative?: boolean;
+  requireNative?: boolean;
+  nativeCliBin?: string | null;
+  env?: Record<string, string | undefined>;
+  platform?: string;
+  candidates?: readonly string[];
+  plainBuf?: Buffer;
+  mode?: number;
+}
+
+export interface Vspk3FileDelegationResult {
+  backend: "native-cli" | "js-fallback";
+  binaryPath: string | null;
+  outputPath: string;
+}
+
 export interface AutoProtectModule {
   readonly WORKSPACE_ROOT: string;
   readonly NATIVE_BIN: string;
-  ensureNativeBinary(): string | null;
+  ensureNativeBinary(opts?: {
+    env?: Record<string, string | undefined>;
+    platform?: string;
+    candidates?: readonly string[];
+  }): string | null;
+  /**
+   * File-based VSPK3 v2 STREAM seal that prefers the native `vibe-slayer` binary via
+   * `ensureNativeBinary()` and falls back explicitly to pure-JS `sealVspk3V2Buffer`.
+   */
+  sealVspk3V2File(
+    masterKeyHex: string,
+    domain: string,
+    assetId: string,
+    context: string,
+    inPath: string,
+    outPath: string,
+    opts?: Vspk3FileDelegationOptions
+  ): Vspk3FileDelegationResult;
+  /**
+   * File-based VSPK3 v2 STREAM unseal that prefers the native `vibe-slayer` binary via
+   * `ensureNativeBinary()` and falls back explicitly to pure-JS `unsealVspk3V2Buffer`.
+   */
+  unsealVspk3V2File(
+    masterKeyHex: string,
+    domain: string,
+    assetId: string,
+    context: string,
+    inPath: string,
+    outPath: string,
+    opts?: Vspk3FileDelegationOptions
+  ): Vspk3FileDelegationResult;
+  /** Explicit zero-binary pure-JS fallback (and in-memory Buffer API) for VSPK3 v2 STREAM seal. */
   sealVspk3V2Buffer(
     masterKeyHex: string,
     domain: string,
@@ -709,6 +757,7 @@ export interface AutoProtectModule {
     context: string,
     plainBuf: Buffer | Uint8Array
   ): Buffer;
+  /** Explicit zero-binary pure-JS fallback (and in-memory Buffer API) for VSPK3 v2 STREAM unseal. */
   unsealVspk3V2Buffer(
     masterKeyHex: string,
     domain: string,

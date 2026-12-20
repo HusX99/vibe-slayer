@@ -67,7 +67,12 @@ import {
   auditProtectedMachO,
   auditProtectedBinary,
 } from "vibeslayer-suite/native";
-import { scanTarget } from "vibeslayer-suite/auto";
+import {
+  scanTarget,
+  ensureNativeBinary,
+  sealVspk3V2File,
+  unsealVspk3V2File,
+} from "vibeslayer-suite/auto";
 
 const policy = defineSuitePolicy({
   enabled: true,
@@ -94,6 +99,35 @@ void NATIVE_HARDENING_PROFILES; void resolveNativeHardening; void inspectRunnabl
 void buildProtectedElf; void buildProtectedPe; void buildProtectedMachO; void buildProtectedBinary;
 void protectElfBinary; void protectPeBinary; void protectMachOBinary; void protectBinary;
 void auditProtectedElf; void auditProtectedPe; void auditProtectedMachO; void auditProtectedBinary;
+function _checkAutoDelegation(): void {
+  const bin: string | null = ensureNativeBinary({
+    env: process.env,
+    platform: process.platform,
+    candidates: [],
+  });
+  const sealRes = sealVspk3V2File("00".repeat(32), "code", "app.js", "prod", "in.js", "out.vspk3", {
+    preferNative: true,
+    requireNative: false,
+    nativeCliBin: bin,
+  });
+  const unsealRes = unsealVspk3V2File(
+    "00".repeat(32),
+    "code",
+    "app.js",
+    "prod",
+    sealRes.outputPath,
+    "restored.js",
+    {
+      preferNative: true,
+      requireNative: false,
+      nativeCliBin: bin,
+      mode: 0o600,
+    }
+  );
+  const _backend: "native-cli" | "js-fallback" = unsealRes.backend;
+  void _backend;
+}
+void _checkAutoDelegation;
 void scanTarget;
 EOF
 
@@ -134,6 +168,7 @@ import {
   createNodeMiddleware,
   createFetchHandler,
   createClient,
+  verifyVeilBreakHandoff,
   verifyStealthRequest,
   buildStealthAttestation,
   buildBoundingBoxPreviewGlb,
@@ -158,8 +193,9 @@ const fh = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: (req) =>
 const fhNull = createFetchHandler(gw, { prefix: "/v1/action/", getClientIp: null });
 const cli = createClient({ baseUrl: "https://app.example.com" });
 const att = buildStealthAttestation({ mode: "strict", actionName: "ping", origin: "https://app.example.com" });
-const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att });
-void mw; void fh; void fhNull; void cli; void sv;
+const vbOk: boolean = verifyVeilBreakHandoff("0".repeat(32), "v1.1700000000." + "a".repeat(64), "POST", "/v1/action/ping");
+const sv = verifyStealthRequest({ mode: "strict", headers: {}, attest: att, veilbreakKey: "0".repeat(32), method: "POST", urlPath: "/v1/action/ping" });
+void mw; void fh; void fhNull; void cli; void vbOk; void sv;
 void buildBoundingBoxPreviewGlb; void sealAssetAes256Gcm; void unsealAssetAes256Gcm;
 EOF
 

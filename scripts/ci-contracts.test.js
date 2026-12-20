@@ -172,14 +172,28 @@ test("ci.yml avoids tag trigger storms and preserves parallel cross-platform + n
   const polyglot = extractJob(ci, "build-and-test");
   assert.match(polyglot, /name:\s*Linux Polyglot Suite \(Ubuntu\)/);
   assert.match(polyglot, /CARGO_PROFILE_DEV_DEBUG:\s*line-tables-only/);
+  assert.match(polyglot, /components:\s*[^\n]*\brustfmt\b/);
+  assert.match(polyglot, /cargo fmt --all -- --check/);
   assert.match(polyglot, /cargo clippy --locked --workspace --all-targets -- -D warnings/);
   assert.match(polyglot, /cargo test --locked --workspace --release/);
   assert.match(polyglot, /make -C vibeslayer-native-core all/);
   assert.match(polyglot, /vibeslayer-native-core\/bin\/test_c_sdk/);
+  assert.match(
+    polyglot,
+    /VIBESLAYER_BIN="\$PWD\/vibeslayer-native-core\/bin\/vibe-slayer" node --test vibeslayer-suite\/test\/auto\.test\.js/,
+    "build-and-test must exercise vibeslayer-suite native CLI delegation tests"
+  );
+  assert.match(polyglot, /-fsanitize=address,undefined/, "build-and-test must run ASan+UBSan on C99 SDK & FFI");
+  assert.match(polyglot, /ASAN_OPTIONS=detect_leaks=1:halt_on_error=1/);
+  assert.match(polyglot, /UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1/);
+  assert.match(polyglot, /vibeslayer-native-core\/sdk_c\/test_c_sdk\.c/);
   assert.match(polyglot, /node skills\/vibe-slayer\/scripts\/self-test\.js/, "Native skill self-test must run inside build-and-test where vibe-slayer binary exists");
 
   const wasm = extractJob(ci, "wasm-and-features");
   assert.match(wasm, /name:\s*WASM & Feature-Split Suite \(Ubuntu\)/);
+  assert.match(wasm, /cargo clippy --locked -p vs-server --no-default-features --all-targets -- -D warnings/);
+  assert.match(wasm, /components:\s*[^\n]*\brustfmt\b/);
+  assert.match(wasm, /cargo fmt --manifest-path crates\/vs-web-wasm\/Cargo\.toml -- --check/);
   assert.match(wasm, /wasm32-unknown-unknown/);
 
   const nodeJob = extractJob(ci, "node-and-skills");
@@ -239,13 +253,26 @@ test("release.yml enforces preflight, full-LTO shipped binaries, ordered dual-ar
   }
 });
 
-test("security.yml runs single-pass Trivy SARIF CRITICAL gate, Gitleaks history scan, and workspace + WASM cargo-deny", () => {
+test("security.yml runs single-pass Trivy SARIF HIGH,CRITICAL gate, Gitleaks history scan, workspace + WASM cargo-deny, and zero-dep JS/Go assertions", () => {
   const sec = read(".github/workflows/security.yml");
-  assert.match(sec, /scanners:\s*'vuln,secret,misconfig'/);
-  assert.match(sec, /Enforce CRITICAL gate from single-pass SARIF/);
+  const trivy = extractJob(sec, "trivy-fs");
+  assert.match(trivy, /scanners:\s*'vuln,secret,misconfig'/);
+  assert.match(trivy, /ignore-unfixed:\s*true/);
+  assert.match(trivy, /Enforce HIGH,CRITICAL gate from single-pass SARIF/);
+  assert.match(trivy, /"HIGH",\s*"CRITICAL"/);
+  assert.match(trivy, /res\?\.level === "error"/);
   assert.match(sec, /gitleaks_8\.30\.1_linux_x64\.tar\.gz/);
   assert.match(sec, /--full-history --all/);
-  assert.match(sec, /manifest-path:\s*crates\/vs-web-wasm\/Cargo\.toml/);
+
+  const supply = extractJob(sec, "rust-supply-chain");
+  assert.match(supply, /manifest-path:\s*crates\/vs-web-wasm\/Cargo\.toml/);
+  assert.match(supply, /Verify JS SDK packages maintain zero runtime dependencies/);
+  assert.match(supply, /vibeslayer-suite\/package\.json/);
+  assert.match(supply, /vibeslayer-policy-kit\/package\.json/);
+  assert.match(supply, /"dependencies",\s*"optionalDependencies",\s*"peerDependencies"/);
+  assert.match(supply, /"bundledDependencies",\s*"bundleDependencies"/);
+  assert.doesNotMatch(supply, /npm\s+audit\s+--omit=dev|--package-lock-only/, "Zero-dep JS SDKs must use a manifest zero-dep assertion rather than temp-lockfile npm audit");
+  assert.match(supply, /vibeslayer-native-core\/sdk_go\/go\.mod/);
 });
 
 test("CircleCI config preserves 5-distro smoke matrix, SHA-256 nFPM verification, and thin-LTO caching", () => {
