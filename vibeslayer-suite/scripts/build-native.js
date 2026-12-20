@@ -136,7 +136,7 @@ function canClangLinkMsvcX64() {
       "clang",
       [
         "--target=x86_64-pc-windows-msvc",
-        "-fms-runtime-lib=dll",
+        "-fms-runtime-lib=static",
         "-Xclang",
         "-cfguard",
         src,
@@ -177,7 +177,7 @@ function getWindowsCompilerConfig(opts = {}) {
       "-O2",
       "-std=c99",
       "-fms-extensions",
-      "-fms-runtime-lib=dll",
+      "-fms-runtime-lib=static",
       "-D_CRT_SECURE_NO_WARNINGS",
       "-fstack-protector-strong",
       "-Xclang",
@@ -811,6 +811,9 @@ function ensureVibeslayerFfi(opts = {}) {
     }
     if (noUnwindTables) {
       generatedFlags.push("-C", "force-unwind-tables=no");
+    }
+    if (cargoTarget === "x86_64-pc-windows-msvc") {
+      generatedFlags.push("-C", "target-feature=+crt-static");
     }
     for (const [from, to] of getPathRemapEntries()) {
       generatedFlags.push(`--remap-path-prefix=${from}=${to}`);

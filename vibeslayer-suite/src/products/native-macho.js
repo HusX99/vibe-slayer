@@ -1063,19 +1063,44 @@ function createMacosNativeModule(shared) {
     }
 
     let hasLocalSymbols = false;
-    if (mo.dysymtab) {
-      hasLocalSymbols = mo.dysymtab.nlocalsym > 0;
-    } else if (mo.symtab && mo.symtab.nsyms > 0) {
-      const { symoff, nsyms } = mo.symtab;
-      if (symoff + nsyms * 16 <= buf.length) {
+    if (mo.symtab && mo.symtab.nsyms > 0) {
+      const { symoff, nsyms, stroff, strsize } = mo.symtab;
+      if (symoff + nsyms * 16 <= buf.length && stroff + strsize <= buf.length) {
         for (let i = 0; i < nsyms; i++) {
-          const nType = buf.readUInt8(symoff + i * 16 + 4);
-          if ((nType & 0xe0) !== 0 || (nType & 0x01) === 0) {
+          const o = symoff + i * 16;
+          const nStrx = buf.readUInt32LE(o);
+          const nType = buf.readUInt8(o + 4);
+          const isStab = (nType & 0xe0) !== 0;
+          const isLocal = (nType & 0x01) === 0;
+          if (!isStab && !isLocal) continue;
+          if (nStrx >= strsize) {
             hasLocalSymbols = true;
             break;
           }
+          /* Bounded O(1) prefix read: all Apple synthetic stripped markers are <= 10 bytes. */
+          const start = stroff + nStrx;
+          const lim = Math.min(stroff + strsize, start + 16);
+          let e = start;
+          while (e < lim && buf[e] !== 0) e++;
+          const terminated = e < stroff + strsize && buf[e] === 0;
+          const prefix = buf.subarray(start, e).toString("ascii");
+          /* Ignore Apple `strip`/`ld-prime` synthetic placeholder markers (radr://5614542, <redacted>, empty). */
+          if (
+            (terminated && prefix.length === 0) ||
+            (terminated && prefix === "<redacted>") ||
+            prefix.startsWith("radr://") ||
+            nType === 0x3c
+          ) {
+            continue;
+          }
+          hasLocalSymbols = true;
+          break;
         }
+      } else if (mo.dysymtab) {
+        hasLocalSymbols = mo.dysymtab.nlocalsym > 0;
       }
+    } else if (mo.dysymtab) {
+      hasLocalSymbols = mo.dysymtab.nlocalsym > 0;
     }
 
     const buildPathNeedles = [

@@ -1,4 +1,6 @@
-#define _DARWIN_C_SOURCE
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
