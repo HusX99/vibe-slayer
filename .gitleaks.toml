@@ -38,9 +38,13 @@ regexes = [
 
 [[allowlists]]
 description = "Static PEM header detection signature in Vibe-Slayer built-in secret scanner"
-regexTarget = "line"
+condition = "AND"
+paths = [
+    '''^vibeslayer-native-core/rust_core/src/lib\.rs$''',
+]
+regexTarget = "match"
 regexes = [
-    '''\("(?:RSA_|EC_)?PRIVATE_KEY_PEM",\s*"HIGH",\s*"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----"\)''',
+    '''^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----",?\s*\),\s*\(\s*"(?:RSA_|EC_)?PRIVATE_KEY_PEM",\s*"HIGH",\s*"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----$''',
 ]
 
 [[allowlists]]
