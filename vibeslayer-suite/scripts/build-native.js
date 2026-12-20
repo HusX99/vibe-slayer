@@ -123,6 +123,7 @@ function getLinuxCompilerFlags(opts = {}) {
 }
 
 let _clangMsvcLinkable = null;
+const _mingwSspLibsCache = new Map();
 
 function canClangLinkMsvcX64() {
   if (_clangMsvcLinkable !== null) return _clangMsvcLinkable;
@@ -140,7 +141,6 @@ function canClangLinkMsvcX64() {
         "-cfguard",
         src,
         "-Wl,/GUARD:CF",
-        "-lbcryptprimitives",
         "-lsynchronization",
         "-lkernel32",
         "-o",
@@ -222,7 +222,6 @@ function getWindowsCompilerConfig(opts = {}) {
         "-lws2_32",
         "-luserenv",
         "-lbcrypt",
-        "-lbcryptprimitives",
         "-lsynchronization",
         "-lntdll",
         "-ladvapi32",
@@ -271,6 +270,31 @@ function getWindowsCompilerConfig(opts = {}) {
   if (stripUnwindTables) {
     cflags.push("-fno-asynchronous-unwind-tables", "-fno-unwind-tables");
   }
+  const probeMingwSspLibs = () => {
+    if (_mingwSspLibsCache.has(mingwCc)) return _mingwSspLibsCache.get(mingwCc);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-mingw-ssp-"));
+    try {
+      const src = path.join(tmpDir, "p.c");
+      const exe = path.join(tmpDir, "p.exe");
+      fs.writeFileSync(
+        src,
+        "#include <string.h>\nint main(int c, char **v){char b[32]; volatile char *p=b; memset(b, c, sizeof(b)); if(c>1) memcpy(b,v[1],8); return p[c&7]&1;}\n"
+      );
+      for (const candidate of [["-l:libssp_nonshared.a", "-l:libssp.a"], ["-Wl,-Bstatic", "-lssp", "-Wl,-Bdynamic"], []]) {
+        const r = spawnSync(mingwCc, ["-O2", "-fstack-protector-all", src, "-static-libgcc", ...candidate, "-o", exe], {
+          stdio: "ignore",
+          timeout: 15000,
+        });
+        if (r.status === 0 && fs.existsSync(exe) && !fs.readFileSync(exe).toString("latin1").toLowerCase().includes("libssp")) {
+          _mingwSspLibsCache.set(mingwCc, candidate);
+          return candidate;
+        }
+      }
+      throw new Error("MINGW_STATIC_SSP_MISSING: MinGW toolchain lacks static SSP support and would link dynamic libssp-0.dll");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
   return {
     kind: "mingw",
     cc: mingwCc,
@@ -289,7 +313,7 @@ function getWindowsCompilerConfig(opts = {}) {
       "-c",
     ],
     ldflags,
-    sysLibs: ["-l:libssp_nonshared.a", "-l:libssp.a", "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"],
+    sysLibs: [...probeMingwSspLibs(), "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"],
   };
 }
 
