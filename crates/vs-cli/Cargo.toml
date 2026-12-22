@@ -10,11 +10,14 @@ readme.workspace = true
 documentation = "https://docs.rs/vibeslayer-core"
 keywords.workspace = true
 categories.workspace = true
-description = "Thin modular CLI and library facade built on vs-crypto, vs-vault, vs-watermark, vs-3d, vs-server, and vs-nl crates"
+description = "Thin modular CLI and library facade built on vs-crypto, vs-vault, vs-watermark, vs-3d, vs-server, vs-nl, and vs-mcp crates"
 
 [features]
-default = ["cli"]
+default = ["cli", "mcp"]
 cli = [
+    "vs-mcp/ops",
+    "dep:serde",
+    "dep:serde_json",
     "dep:vs-server",
     "dep:vs-nl",
     "dep:clap",
@@ -28,6 +31,7 @@ cli = [
     "dep:zeroize",
     "dep:terminal_size",
 ]
+mcp = ["cli", "vs-mcp/server"]
 
 [lib]
 name = "vibeslayer_core"
@@ -38,13 +42,19 @@ name = "vibe-slayer"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "mcp_e2e"
+path = "tests/mcp_e2e.rs"
+required-features = ["mcp"]
+
 [dependencies]
 vs-crypto.workspace = true
 vs-vault.workspace = true
 vs-watermark.workspace = true
 vs-3d.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+vs-mcp = { workspace = true, default-features = false }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 vs-server = { workspace = true, optional = true }
 vs-nl = { workspace = true, optional = true }
@@ -58,9 +68,6 @@ image = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 terminal_size = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

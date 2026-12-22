@@ -6,6 +6,8 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "mcp")]
+use clap::Args;
 use clap::{Parser, Subcommand};
 use commands::security::{self, DoctorArgs, TokenCommands};
 use commands::stream3d::{self, Serve3dArgs, Trace3dArgs};
@@ -15,6 +17,20 @@ use commands::{oracle_safe_error_hint, CmdResult, OutputFormat, RunCtx};
 use ui::Ui;
 use vibeslayer_core::VERSION;
 
+#[cfg(feature = "mcp")]
+const CLI_AFTER_HELP: &str = "\
+Command Groups:
+  Web & .vsweb         website, serve, audit-ux
+  Vaults & AI Models   vault (seal, inspect, unseal)
+  3D & Forensics       serve-3d, trace-3d
+  Security & Ops       keygen, doctor, token, scan, demo, version
+  MCP Server           mcp
+  Natural Language     explain, ask
+
+Tip: Pass --json for machine-readable output (and structured JSON errors on stderr),
+or --no-anim / VIBESLAYER_NO_ANIM=1 to disable interactive terminal animations.";
+
+#[cfg(not(feature = "mcp"))]
 const CLI_AFTER_HELP: &str = "\
 Command Groups:
   Web & .vsweb         website, serve, audit-ux
@@ -25,6 +41,29 @@ Command Groups:
 
 Tip: Pass --json for machine-readable output (and structured JSON errors on stderr),
 or --no-anim / VIBESLAYER_NO_ANIM=1 to disable interactive terminal animations.";
+
+#[cfg(feature = "mcp")]
+#[derive(Args, Debug, Clone)]
+pub(crate) struct McpArgs {
+    /// Workspace root directory jail (every file path must resolve strictly inside this directory)
+    #[arg(long, default_value = ".", env = "VS_MCP_ROOT")]
+    pub(crate) root: PathBuf,
+    /// Explicitly opt in to workspace-mutating tools (vs_keygen, vs_vault_seal, vs_vault_unseal, vs_seal_website)
+    #[arg(long, default_value_t = false)]
+    pub(crate) allow_write: bool,
+    /// Explicitly opt in to reading VIBESLAYER_KEY from the MCP server process environment
+    #[arg(long, default_value_t = false)]
+    pub(crate) allow_env_key: bool,
+    /// Startup-pinned loopback address permitted for vs_doctor /healthz probes (repeatable, e.g. 127.0.0.1:8080, [::1]:8080, or localhost:8080)
+    #[arg(long = "allow-probe", value_name = "HOST:PORT")]
+    pub(crate) allow_probe: Vec<String>,
+    /// Maximum concurrent tool workers (clamped 1..=8)
+    #[arg(long, default_value_t = 4)]
+    pub(crate) max_concurrent: usize,
+    /// Per-tool execution timeout in milliseconds (clamped 1000..=300000)
+    #[arg(long, default_value_t = 30_000)]
+    pub(crate) timeout_ms: u64,
+}
 
 #[derive(Parser)]
 #[command(
@@ -111,6 +150,10 @@ enum Commands {
         format: Option<OutputFormat>,
     },
 
+    /// Run the high-performance stdio Model Context Protocol (MCP) server (read-only by default)
+    #[cfg(feature = "mcp")]
+    Mcp(McpArgs),
+
     /// Preview the exact CLI command for a plain-English request without executing it
     Explain {
         #[arg(required = true)]
@@ -169,6 +212,8 @@ pub(crate) async fn run_async(
             strict,
             format,
         } => web::run_audit_ux(path, strict, format, &mut ctx),
+        #[cfg(feature = "mcp")]
+        Commands::Mcp(_) => Err((1, "mcp server cannot be invoked via nested ask".into())),
         Commands::Explain { sentence } => security::run_explain(sentence, &mut ctx),
         Commands::Ask { sentence, dry_run } => security::run_ask(sentence, dry_run, &mut ctx).await,
         Commands::Pack(args) => vault::run_pack(args, &mut ctx),
@@ -178,8 +223,54 @@ pub(crate) async fn run_async(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    #[cfg(feature = "mcp")]
+    if let Commands::Mcp(args) = cli.command {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+
+        use std::io::Write as _;
+        let mut pinned_probes = Vec::new();
+        for raw_probe in &args.allow_probe {
+            match vs_mcp::ops::doctor::parse_loopback_probe_target(raw_probe, false) {
+                Ok((_, addrs)) => {
+                    for addr in addrs {
+                        if !pinned_probes.contains(&addr) {
+                            pinned_probes.push(addr);
+                        }
+                    }
+                }
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "vibe-slayer mcp: --allow-probe: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let cfg = vs_mcp::McpConfig {
+            root: args.root,
+            allow_write: args.allow_write,
+            allow_env_key: args.allow_env_key,
+            allow_probe: pinned_probes,
+            max_concurrent: args.max_concurrent,
+            timeout_ms: args.timeout_ms,
+        };
+        return match vs_mcp::serve_stdio(cfg) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                let _ = writeln!(std::io::stderr(), "vibe-slayer mcp: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -189,7 +280,6 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     let emit_json_error = cli.json
         || matches!(
             cli.command,
@@ -214,7 +304,17 @@ async fn main() -> ExitCode {
         );
     let ui = Ui::detect(machine_output, cli.no_anim);
     let mut banner_shown = false;
-    match run_async(cli, &ui, false, &mut banner_shown).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("vibe-slayer: failed to start async runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match rt.block_on(run_async(cli, &ui, false, &mut banner_shown)) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
             let hint = oracle_safe_error_hint(&msg);
@@ -358,6 +458,23 @@ mod tests {
                 "./restored.bin",
             ],
             &["vibe-slayer", "ask", "run", "demo", "--dry-run"],
+            #[cfg(feature = "mcp")]
+            &["vibe-slayer", "mcp", "--root", "."],
+            #[cfg(feature = "mcp")]
+            &[
+                "vibe-slayer",
+                "mcp",
+                "--root",
+                ".",
+                "--allow-write",
+                "--allow-env-key",
+                "--allow-probe",
+                "127.0.0.1:8080",
+                "--max-concurrent",
+                "2",
+                "--timeout-ms",
+                "15000",
+            ],
         ];
         for argv in cases {
             assert!(

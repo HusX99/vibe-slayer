@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) | [Beginner's Guide](./getting-started-beginners.md) | [Websites & Web Components](./web-and-web-components.md) | [3D Streaming](./3d-shield-and-stream.md) | [Native Binaries & SDKs](./native-binaries-and-sdks.md)
 
-`vibe-slayer` (`v2.8.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
+`vibe-slayer` (`v2.9.0`) is a standalone Rust binary. Every subcommand rejects invalid flags, refuses to run when required security options are missing, and reads keys from restricted files, standard input, or environment variables.
 
 ## Global output and animation options
 
@@ -35,6 +35,7 @@ Every command that takes a 32-byte (64-hex-character) key supports the same four
 | `explain` / `ask` | Preview or execute a plain-English request offline |
 | `scan` | Read-only scan for hardcoded secrets and private keys |
 | `audit-ux` | Check a site for verify-human popups, broken URLs, session continuity, and contrast |
+| `mcp` | Run the workspace-jailed Rust MCP stdio server (read-only by default; `--allow-write` opt-in) |
 | `website` | Pack a static site or SPA directory into a sealed `.vsweb` v2 bundle |
 | `serve` | Serve a `.vsweb` v2 bundle over HTTP/1.1 and HTTP/2 |
 | `vault` | Streaming `VSPK3 v2` file encryption (`seal`, `unseal`, `inspect`) |
@@ -187,6 +188,14 @@ vibe-slayer trace-3d --image <SCREENSHOT> --key-file <WATERMARK_KEY>
 ```
 
 Accepts PNG, JPEG, or WebP screenshots (or a positional image path) and extracts the verified 64-bit forensic `buyer_id`, surviving crops, scaling, and JPEG recompression.
+
+## MCP server (`mcp`)
+
+```bash
+vibe-slayer mcp --root <DIR> [--allow-write] [--allow-env-key] [--allow-probe <HOST:PORT>] [--max-concurrent <1..8>] [--timeout-ms <MS>]
+```
+
+Serves deterministic workspace-jailed tools over NDJSON stdio (`MCP 2025-11-25` stateful + `2026-07-28` `server/discover` & `_meta` stateless parity; `--root` also reads `VS_MCP_ROOT`). Strictly read-only by default (6 read tools: `vs_recommend_stack`, `vs_scan_secrets`, `vs_audit_ux`, `vs_doctor`, `vs_vault_inspect`, `vs_trace_3d`); pass `--allow-write` to also expose `vs_keygen`, `vs_vault_seal`, `vs_vault_unseal`, and `vs_seal_website`. Raw cryptographic keys in arguments are rejected without echo; pass `0600` workspace-relative `key_file` paths instead (or explicitly opt in to `VIBESLAYER_KEY` via `--allow-env-key`). Loopback `/healthz` probes in `vs_doctor` require explicit startup pinning via `--allow-probe` (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
 
 ## Compatibility commands (`pack`, `unseal`, `pack-v3`, `unseal-v3`)
 

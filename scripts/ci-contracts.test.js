@@ -308,7 +308,7 @@ test("Package manifests and Dockerfiles enforce OIDC provenance metadata, MSRV, 
   };
   checkKeywords("workspace", wsKwMatch[1]);
 
-  for (const crateDir of ["vs-crypto", "vs-nl", "vs-vault", "vs-watermark", "vs-3d", "vs-server", "vs-cli"]) {
+  for (const crateDir of ["vs-crypto", "vs-nl", "vs-vault", "vs-watermark", "vs-3d", "vs-server", "vs-mcp", "vs-cli"]) {
     const manifest = read(`crates/${crateDir}/Cargo.toml`);
     const nameMatch = manifest.match(/^name = "([^"]+)"/m);
     assert.ok(nameMatch, `${crateDir} missing package name`);

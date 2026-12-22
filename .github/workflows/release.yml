@@ -1234,7 +1234,7 @@ jobs:
           fi
           unset OIDC_TOKEN FALLBACK_TOKEN
 
-          CRATES=(vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vibeslayer-core)
+          CRATES=(vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vs-mcp vibeslayer-core)
           LAST_CRATE="${CRATES[${#CRATES[@]}-1]}"
           published=0
           already=0

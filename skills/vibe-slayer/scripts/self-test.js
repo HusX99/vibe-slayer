@@ -68,7 +68,7 @@ assert.ok(toolMatrixMd.includes("<=95ms"), "tool-matrix.md fortress GPU timing m
   const apiPub = buildRecommendation({ targets: ["api"], exposure: "public", uxPriority: "silent" });
   assert.ok(apiPub.stack.primary.some((p) => p.tool === "proxysnare"));
   assert.ok(apiPub.stack.companions.some((c) => c.tool === "veilbreak"));
-  assert.ok(apiPub.commands.some((c) => c.includes("--paths <api-prefixes")));
+  assert.ok(apiPub.commands.some((c) => c.includes("--paths <api-prefixes") && c.includes("PROXYSNARE_SECRET=") && c.includes("--no-debug-headers") && c.includes("--mode balanced")));
 
   const ai3d = buildRecommendation({ targets: ["ai-model", "3d"], exposure: "authenticated", uxPriority: "silent" });
   assert.equal(ai3d.hardness.preset, "strict");
@@ -77,7 +77,8 @@ assert.ok(toolMatrixMd.includes("<=95ms"), "tool-matrix.md fortress GPU timing m
   assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer vault seal") && c.includes("--key-file ./vault.key")));
   assert.ok(!ai3d.commands.some((c) => c.includes("vault seal") && c.includes("--key-out")));
   assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer vault inspect") && c.includes("--key-file ./vault.key")));
-  assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer serve-3d")));
+  assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer serve-3d") && c.includes("--audit-log ./3d-audit.jsonl")));
+  assert.ok(ai3d.commands.some((c) => c.includes("vibe-slayer trace-3d") && c.includes("--audit-log ./3d-audit.jsonl")));
 
   const internal = buildRecommendation({ targets: ["api"], exposure: "internal", uxPriority: "silent" });
   assert.equal(internal.hardness.preset, "relaxed");
@@ -214,7 +215,7 @@ try {
 let flagsVerified = 0;
 if (hasNativeAudit) {
   const helpOut = execFileSync(vs.bin, ["--help"], { encoding: "utf8" });
-  for (const sub of ["website", "serve", "vault", "serve-3d", "trace-3d", "token", "keygen", "doctor", "scan", "audit-ux", "explain", "ask", "demo"]) {
+  for (const sub of ["website", "serve", "vault", "serve-3d", "trace-3d", "token", "keygen", "doctor", "scan", "audit-ux", "mcp", "explain", "ask", "demo"]) {
     assert.ok(helpOut.includes(sub), `vibe-slayer --help missing documented subcommand '${sub}'`);
   }
 
@@ -231,6 +232,7 @@ if (hasNativeAudit) {
     [["doctor", "--help"], ["--probe", "--key-file", "--bundle", "--check-veilbreak-env"]],
     [["scan", "--help"], ["--format"]],
     [["audit-ux", "--help"], ["--json", "--strict", "--format"]],
+    [["mcp", "--help"], ["--root", "--allow-write", "--allow-env-key", "--allow-probe", "--max-concurrent", "--timeout-ms"]],
   ];
   for (const [args, requiredFlags] of flagChecks) {
     const out = execFileSync(vs.bin, args, { encoding: "utf8" });
@@ -238,6 +240,35 @@ if (hasNativeAudit) {
       assert.ok(out.includes(fl), `vibe-slayer ${args.join(" ")} missing documented flag ${fl}`);
       flagsVerified++;
     }
+  }
+
+  // Verify SKILL.md VibeSlayer MCP tool names match live `vibe-slayer mcp --allow-write` tools/list
+  const mcpProbeInput = [
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "self-test", version: "2.9.0" },
+      },
+    }),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  ].join("\n") + "\n";
+  const mcpOut = execFileSync(vs.bin, ["mcp", "--root", SKILL_DIR, "--allow-write"], {
+    input: mcpProbeInput,
+    encoding: "utf8",
+  });
+  const listFrame = mcpOut.trim().split("\n").map((l) => JSON.parse(l)).find((m) => m.id === 2);
+  assert.ok(listFrame && Array.isArray(listFrame.result.tools), "live vibe-slayer mcp tools/list failed");
+  const skillText = fs.readFileSync(path.join(SKILL_DIR, "SKILL.md"), "utf8");
+  for (const tool of listFrame.result.tools) {
+    assert.ok(
+      skillText.includes(`\`${tool.name}\``),
+      `SKILL.md missing live MCP tool \`${tool.name}\``
+    );
   }
   const sealHelp = execFileSync(vs.bin, ["vault", "seal", "--help"], { encoding: "utf8" });
   assert.ok(!sealHelp.includes("--key-out"), "vault seal --help unexpectedly contains --key-out");

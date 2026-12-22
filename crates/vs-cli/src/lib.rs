@@ -1,4 +1,4 @@
-//! `vibeslayer-core` (`v2.8.0`) — Modular, `#![forbid(unsafe_code)]` library facade.
+//! `vibeslayer-core` — Modular, `#![forbid(unsafe_code)]` library facade.
 //!
 //! All core capabilities live in standalone, reusable workspace crates:
 //! - [`vs_crypto`]: Audited `ring` (BoringSSL) P-256 ECDH, AES-256-GCM, ChaCha20-Poly1305, HKDF,
@@ -15,6 +15,8 @@
 
 pub use vs_3d;
 pub use vs_crypto;
+#[cfg(feature = "mcp")]
+pub use vs_mcp;
 #[cfg(feature = "cli")]
 pub use vs_nl;
 #[cfg(feature = "cli")]
@@ -22,13 +24,11 @@ pub use vs_server;
 pub use vs_vault;
 pub use vs_watermark;
 
+pub use vs_mcp::ops::scan;
 pub use vs_vault::{pack_vspk2, unseal_vspk2, MAGIC_VSPK2};
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use vs_crypto::SecretKey32;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -124,146 +124,6 @@ impl Policy {
             }
         }
         Ok(act)
-    }
-}
-
-/// Static secret & credential leak scanner for source files and project directories.
-pub mod scan {
-    use super::*;
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct ScanFinding {
-        pub file: String,
-        pub line: usize,
-        pub rule: String,
-        pub severity: String,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct ScanReport {
-        pub scanned_files: usize,
-        pub findings: Vec<ScanFinding>,
-    }
-
-    const RULES: &[(&str, &str, &str)] = &[
-        ("PRIVATE_KEY_PEM", "HIGH", "-----BEGIN PRIVATE KEY-----"),
-        (
-            "RSA_PRIVATE_KEY_PEM",
-            "HIGH",
-            "-----BEGIN RSA PRIVATE KEY-----",
-        ),
-        (
-            "EC_PRIVATE_KEY_PEM",
-            "HIGH",
-            "-----BEGIN EC PRIVATE KEY-----",
-        ),
-        ("AWS_ACCESS_KEY", "HIGH", "AKIA"),
-        ("GITHUB_PAT", "HIGH", "ghp_"),
-        ("STRIPE_LIVE_SECRET", "HIGH", "sk_live_"),
-        ("OPENAI_KEY", "MEDIUM", "sk-proj-"),
-    ];
-
-    fn is_skipped_dir(name: &str) -> bool {
-        matches!(
-            name,
-            ".git" | "node_modules" | "target" | ".vibeslayer" | "dist"
-        )
-    }
-
-    fn scan_file_inner(path: &Path, findings: &mut Vec<ScanFinding>) -> usize {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return 0;
-        };
-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
-            return 0;
-        }
-        let Ok(bytes) = fs::read(path) else {
-            return 0;
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return 0;
-        };
-        for (idx, line) in text.lines().enumerate() {
-            for (rule, sev, needle) in RULES {
-                if *rule == "AWS_ACCESS_KEY" {
-                    let matched = line.match_indices(needle).any(|(pos, _)| {
-                        let tail = &line[pos + 4..];
-                        tail.len() >= 16
-                            && tail
-                                .bytes()
-                                .take(16)
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                    });
-                    if !matched {
-                        continue;
-                    }
-                    findings.push(ScanFinding {
-                        file: path.display().to_string(),
-                        line: idx + 1,
-                        rule: (*rule).to_string(),
-                        severity: (*sev).to_string(),
-                    });
-                } else if line.contains(needle) {
-                    findings.push(ScanFinding {
-                        file: path.display().to_string(),
-                        line: idx + 1,
-                        rule: (*rule).to_string(),
-                        severity: (*sev).to_string(),
-                    });
-                }
-            }
-        }
-        1
-    }
-
-    pub fn scan_path(root: &Path) -> ScanReport {
-        scan_path_with_progress(root, |_, _| {})
-    }
-
-    /// Scan a file or directory for hardcoded credentials, invoking
-    /// `on_file(scanned_count, path)` for each file inspected.
-    pub fn scan_path_with_progress<F>(root: &Path, mut on_file: F) -> ScanReport
-    where
-        F: FnMut(usize, &Path),
-    {
-        let mut findings = Vec::new();
-        let mut scanned_files = 0usize;
-        if let Ok(meta) = fs::symlink_metadata(root) {
-            if meta.is_file() {
-                scanned_files += scan_file_inner(root, &mut findings);
-                on_file(scanned_files, root);
-            } else if meta.is_dir() {
-                let mut stack = vec![root.to_path_buf()];
-                while let Some(dir) = stack.pop() {
-                    let Ok(rd) = fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for entry in rd.flatten() {
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        if ft.is_symlink() {
-                            continue;
-                        }
-                        let p = entry.path();
-                        if ft.is_dir() {
-                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                if !is_skipped_dir(name) {
-                                    stack.push(p);
-                                }
-                            }
-                        } else if ft.is_file() {
-                            scanned_files += scan_file_inner(&p, &mut findings);
-                            on_file(scanned_files, &p);
-                        }
-                    }
-                }
-            }
-        }
-        ScanReport {
-            scanned_files,
-            findings,
-        }
     }
 }
 

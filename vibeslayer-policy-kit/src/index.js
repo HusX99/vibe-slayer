@@ -6,7 +6,7 @@ const http = require("node:http");
 const VEILBREAK_VERIFIED_AT_SYM = Symbol("vibeslayer.veilbreakVerifiedAt");
 
 const CONFIG = Object.freeze({
-  VERSION: "2.8.0",
+  VERSION: "2.9.0",
   DEFAULT_ENABLED: false,
   DEFAULT_LEASE_TTL_MS: 30_000,
   DEFAULT_REPLAY_WINDOW_MS: 30_000,

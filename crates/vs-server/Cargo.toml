@@ -37,6 +37,9 @@ tracing.workspace = true
 zeroize.workspace = true
 image = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 ring.workspace = true
 tokio = { version = "1", features = ["io-util"] }

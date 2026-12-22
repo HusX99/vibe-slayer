@@ -52,7 +52,7 @@ jobs:
       - name: Verify publishable crate manifests & file lists (cargo package --list)
         run: |
           set -euo pipefail
-          for c in vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vibeslayer-core; do
+          for c in vs-crypto vs-nl vs-vault vs-watermark vs-3d vs-server vs-mcp vibeslayer-core; do
             cargo package --locked --list -p "$c" >/dev/null
           done
 
@@ -128,11 +128,15 @@ jobs:
             . -> target
             crates/vs-web-wasm -> target
 
-      - name: Rust vs-server feature-split checks (no-default, web-only & 3d-only)
+      - name: Rust vs-server & vs-mcp feature-split checks (no-default, ops, web-only & 3d-only)
         run: |
           cargo clippy --locked -p vs-server --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p vs-server --no-default-features --features web --all-targets -- -D warnings
           cargo clippy --locked -p vs-server --no-default-features --features 3d --all-targets -- -D warnings
+          cargo clippy --locked -p vs-mcp --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p vs-mcp --no-default-features --features ops --all-targets -- -D warnings
+          cargo clippy --locked -p vibeslayer-core --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p vibeslayer-core --no-default-features --features cli --all-targets -- -D warnings
           cargo test --locked -p vs-server --no-default-features --features web
           cargo test --locked -p vs-server --no-default-features --features 3d
 

@@ -156,6 +156,21 @@ npx skills add HusX99/vibe-slayer
 
 [View on skills.sh](https://skills.sh/husx99/vibe-slayer/vibe-slayer) &nbsp;&bull;&nbsp; [Skill Source](skills/vibe-slayer/SKILL.md)
 
+### MCP Server
+
+Run the built-in Rust stdio MCP server (`vibe-slayer mcp`, read-only by default; add `--allow-write` to opt in to sealing/packing) in any MCP-compatible IDE or agent:
+
+```json
+{
+  "mcpServers": {
+    "vibe-slayer": {
+      "command": "vibe-slayer",
+      "args": ["mcp", "--root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
 ## Documentation
 
 Guides, CLI flags, SDK references, benchmarks, and security limits live in `docs/`:

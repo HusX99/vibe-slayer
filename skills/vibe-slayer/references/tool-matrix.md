@@ -28,7 +28,7 @@ Use this reference when comparing tools, selecting hardness presets, or integrat
 
 ## Language SDK Selection (`vibe-slayer`)
 
-- **Rust**: Workspace crates (`vs-crypto`, `vs-vault`, `vs-server`, `vs-3d`, `vs-watermark`, `vs-nl`, `vibeslayer-core`) plus standalone browser WASM crate (`crates/vs-web-wasm`).
+- **Rust**: Workspace crates (`vs-crypto`, `vs-nl`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vs-mcp`, `vibeslayer-core`) plus standalone browser WASM crate (`crates/vs-web-wasm`).
 - **Node.js / Express**: `vibeslayer-suite`, `vibeslayer-policy-kit`, `proxysnare` (`proxysnare/unified`, `proxysnare/polymorphic`, `proxysnare/rate-limit`), `veilbreak` (`veilbreak/rate-limit`).
 - **Go & C99 (`vibeslayer-native-core`)**:
   - **Go** (`sdk_go/vibeslayer.go`): `VSPK3 v2 STREAM` (`AES-256-GCM` seal & unseal) + legacy `VSPK2`/`VSPK3 v1` interop.

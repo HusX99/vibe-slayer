@@ -22,6 +22,11 @@ function shellQuote(arg) {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+function shellQuotePath(arg) {
+  const s = String(arg);
+  return shellQuote(s.startsWith("-") ? `./${s}` : s);
+}
+
 function takeValue(argv, idx, flag) {
   const val = argv[idx + 1];
   if (!val || val.startsWith("-")) {
@@ -182,9 +187,9 @@ function buildRecommendation({
   const companions = [];
   const skipped = [];
   const commands = [];
-  const auditDir = shellQuote(targetDir || ".");
+  const auditDir = shellQuotePath(targetDir || ".");
   const webBundleInput = targetDir
-    ? shellQuote(
+    ? shellQuotePath(
         fs.existsSync(path.join(path.resolve(targetDir), "dist"))
           ? path.join(targetDir, "dist")
           : targetDir
@@ -217,6 +222,12 @@ function buildRecommendation({
           ? "Manual Node.js shield integration (`proxysnare/polymorphic` + `proxysnare/rate-limit`) in front of `vibe-slayer serve` (`127.0.0.1:8780`) with fortress interactive friction"
           : "Manual Node.js shield integration (`proxysnare/polymorphic` + `proxysnare/rate-limit`) in front of `vibe-slayer serve` (`127.0.0.1:8780`) with silent boot & domain-separated cross-route session cookie",
       });
+      if (exposure === "public") {
+        companions.push({
+          tool: "veilbreak",
+          role: "Anti-stealth browser integrity gate (`veilbreak protect --mode balanced --stealth --no-playground --no-debug-headers`) forwarding signed `X-VeilBreak-Verified` (`VB_VERIFIED_V1`) via `VEILBREAK_UPSTREAM_SIGN_KEY` -> `VS_VEILBREAK_KEY`",
+        });
+      }
     }
     const serveAuth =
       exposure === "public"
@@ -229,10 +240,17 @@ function buildRecommendation({
       `vibe-slayer audit-ux ${auditDir} --strict --json`,
       `# On first build use --key-out ./site.key; on rebuilds reuse existing key via --key-file ./site.key`,
       `vibe-slayer website ${webBundleInput} --out ./site.vsweb --key-out ./site.key --site-id my-site`,
-      `vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8780 --key-file ./site.key ${serveAuth}`,
-      ...(exposure !== "public"
-        ? ["vibe-slayer token mint --key-file ./auth.key --subject viewer-1 --origin my-site --scope web:lease --ttl 300"]
-        : []),
+      ...(exposure === "public"
+        ? [
+            `# Generate VB_HANDOFF_KEY once and export that same value in both Terminal 1 (vibe-slayer serve) and Terminal 2 (veilbreak protect) — do NOT regenerate a second key`,
+            `export VB_HANDOFF_KEY="$(openssl rand -hex 32)"`,
+            `# Terminal 1:\nVS_VEILBREAK_KEY="\${VB_HANDOFF_KEY:?Export VB_HANDOFF_KEY first}" vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8780 --key-file ./site.key ${serveAuth}`,
+            `# Terminal 2 (first run \`export VB_HANDOFF_KEY='<same-value-from-terminal-1>'\`):\nVEILBREAK_UPSTREAM_SIGN_KEY="\${VB_HANDOFF_KEY:?Export the same VB_HANDOFF_KEY from Terminal 1}" veilbreak protect --target http://127.0.0.1:8780 --port 8081 --mode balanced --hardness ${preset} --paths /__vibeslayer/lease,/assets --ban-file ./veilbreak-bans.json --stealth --no-playground --no-debug-headers`,
+          ]
+        : [
+            `vibe-slayer serve ./site.vsweb --bind 127.0.0.1:8780 --key-file ./site.key ${serveAuth}`,
+            "vibe-slayer token mint --key-file ./auth.key --subject viewer-1 --origin my-site --scope web:lease --ttl 300",
+          ]),
       `# Manual shield step: front http://127.0.0.1:8780 with a Node.js shield using proxysnare/polymorphic (evaluateBlindTelemetry + hardness='${preset}', requireHumanKinematics=${requireHumanKinematics})`
     );
   } else {
@@ -252,9 +270,9 @@ function buildRecommendation({
         role: "Anti-stealth browser & Firecrawl/Playwright integrity gate (pair via `proxysnare/unified` or `proxysnare bundle --unified`)",
       });
     }
-    const mode = exposure === "internal" ? "balanced" : "strict";
+    const mode = exposure === "authenticated" ? "strict" : "balanced";
     commands.push(
-      `proxysnare protect --target <api-origin,e.g.http://127.0.0.1:3000> --port 8080 --paths <api-prefixes,e.g./api,/v1> --mode ${mode} --hardness ${preset} --stealth --ban-file ./proxysnare-bans.json`
+      `PROXYSNARE_SECRET="$(openssl rand -hex 32)" proxysnare protect --target <api-origin,e.g.http://127.0.0.1:3000> --port 8080 --paths <api-prefixes,e.g./api,/v1> --mode ${mode} --hardness ${preset} --stealth --no-debug-headers --ban-file ./proxysnare-bans.json`
     );
   } else {
     skipped.push({ tool: "proxysnare API middleware", reason: "No HTTP API server target requested or detected" });
@@ -279,8 +297,8 @@ function buildRecommendation({
     });
     commands.push(
       "vibe-slayer keygen -o ./auth.key",
-      `vibe-slayer serve-3d ${modelsDirInput} --bind 127.0.0.1:8090 --key-out ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example`,
-      "vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key"
+      `vibe-slayer serve-3d ${modelsDirInput} --bind 127.0.0.1:8090 --key-out ./wm.key --auth-key-file ./auth.key --allow-origin https://app.example --audit-log ./3d-audit.jsonl`,
+      "vibe-slayer trace-3d --image ./leaked.png --key-file ./wm.key --audit-log ./3d-audit.jsonl"
     );
   }
 

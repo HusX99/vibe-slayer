@@ -8,7 +8,7 @@ branding:
 
 inputs:
   version:
-    description: "Pinned VibeSlayer release tag (strict vMAJOR.MINOR.PATCH, e.g. v2.8.0)"
+    description: "Pinned VibeSlayer release tag (strict vMAJOR.MINOR.PATCH, e.g. v2.9.0)"
     required: true
 
 outputs:

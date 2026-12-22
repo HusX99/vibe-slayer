@@ -3,6 +3,18 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.9.0] - 2026-12-22
+
+### Added
+- **Built-In Workspace-Jailed Rust MCP Server (`crates/vs-mcp`, `vibe-slayer mcp`):** Added a zero-new-dependency, `#![forbid(unsafe_code)]`, Apache-2.0 stdio Model Context Protocol server supporting `MCP 2025-11-25` stateful sessions plus `2026-07-28` `server/discover` and stateless `_meta` parity:
+  - **6 Read-Only Tools (Default):** `vs_recommend_stack`, `vs_scan_secrets`, `vs_audit_ux`, `vs_doctor`, `vs_vault_inspect`, and `vs_trace_3d`.
+  - **4 Write-Gated Tools (`--allow-write` opt-in):** `vs_keygen`, `vs_vault_seal`, `vs_vault_unseal`, and `vs_seal_website`, backed by pinned parent-identity `(dev, ino)` verification, atomic `0600` temp staging, and key-file overwrite guards.
+  - **Fail-Closed Security Controls:** Canonical `--root` (`VS_MCP_ROOT`) workspace jail rejecting symlinks/FIFOs/dotfiles/bidi control chars, zero raw cryptographic secrets on the wire (`key_file` `0600` paths or explicit `--allow-env-key` opt-in), explicit startup loopback pinning (`--allow-probe 127.0.0.1:<port> | [::1]:<port> | localhost:<port>`) for `vs_doctor` `/healthz` probes, bounded concurrency/timeouts with cooperative cancellation and ABA-safe `InFlightTable`, and universal ANSI/C1/bidi sanitization on untrusted tool text and errors.
+- **Shared Security Operations (`vs-mcp::ops`) & End-to-End Verification:** Extracted shared non-blocking `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` file helpers, secret scanning, SARIF 2.1.0 builder, loopback `/healthz` prober, and `.vsweb` asset collector into `crates/vs-mcp` (reused by `vs-cli` with zero duplication), added comprehensive E2E/red-team/regression tests (`crates/vs-cli/tests/mcp_e2e.rs`), and synchronized `README.md`, `docs/cli-and-configuration.md`, `skills/vibe-slayer/SKILL.md`, and live MCP tool-name parity in `skills/vibe-slayer/scripts/self-test.js`.
+
+### Security & Fixed
+- **Hardened `audit-ux` & Secret Scanning (`crates/vs-server/src/ux_audit.rs`, `crates/vs-mcp/src/ops/scan.rs`):** Eliminated relative `../../` host-path existence probing by lexically validating local HTML asset paths inside the site root before touching disk, failed closed on dangling symlinks (`SEC_SYMLINK_ESCAPE`), bounded `audit-ux` total bytes/directories/entries/findings with O(N) line tracking, tightened secret-scanner token boundaries to prevent identifier false positives (`highp_shader`, `weighs_kg`, `sk_live_REPLACE_ME`), and skipped NUL-containing binary files via a 4 KiB stack pre-probe.
+
 ## [2.8.0] - 2026-12-20
 
 ### Added

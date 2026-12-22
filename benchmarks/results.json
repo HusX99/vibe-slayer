@@ -1,5 +1,5 @@
 {
-  "version": "2.8.0",
+  "version": "2.9.0",
   "timestamp": "2026-12-20T19:52:21Z",
   "harness": "benchmarks/run-vault-bench.js",
   "host": {

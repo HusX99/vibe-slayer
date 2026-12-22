@@ -27,7 +27,7 @@ reviews:
   path_instructions:
     - path: "crates/**/*.rs"
       instructions: |
-        - Core workspace crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vs-nl`, `vs-cli`) must enforce `#![forbid(unsafe_code)]`, `ring`-backed crypto primitives, and RAII temp/key zeroization.
+        - Core workspace crates (`vs-crypto`, `vs-vault`, `vs-watermark`, `vs-3d`, `vs-server`, `vs-nl`, `vs-mcp`, `vs-cli`) must enforce `#![forbid(unsafe_code)]`, `ring`-backed crypto primitives, and RAII temp/key zeroization.
         - `crates/vs-ffi` is the single workspace C ABI boundary (`#![deny(unsafe_op_in_unsafe_fn)]`, `catch_unwind` on every `extern "C"`, delegating all crypto to `vs-vault`/`vs-crypto`/`ring`).
         - Standalone `crates/vs-web-wasm` (`wasm32-unknown-unknown`, where `ring` is unsupported) uses audited constant-time RustCrypto `aes-gcm` with unified `zeroize` features and minimal `unsafe` for WASM linear-memory exports.
         - Flag integer truncation/overflow, nonce/IV reuse, partial-write plaintext leaks on auth/CMT-4 failure, panic/unwrap in runtime paths, or blocking calls inside async handlers.

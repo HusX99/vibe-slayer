@@ -708,7 +708,12 @@ mod server_3d {
                 meta.len()
             ));
         }
-        let file = File::open(path)
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = open_opts
+            .open(path)
             .map_err(|e| format!("open audit log {} failed: {e}", path.display()))?;
         let opened_meta = file
             .metadata()
@@ -766,9 +771,11 @@ mod server_3d {
         };
 
         loop {
-            let chunk = reader
-                .fill_buf()
-                .map_err(|e| format!("read audit log {} failed: {e}", path.display()))?;
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read audit log {} failed: {e}", path.display())),
+            };
             if chunk.is_empty() {
                 if line_oversized {
                     skipped_lines += 1;

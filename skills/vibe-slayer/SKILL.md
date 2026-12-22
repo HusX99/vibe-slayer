@@ -70,6 +70,9 @@ vibe-slayer scan . --format sarif
 # Deterministic Silent-UX, Shield, WCAG Contrast & .vsweb SHELL_CSP Audit
 vibe-slayer audit-ux ./site --strict --json
 
+# Launch the stdio MCP server (strictly read-only by default; opt in with --allow-write)
+vibe-slayer mcp --root ./site
+
 # Protect an HTTP origin against Burp/Caido Repeater & AI scrapers (use separate --ban-file paths per daemon!)
 proxysnare protect --target http://127.0.0.1:3000 --port 8080 --hardness hardened --stealth --ban-file /var/lib/shield/proxysnare-bans.json
 veilbreak protect  --target http://127.0.0.1:3000 --port 8081 --hardness hardened --stealth --ban-file /var/lib/shield/veilbreak-bans.json
@@ -94,6 +97,18 @@ Follow [references/ux-security-playbook.md](references/ux-security-playbook.md) 
 - **100% Blind Server-Side Judging**: Keep every pass/fail rule, GPU regex, and ban ledger strictly server-side (`evaluateBlindTelemetry`).
 - **Zero Production Dev Bypasses**: Never put `ALLOW_PLAYWRIGHT` or dev bypass tokens in production shields; keep Playwright visual QA strictly on loopback (`127.0.0.1`) dev servers.
 - **All-Platform Zero-FP**: Verify Desktop (`1440x900`), Tablet (`768x1024`), Mobile (`390x844`), and Social In-App Browsers (`WKWebView` / Android WebView + OG previews) with clean routes, viewport meta, and WCAG AA (`>= 4.5:1`) hero contrast.
+
+## MCP Servers (IDE & Agent Tooling)
+
+All three security repos ship `#![forbid(unsafe_code)]`, Apache-2.0 Rust stdio MCP servers (`2025-11-25` stateful + `2026-07-28` `server/discover` & `_meta` stateless parity). Use MCP for deterministic audits, triage, ban inspection, and confined asset workflows; keep long-running proxies (`serve`, `serve-3d`, `protect`, `demo`) in CLI workflows:
+
+| MCP Server | Binary / Build | Default Posture | Tools |
+|---|---|---|---|
+| **VibeSlayer** | `vibe-slayer mcp --root <DIR>` | Read-only (`--allow-write` opt-in for keygen/seal/unseal/website; `--allow-env-key` opt-in for `VIBESLAYER_KEY`) | Read: `vs_recommend_stack`, `vs_scan_secrets`, `vs_audit_ux`, `vs_doctor`, `vs_vault_inspect`, `vs_trace_3d`; Write: `vs_keygen`, `vs_vault_seal`, `vs_vault_unseal`, `vs_seal_website` |
+| **ProxySnare** | `proxysnare-mcp --root <DIR>` (`mcp/Cargo.toml`) | 100% read-only (`--allow-ban-file <ABS_PATH>` optional) | `proxysnare_audit_workspace`, `proxysnare_inspect_bans`, `proxysnare_plan_deploy`, `proxysnare_triage_telemetry`, `proxysnare_triage_request` |
+| **VeilBreak** | `veilbreak-mcp --root <DIR>` (`mcp/Cargo.toml`) | 100% read-only (`--allow-ban-file <ABS_PATH>` optional) | `veilbreak_audit_workspace`, `veilbreak_inspect_bans`, `veilbreak_plan_config`, `veilbreak_evaluate_signals` |
+
+Never pass raw cryptographic keys, `VIBESLAYER_KEY`, `PROXYSNARE_SECRET`, or `VEILBREAK_UPSTREAM_SIGN_KEY` in MCP tool arguments — use workspace-confined `0600` key files or environment variables instead.
 
 ## Deterministic Verification Gate
 

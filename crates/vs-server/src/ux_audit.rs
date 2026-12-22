@@ -12,13 +12,23 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 const MAX_AUDIT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_AUDIT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_AUDIT_DEPTH: usize = 32;
+const MAX_AUDIT_FILES: usize = 4096;
+const MAX_AUDIT_DIRS: usize = 4096;
+const MAX_AUDIT_ENTRIES: usize = 65_536;
+const MAX_AUDIT_ERRORS_STORED: usize = 2000;
+const MAX_AUDIT_WARNINGS_STORED: usize = 2000;
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,73 +538,186 @@ fn collect_files(
     ctx: &AuditCtx<'_>,
     out: &mut Vec<PathBuf>,
     findings: &mut Vec<AuditFinding>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
-    let mut children: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("metadata {} failed: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            let rel = rel_display(ctx.root, &path);
-            if let Some(canon_root) = ctx.canonical_root {
-                if let Ok(target) = fs::canonicalize(&path) {
-                    if !target.starts_with(canon_root) {
-                        findings.push(AuditFinding {
-                            rule: "SEC_SYMLINK_ESCAPE".to_string(),
-                            severity: Severity::Error,
-                            file: rel.clone(),
-                            line: None,
-                            message: format!(
-                                "Symlink `{rel}` resolves outside the site root (`{}`)",
-                                target.display()
-                            ),
-                            fix: "Remove symlinks pointing outside the site root before sealing or deploying."
-                                .to_string(),
-                        });
-                        continue;
-                    }
-                    let target_rel = target
-                        .strip_prefix(canon_root)
-                        .ok()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_default();
-                    let exposes_sealed_dir =
-                        target_rel == "sealed-deploy" || target_rel.starts_with("sealed-deploy/");
-                    if !is_in_sealed_deploy(&rel, ctx.root_is_sealed)
-                        && (is_secret_ext(&path) || is_secret_ext(&target) || exposes_sealed_dir)
-                    {
-                        findings.push(AuditFinding {
-                            rule: "SEC_EXPOSED_SECRETS_IN_WEBROOT".to_string(),
-                            severity: Severity::Error,
-                            file: rel.clone(),
-                            line: None,
-                            message: format!(
-                                "Symlink `{rel}` exposes sensitive files or `sealed-deploy/` inside the webroot"
-                            ),
-                            fix: "Remove symlinks targeting `.key`/`.vsweb` files or `sealed-deploy/` from the static webroot.".to_string(),
-                        });
-                    }
-                }
-            }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut dirs_visited = 0usize;
+    let mut entries_visited = 0usize;
+    let mut hit_depth_cap = false;
+    let mut hit_file_cap = false;
+    let mut hit_dir_cap = false;
+    let mut hit_entry_cap = false;
+
+    while let Some((cur_dir, depth)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("audit cancelled".into());
+        }
+        if dirs_visited >= MAX_AUDIT_DIRS {
+            hit_dir_cap = true;
+            break;
+        }
+        let dmeta = fs::symlink_metadata(&cur_dir)
+            .map_err(|e| format!("metadata {} failed: {e}", cur_dir.display()))?;
+        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
             continue;
         }
-        if meta.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if SKIP_DIRS.contains(&name) {
-                    continue;
-                }
+        dirs_visited += 1;
+        let entries = fs::read_dir(&cur_dir)
+            .map_err(|e| format!("read_dir {} failed: {e}", cur_dir.display()))?;
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("audit cancelled".into());
             }
-            children.push(path);
-        } else if meta.is_file() {
-            out.push(path);
+            if entries_visited >= MAX_AUDIT_ENTRIES {
+                hit_entry_cap = true;
+                break;
+            }
+            entries_visited += 1;
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata {} failed: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                let rel = rel_display(ctx.root, &path);
+                if let Some(canon_root) = ctx.canonical_root {
+                    match fs::canonicalize(&path) {
+                        Ok(target) => {
+                            if !target.starts_with(canon_root) {
+                                findings.push(AuditFinding {
+                                    rule: "SEC_SYMLINK_ESCAPE".to_string(),
+                                    severity: Severity::Error,
+                                    file: rel.clone(),
+                                    line: None,
+                                    message: format!(
+                                        "Symlink `{rel}` resolves outside the site root (`{}`)",
+                                        target.display()
+                                    ),
+                                    fix: "Remove symlinks pointing outside the site root before sealing or deploying."
+                                        .to_string(),
+                                });
+                                continue;
+                            }
+                            let target_rel = target
+                                .strip_prefix(canon_root)
+                                .ok()
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_default();
+                            let exposes_sealed_dir = target_rel == "sealed-deploy"
+                                || target_rel.starts_with("sealed-deploy/");
+                            if !is_in_sealed_deploy(&rel, ctx.root_is_sealed)
+                                && (is_secret_ext(&path)
+                                    || is_secret_ext(&target)
+                                    || exposes_sealed_dir)
+                            {
+                                findings.push(AuditFinding {
+                                    rule: "SEC_EXPOSED_SECRETS_IN_WEBROOT".to_string(),
+                                    severity: Severity::Error,
+                                    file: rel.clone(),
+                                    line: None,
+                                    message: format!(
+                                        "Symlink `{rel}` exposes sensitive files or `sealed-deploy/` inside the webroot"
+                                    ),
+                                    fix: "Remove symlinks targeting `.key`/`.vsweb` files or `sealed-deploy/` from the static webroot.".to_string(),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            findings.push(AuditFinding {
+                                rule: "SEC_SYMLINK_ESCAPE".to_string(),
+                                severity: Severity::Error,
+                                file: rel.clone(),
+                                line: None,
+                                message: format!(
+                                    "Dangling or unresolvable symlink `{rel}` inside the site root"
+                                ),
+                                fix: "Remove dangling or cyclic symlinks from the static site before sealing or deploying."
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if SKIP_DIRS.contains(&name) {
+                        continue;
+                    }
+                }
+                if depth >= MAX_AUDIT_DEPTH {
+                    hit_depth_cap = true;
+                } else if dirs_visited + stack.len() + children.len() >= MAX_AUDIT_DIRS {
+                    hit_dir_cap = true;
+                } else {
+                    children.push(path);
+                }
+            } else if meta.is_file() {
+                if out.len() >= MAX_AUDIT_FILES {
+                    hit_file_cap = true;
+                    break;
+                }
+                out.push(path);
+            }
+        }
+        if hit_file_cap || hit_entry_cap {
+            break;
+        }
+        children.sort();
+        for sub in children.into_iter().rev() {
+            stack.push((sub, depth + 1));
         }
     }
-    children.sort();
-    for sub in children {
-        collect_files(&sub, ctx, out, findings)?;
+
+    if hit_depth_cap {
+        findings.push(AuditFinding {
+            rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+            severity: Severity::Error,
+            file: ".".to_string(),
+            line: None,
+            message: format!(
+                "Directory nesting exceeded {MAX_AUDIT_DEPTH}-level audit depth safety limit"
+            ),
+            fix: "Target a narrower site directory (e.g. ./dist) so every file is audited."
+                .to_string(),
+        });
+    }
+    if hit_file_cap {
+        findings.push(AuditFinding {
+            rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+            severity: Severity::Error,
+            file: ".".to_string(),
+            line: None,
+            message: format!("Site file count exceeded {MAX_AUDIT_FILES}-file audit safety limit"),
+            fix: "Target the static build directory (e.g. ./dist) so every asset is audited."
+                .to_string(),
+        });
+    }
+    if hit_dir_cap {
+        findings.push(AuditFinding {
+            rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+            severity: Severity::Error,
+            file: ".".to_string(),
+            line: None,
+            message: format!(
+                "Site directory count exceeded {MAX_AUDIT_DIRS}-directory audit safety limit"
+            ),
+            fix: "Target the static build directory (e.g. ./dist) so every directory is audited."
+                .to_string(),
+        });
+    }
+    if hit_entry_cap {
+        findings.push(AuditFinding {
+            rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+            severity: Severity::Error,
+            file: ".".to_string(),
+            line: None,
+            message: format!(
+                "Site entry count exceeded {MAX_AUDIT_ENTRIES}-entry audit safety limit"
+            ),
+            fix: "Target the static build directory (e.g. ./dist) so every entry is audited."
+                .to_string(),
+        });
     }
     Ok(())
 }
@@ -607,9 +730,44 @@ fn rel_display(root: &Path, path: &Path) -> String {
 }
 
 fn read_text_bounded(path: &Path) -> Result<String, String> {
-    let file = File::open(path).map_err(|e| format!("cannot open file: {e}"))?;
-    let mut buf = Vec::new();
-    file.take(MAX_AUDIT_FILE_BYTES + 1)
+    let pre = fs::symlink_metadata(path).map_err(|e| format!("cannot stat file: {e}"))?;
+    if pre.file_type().is_symlink() {
+        return Err("refusing symlink".into());
+    }
+    if !pre.is_file() {
+        return Err("not a regular file".into());
+    }
+    if pre.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "file size exceeds {} byte audit limit",
+            MAX_AUDIT_FILE_BYTES
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot fstat file: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    #[cfg(unix)]
+    if meta.dev() != pre.dev() || meta.ino() != pre.ino() {
+        return Err("file changed concurrently during open".into());
+    }
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "file size exceeds {} byte audit limit",
+            MAX_AUDIT_FILE_BYTES
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    file.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read file: {e}"))?;
     if (buf.len() as u64) > MAX_AUDIT_FILE_BYTES {
@@ -743,7 +901,10 @@ fn extract_attr_values<'a>(html: &'a str, attr: &str) -> Vec<(usize, &'a str)> {
 fn extract_embedded_style_blocks(stripped_html: &str) -> Vec<(usize, String)> {
     let mut blocks = Vec::new();
     let lower = stripped_html.to_ascii_lowercase();
+    let bytes = stripped_html.as_bytes();
     let mut cur = 0usize;
+    let mut last_byte = 0usize;
+    let mut last_line = 1usize;
     while let Some(pos) = lower[cur..].find("<style") {
         let abs = cur + pos;
         let after = abs + 6;
@@ -762,7 +923,15 @@ fn extract_embedded_style_blocks(stripped_html: &str) -> Vec<(usize, String)> {
             break;
         };
         let css_end = css_start + close_rel;
-        let line_offset = line_number_at(stripped_html, css_start).saturating_sub(1);
+        let clamped = css_start.min(bytes.len());
+        if clamped > last_byte {
+            last_line += bytes[last_byte..clamped]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            last_byte = clamped;
+        }
+        let line_offset = last_line.saturating_sub(1);
         blocks.push((line_offset, stripped_html[css_start..css_end].to_string()));
         cur = css_end + 7;
     }
@@ -1114,43 +1283,125 @@ fn audit_html_file(
                 continue;
             }
 
-            // Resolve root-relative paths (`/foo`) against `ctx.root`, and relative paths strictly against `html_dir`.
+            // Lexically resolve the candidate strictly inside `ctx.root` BEFORE touching the host
+            // filesystem so relative `../../...` paths cannot probe arbitrary host files as an oracle.
             let candidate = if let Some(rooted) = bare.strip_prefix('/') {
                 ctx.root.join(rooted)
             } else {
-                html_dir.join(bare)
+                let mut rel_segs: Vec<&std::ffi::OsStr> = html_dir
+                    .strip_prefix(ctx.root)
+                    .ok()
+                    .map(|p| {
+                        p.components()
+                            .filter_map(|c| match c {
+                                Component::Normal(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut escapes_root_lexically = false;
+                for comp in Path::new(bare).components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::Normal(s) => rel_segs.push(s),
+                        Component::ParentDir => {
+                            if rel_segs.pop().is_none() {
+                                escapes_root_lexically = true;
+                                break;
+                            }
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            escapes_root_lexically = true;
+                            break;
+                        }
+                    }
+                }
+                if escapes_root_lexically {
+                    findings.push(AuditFinding {
+                        rule: "UX_BROKEN_LOCAL_ASSET".to_string(),
+                        severity: Severity::Error,
+                        file: rel.to_string(),
+                        line: Some(line_no),
+                        message: format!("Unsafe parent-traversal asset path `{trimmed}`"),
+                        fix: "Reference assets inside the site root without `..` traversal."
+                            .to_string(),
+                    });
+                    continue;
+                }
+                let mut normalized = ctx.root.to_path_buf();
+                for s in rel_segs {
+                    normalized.push(s);
+                }
+                normalized
             };
 
             if let Some(canon_root) = ctx.canonical_root {
-                if let Ok(canon_cand) = fs::canonicalize(&candidate) {
-                    if !canon_cand.starts_with(canon_root) {
-                        findings.push(AuditFinding {
-                            rule: "SEC_SYMLINK_ESCAPE".to_string(),
-                            severity: Severity::Error,
-                            file: rel.to_string(),
-                            line: Some(line_no),
-                            message: format!(
-                                "Local asset `{trimmed}` resolves outside the site root"
-                            ),
-                            fix: "Keep all HTML asset references strictly inside the site root."
-                                .to_string(),
-                        });
-                        continue;
-                    }
-                    if canon_cand.is_file() {
-                        // Queue referenced local scripts/stylesheets even if located under `dist/` or `vendor/`.
-                        if let Some(ext) = canon_cand.extension().and_then(|e| e.to_str()) {
-                            if matches!(
-                                ext.to_ascii_lowercase().as_str(),
-                                "js" | "mjs" | "cjs" | "ts" | "css"
-                            ) {
-                                referenced_assets.push(candidate);
-                            }
+                if let Ok(lmeta) = fs::symlink_metadata(&candidate) {
+                    if lmeta.file_type().is_symlink() {
+                        let escapes = fs::canonicalize(&candidate)
+                            .map(|c| !c.starts_with(canon_root))
+                            .unwrap_or(true);
+                        if escapes {
+                            findings.push(AuditFinding {
+                                rule: "SEC_SYMLINK_ESCAPE".to_string(),
+                                severity: Severity::Error,
+                                file: rel.to_string(),
+                                line: Some(line_no),
+                                message: format!(
+                                    "Local asset `{trimmed}` resolves outside the site root"
+                                ),
+                                fix:
+                                    "Keep all HTML asset references strictly inside the site root."
+                                        .to_string(),
+                            });
+                        } else {
+                            findings.push(AuditFinding {
+                                rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+                                severity: Severity::Error,
+                                file: rel.to_string(),
+                                line: Some(line_no),
+                                message: format!("Local asset `{trimmed}` is a symlink"),
+                                fix: "Replace symlinked HTML assets with regular files inside the site root."
+                                    .to_string(),
+                            });
                         }
                         continue;
                     }
+                    if let Ok(canon_cand) = fs::canonicalize(&candidate) {
+                        if !canon_cand.starts_with(canon_root) {
+                            findings.push(AuditFinding {
+                                rule: "SEC_SYMLINK_ESCAPE".to_string(),
+                                severity: Severity::Error,
+                                file: rel.to_string(),
+                                line: Some(line_no),
+                                message: format!(
+                                    "Local asset `{trimmed}` resolves outside the site root"
+                                ),
+                                fix:
+                                    "Keep all HTML asset references strictly inside the site root."
+                                        .to_string(),
+                            });
+                            continue;
+                        }
+                        if lmeta.is_file() {
+                            // Queue referenced local scripts/stylesheets even if located under `dist/` or `vendor/`.
+                            if let Some(ext) = canon_cand.extension().and_then(|e| e.to_str()) {
+                                if matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "js" | "mjs" | "cjs" | "ts" | "css"
+                                ) {
+                                    referenced_assets.push(candidate);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
-            } else if candidate.is_file() {
+            } else if fs::symlink_metadata(&candidate)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+            {
                 referenced_assets.push(candidate);
                 continue;
             }
@@ -3122,9 +3373,20 @@ fn audit_css_source(
 
     // 1. Check WCAG contrast on light-ground `.hero-sub` / `.hero-title` declarations when present.
     let light_ground = (248, 250, 252); // #f8fafc
+    let stripped_bytes = stripped.as_bytes();
     let mut cursor = 0usize;
+    let mut last_byte = 0usize;
+    let mut last_line = 1usize;
     while let Some(abs) = find_next_light_ground(&stripped, cursor) {
-        let line_no = line_number_at(&stripped, abs) + line_offset;
+        let clamped = abs.min(stripped_bytes.len());
+        if clamped > last_byte {
+            last_line += stripped_bytes[last_byte..clamped]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            last_byte = clamped;
+        }
+        let line_no = last_line + line_offset;
         if let Some(open_rel) = stripped[abs..].find('{') {
             let selector = &stripped[abs..abs + open_rel];
             let body_start = abs + open_rel + 1;
@@ -3217,16 +3479,37 @@ pub fn audit_site_ux(root: &Path, strict: bool) -> Result<UxAuditReport, String>
 pub fn audit_site_ux_with_progress<F>(
     root: &Path,
     strict: bool,
+    on_progress: F,
+) -> Result<UxAuditReport, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    audit_site_ux_with_cancel_and_progress(root, strict, None, on_progress)
+}
+
+/// Same as [`audit_site_ux_with_progress`], supporting cooperative cancellation via `cancel`.
+pub fn audit_site_ux_with_cancel_and_progress<F>(
+    root: &Path,
+    strict: bool,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<UxAuditReport, String>
 where
     F: FnMut(usize, usize, &str),
 {
-    if !root.exists() {
-        return Err(format!("path does not exist: {}", root.display()));
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|_| format!("path does not exist: {}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink audit root: {}", root.display()));
+    }
+    if !root_meta.is_file() && !root_meta.is_dir() {
+        return Err(format!(
+            "audit root must be a regular file or directory: {}",
+            root.display()
+        ));
     }
 
-    let base_root = if root.is_file() {
+    let base_root = if root_meta.is_file() {
         root.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
@@ -3242,10 +3525,10 @@ where
 
     let mut findings = Vec::new();
     let mut files = Vec::new();
-    if root.is_file() {
+    if root_meta.is_file() {
         files.push(root.to_path_buf());
     } else {
-        collect_files(root, &ctx, &mut files, &mut findings)?;
+        collect_files(root, &ctx, &mut files, &mut findings, cancel)?;
     }
     files.sort();
 
@@ -3260,10 +3543,15 @@ where
     let mut total_expected = pending.len();
     let mut processed = 0usize;
     let mut files_scanned = 0usize;
+    let mut total_bytes_read = 0u64;
     let mut has_animated_hero_bg = false;
-    let mut css_sources: Vec<(String, usize, String)> = Vec::new();
+    let mut first_scrim_loc: Option<(String, Option<usize>)> = None;
+    let mut any_tablet_guard = false;
 
     while let Some(path) = pending.pop_front() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("audit cancelled".into());
+        }
         processed += 1;
         let rel = rel_display(base_root, &path);
         on_progress(processed, total_expected, &rel);
@@ -3306,6 +3594,21 @@ where
                 continue;
             }
         };
+        total_bytes_read = total_bytes_read.saturating_add(content.len() as u64);
+        if total_bytes_read > MAX_AUDIT_TOTAL_BYTES {
+            findings.push(AuditFinding {
+                rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+                severity: Severity::Error,
+                file: rel.clone(),
+                line: None,
+                message: format!(
+                    "Total audited bytes exceeded {} byte safety limit",
+                    MAX_AUDIT_TOTAL_BYTES
+                ),
+                fix: "Target a narrower static build directory (e.g. ./dist) so every asset fits within audit bounds.".to_string(),
+            });
+            break;
+        }
         files_scanned += 1;
 
         if matches!(ext.as_str(), "html" | "htm") {
@@ -3316,15 +3619,36 @@ where
             audit_html_file(&ctx, &path, &rel, &content, &mut extra_refs, &mut findings);
             for extra in extra_refs {
                 let extra_key = fs::canonicalize(&extra).unwrap_or_else(|_| extra.clone());
-                if queued_canon.insert(extra_key) {
-                    pending.push_back(extra);
-                    total_expected += 1;
+                if queued_canon.contains(&extra_key) {
+                    continue;
                 }
+                if queued_canon.len() >= MAX_AUDIT_FILES {
+                    findings.push(AuditFinding {
+                        rule: "AUDIT_UNINSPECTED_FILE".to_string(),
+                        severity: Severity::Error,
+                        file: rel.clone(),
+                        line: None,
+                        message: format!(
+                            "Referenced local asset queue exceeded {MAX_AUDIT_FILES} file safety limit"
+                        ),
+                        fix: "Target a narrower static build directory (e.g. ./dist) so every referenced asset can be audited.".to_string(),
+                    });
+                    break;
+                }
+                queued_canon.insert(extra_key);
+                pending.push_back(extra);
+                total_expected += 1;
             }
             for (line_offset, style_css) in
                 extract_embedded_style_blocks(&strip_html_comments(&content))
             {
-                css_sources.push((rel.clone(), line_offset, style_css));
+                let summary = audit_css_source(&rel, &style_css, line_offset, &mut findings);
+                if first_scrim_loc.is_none() {
+                    first_scrim_loc = summary.scrim_location;
+                }
+                if summary.has_tablet_legibility_guard {
+                    any_tablet_guard = true;
+                }
             }
             audit_blocking_interstitials(&rel, &content, true, &mut findings);
         } else if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "ts") {
@@ -3336,19 +3660,13 @@ where
                 audit_vsweb_csp_js(&rel, &content, &mut findings);
             }
         } else if ext == "css" {
-            css_sources.push((rel, 0, content));
-        }
-    }
-
-    let mut first_scrim_loc: Option<(String, Option<usize>)> = None;
-    let mut any_tablet_guard = false;
-    for (rel, line_offset, content) in css_sources {
-        let summary = audit_css_source(&rel, &content, line_offset, &mut findings);
-        if first_scrim_loc.is_none() {
-            first_scrim_loc = summary.scrim_location;
-        }
-        if summary.has_tablet_legibility_guard {
-            any_tablet_guard = true;
+            let summary = audit_css_source(&rel, &content, 0, &mut findings);
+            if first_scrim_loc.is_none() {
+                first_scrim_loc = summary.scrim_location;
+            }
+            if summary.has_tablet_legibility_guard {
+                any_tablet_guard = true;
+            }
         }
     }
     if has_animated_hero_bg {
@@ -3366,13 +3684,6 @@ where
         }
     }
 
-    findings.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.rule.cmp(&b.rule))
-    });
-
     let error_count = findings
         .iter()
         .filter(|f| f.severity == Severity::Error)
@@ -3382,6 +3693,36 @@ where
         .filter(|f| f.severity == Severity::Warning)
         .count();
     let ok = error_count == 0 && (!strict || warning_count == 0);
+
+    // Cap stored findings with separate error/warning budgets so errors are never crowded out
+    // while keeping exact `error_count` and `warning_count` intact.
+    if error_count > MAX_AUDIT_ERRORS_STORED || warning_count > MAX_AUDIT_WARNINGS_STORED {
+        let mut errors = Vec::with_capacity(error_count.min(MAX_AUDIT_ERRORS_STORED));
+        let mut warnings = Vec::with_capacity(warning_count.min(MAX_AUDIT_WARNINGS_STORED));
+        for f in findings {
+            match f.severity {
+                Severity::Error => {
+                    if errors.len() < MAX_AUDIT_ERRORS_STORED {
+                        errors.push(f);
+                    }
+                }
+                Severity::Warning => {
+                    if warnings.len() < MAX_AUDIT_WARNINGS_STORED {
+                        warnings.push(f);
+                    }
+                }
+            }
+        }
+        errors.extend(warnings);
+        findings = errors;
+    }
+
+    findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
 
     Ok(UxAuditReport {
         ok,

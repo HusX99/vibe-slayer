@@ -1,0 +1,49 @@
+[package]
+name = "vs-mcp"
+description = "Zero-new-dependency, #![forbid(unsafe_code)] Model Context Protocol (MCP) server and shared security operations for VibeSlayer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/vs-mcp"
+keywords = ["mcp", "security", "cryptography", "aead", "anti-scraping"]
+categories = ["cryptography", "development-tools"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["server"]
+ops = [
+    "dep:serde_json",
+    "dep:vs-crypto",
+    "dep:hex",
+    "dep:zeroize",
+]
+server = [
+    "ops",
+    "dep:vs-vault",
+    "dep:vs-watermark",
+    "dep:vs-server",
+    "dep:image",
+    "dep:tracing",
+]
+
+[dependencies]
+serde.workspace = true
+
+serde_json = { workspace = true, optional = true }
+vs-crypto = { workspace = true, optional = true }
+vs-vault = { workspace = true, optional = true }
+vs-watermark = { workspace = true, optional = true }
+vs-server = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

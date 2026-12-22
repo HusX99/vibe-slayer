@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 use ipnet::IpNet;
 use vs_crypto::{ct_eq, SecretKey32};
+use vs_mcp::ops::sarif::ux_rule_short_description;
+#[cfg(test)]
+use vs_mcp::ops::web::guess_content_type;
+use vs_mcp::ops::web::{collect_web_files_with_progress, MAX_WEB_BUNDLE_BYTES};
 use vs_server::ux_audit::{audit_site_ux_with_progress, Severity as UxSeverity};
 use vs_server::web::{
     build_web_router, extract_public_meta_from_html, is_disallowed_public_content_type,
@@ -23,9 +24,6 @@ use super::{
     write_key_file_0600, CmdResult, KeyArgs, OutputFormat, RunCtx, SarifItem,
 };
 use crate::ui::human_bytes;
-
-const MAX_WEB_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_WEB_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Copy, Clone, ValueEnum)]
 pub(crate) enum GuardModeArg {
@@ -94,171 +92,9 @@ pub(crate) struct ServeArgs {
     public_assets: Vec<String>,
 }
 
-fn guess_content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("js" | "mjs" | "cjs") => "application/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json" | "map") => "application/json; charset=utf-8",
-        Some("webmanifest") => "application/manifest+json; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("gif") => "image/gif",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("ttf") => "font/ttf",
-        Some("otf") => "font/otf",
-        Some("eot") => "application/vnd.ms-fontobject",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("ogv") => "video/ogg",
-        Some("mp3") => "audio/mpeg",
-        Some("ogg" | "oga") => "audio/ogg",
-        Some("wav") => "audio/wav",
-        Some("m4a") => "audio/mp4",
-        Some("flac") => "audio/flac",
-        Some("vtt") => "text/vtt; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("xml") => "application/xml; charset=utf-8",
-        Some("pdf") => "application/pdf",
-        Some("wasm") => "application/wasm",
-        Some("glb") => "model/gltf-binary",
-        Some("gltf") => "model/gltf+json",
-        _ => "application/octet-stream",
-    }
-}
-
 #[cfg(test)]
 fn collect_web_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, String> {
     collect_web_files_with_progress(root, false, |_, _| {})
-}
-
-fn collect_web_files_with_progress<F>(
-    root: &Path,
-    include_sourcemaps: bool,
-    mut on_file: F,
-) -> Result<Vec<(String, String, Vec<u8>)>, String>
-where
-    F: FnMut(usize, &str),
-{
-    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("stat dir failed: {e}"))?;
-    if !root_meta.is_dir() {
-        return Err(format!("not a directory: {}", root.display()));
-    }
-    let mut out = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rd = fs::read_dir(&dir).map_err(|e| format!("read_dir failed: {e}"))?;
-        for entry in rd.flatten() {
-            // MED-15 fix: never follow symlinks (prevents cycles & root-escape reads like /etc/passwd)
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let p = entry.path();
-            if ft.is_dir() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    // Never bundle hidden tooling dirs, dependencies, or deployment secret dirs (CWE-552).
-                    if !name.starts_with('.')
-                        && name != "node_modules"
-                        && !name.eq_ignore_ascii_case("sealed-deploy")
-                    {
-                        stack.push(p);
-                    }
-                }
-            } else if ft.is_file() {
-                // Never pack dotfiles (.env, .npmrc, .htpasswd, .DS_Store, .key, .vsweb), private keys,
-                // certificates, databases, or nested .vsweb archives into a web bundle (CWE-552).
-                let fname_lower = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if fname_lower.starts_with('.')
-                    || (!include_sourcemaps && fname_lower.ends_with(".map"))
-                    || fname_lower.ends_with(".key")
-                    || fname_lower.ends_with(".vsweb")
-                    || fname_lower.ends_with(".pem")
-                    || fname_lower.ends_with(".p12")
-                    || fname_lower.ends_with(".pfx")
-                    || fname_lower.ends_with(".kdbx")
-                    || fname_lower.ends_with(".sqlite")
-                    || fname_lower.ends_with(".sqlite3")
-                    || fname_lower.ends_with(".db")
-                    || matches!(
-                        fname_lower.as_str(),
-                        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "authorized_keys"
-                    )
-                {
-                    continue;
-                }
-                if out.len() >= 4096 {
-                    return Err("web bundle exceeds 4096 file-count cap".into());
-                }
-                let lmeta = fs::symlink_metadata(&p)
-                    .map_err(|e| format!("lstat {} failed: {e}", p.display()))?;
-                if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-                    continue;
-                }
-                let file =
-                    File::open(&p).map_err(|e| format!("open {} failed: {e}", p.display()))?;
-                let meta = file
-                    .metadata()
-                    .map_err(|e| format!("fstat {} failed: {e}", p.display()))?;
-                if !meta.is_file() {
-                    continue;
-                }
-                #[cfg(unix)]
-                if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
-                    return Err(format!(
-                        "file {} changed concurrently during web bundling",
-                        p.display()
-                    ));
-                }
-                if meta.len() > MAX_WEB_FILE_BYTES {
-                    return Err(format!(
-                        "file {} exceeds 16 MiB web bundle per-file cap",
-                        p.display()
-                    ));
-                }
-                let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
-                file.take(MAX_WEB_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| format!("read {} failed: {e}", p.display()))?;
-                if (bytes.len() as u64) > MAX_WEB_FILE_BYTES {
-                    return Err(format!(
-                        "file {} exceeds 16 MiB web bundle per-file cap",
-                        p.display()
-                    ));
-                }
-                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                if total_bytes > MAX_WEB_BUNDLE_BYTES {
-                    return Err("total web bundle exceeds 128 MiB cap".into());
-                }
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|e| format!("strip_prefix failed: {e}"))?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                on_file(out.len() + 1, &rel);
-                out.push((rel, guess_content_type(&p).to_string(), bytes));
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
 }
 
 pub(crate) fn run_website(args: WebsiteArgs, ctx: &mut RunCtx<'_>) -> CmdResult {
@@ -612,49 +448,6 @@ pub(crate) async fn run_serve(args: ServeArgs, ctx: &mut RunCtx<'_>) -> CmdResul
     .await
     .map_err(|e| (1, format!("server error: {e}")))?;
     Ok(())
-}
-
-fn ux_rule_short_description(rule_id: &str) -> &'static str {
-    match rule_id {
-        "UX_BLOCKING_INTERSTITIAL" => {
-            "Blocking interstitial or human-verification gate disrupts normal visitors"
-        }
-        "UX_BOOT_CARD_FLASH" => "Visible boot-card flash during silent human shield startup",
-        "UX_DEFAULT_KINEMATICS_GATE" => {
-            "Default kinematics gate blocks visitors before pointer interaction"
-        }
-        "UX_MISSING_SESSION_CONTINUITY" => {
-            "Shield config lacks cross-page session continuity for returning visitors"
-        }
-        "UX_MISSING_VIEWPORT" => "HTML page is missing a responsive viewport meta tag",
-        "UX_CLEAN_ROUTES" => "HTML links reference non-canonical or unsafe route targets",
-        "UX_BROKEN_LOCAL_ASSET" => "Referenced local HTML/CSS asset path does not exist",
-        "UX_HERO_CONTRAST" => "Hero text contrast falls below WCAG 2.1 AA minimum ratio",
-        "UX_TABLET_HERO_CONTRAST" => {
-            "Tablet hero text contrast falls below WCAG 2.1 AA minimum ratio"
-        }
-        "SEC_SYMLINK_ESCAPE" => "Symlink in webroot escapes the audited site root directory",
-        "SEC_EXPOSED_SECRETS_IN_WEBROOT" => {
-            "Sensitive file or secret material is exposed inside the webroot"
-        }
-        "SEC_DEV_BYPASS_IN_SHIELD" => {
-            "Development bypass flag or hook is enabled in production shield code"
-        }
-        "AUDIT_UNINSPECTED_FILE" => "File exceeded audit size or decoding limits and was skipped",
-        "VSWEB_CSP_INLINE_EVENT_HANDLER" => {
-            "Inline HTML event handler or javascript: URI conflicts with .vsweb SHELL_CSP"
-        }
-        "VSWEB_CSP_EXTERNAL_SUBRESOURCE" => {
-            "External subresource or plugin element conflicts with .vsweb SHELL_CSP"
-        }
-        "VSWEB_CSP_EXTERNAL_CONNECT" => {
-            "External fetch/WebSocket/EventSource origin is blocked by .vsweb SHELL_CSP connect-src 'self'"
-        }
-        "VSWEB_CSP_DYNAMIC_EVAL" => {
-            "Dynamic eval, new Function, or WebAssembly compilation is blocked by .vsweb SHELL_CSP"
-        }
-        _ => "VibeSlayer UX and .vsweb CSP readiness check",
-    }
 }
 
 pub(crate) fn run_audit_ux(
