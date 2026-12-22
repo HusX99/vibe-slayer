@@ -251,7 +251,7 @@ if (hasNativeAudit) {
       params: {
         protocolVersion: "2025-11-25",
         capabilities: {},
-        clientInfo: { name: "self-test", version: "2.9.0" },
+        clientInfo: { name: "self-test", version: "2.9.1" },
       },
     }),
     JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),

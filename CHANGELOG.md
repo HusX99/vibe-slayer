@@ -3,6 +3,11 @@
 All notable changes to **VibeSlayer** are documented in this file.
 This project adheres to strict `MAJOR.MINOR.PATCH` Semantic Versioning and is licensed under the **Apache License 2.0**.
 
+## [2.9.1] - 2026-12-22
+
+### Fixed
+- **Strict FIFO Scheduling in `vs-mcp` `CountingSemaphore` (`crates/vs-mcp/src/server.rs`):** Enqueued monotonic RAII ticket guards on the dispatch thread before spawning tool workers to eliminate `Mutex`/`Condvar` barging under `--max-concurrent 1` and prevent starvation under concurrent pipelining, with deterministic cancel/timeout queue cleanup and regression unit coverage.
+
 ## [2.9.0] - 2026-12-22
 
 ### Added

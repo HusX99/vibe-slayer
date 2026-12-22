@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -70,10 +70,40 @@ impl Default for McpConfig {
     }
 }
 
-/// Simple `#![forbid(unsafe_code)]` counting semaphore using `Mutex` + `Condvar`.
+/// Fair FIFO `#![forbid(unsafe_code)]` counting semaphore using `Mutex` + `Condvar`.
+/// Enqueueing a ticket on the dispatch thread before spawning workers prevents
+/// mutex/condvar barging so pipelined calls under `--max-concurrent 1` execute in strict
+/// arrival order without starvation.
+struct SemState {
+    avail: usize,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
+
 struct CountingSemaphore {
-    state: Mutex<usize>,
+    state: Mutex<SemState>,
     cvar: Condvar,
+}
+
+struct TicketGuard {
+    sem: Arc<CountingSemaphore>,
+    ticket: Option<u64>,
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            let mut st = self
+                .sem
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = st.queue.iter().position(|&t| t == ticket) {
+                st.queue.remove(pos);
+            }
+            self.sem.cvar.notify_all();
+        }
+    }
 }
 
 struct SemaphorePermit {
@@ -82,22 +112,40 @@ struct SemaphorePermit {
 
 impl Drop for SemaphorePermit {
     fn drop(&mut self) {
-        let mut avail = self
+        let mut st = self
             .sem
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *avail = avail.saturating_add(1);
-        self.sem.cvar.notify_one();
+        st.avail = st.avail.saturating_add(1);
+        self.sem.cvar.notify_all();
     }
 }
 
 impl CountingSemaphore {
     fn new(permits: usize) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(permits.max(1)),
+            state: Mutex::new(SemState {
+                avail: permits.max(1),
+                next_ticket: 0,
+                queue: VecDeque::new(),
+            }),
             cvar: Condvar::new(),
         })
+    }
+
+    fn enqueue(self: &Arc<Self>) -> TicketGuard {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        st.queue.push_back(ticket);
+        TicketGuard {
+            sem: Arc::clone(self),
+            ticket: Some(ticket),
+        }
     }
 
     fn notify_cancel(&self) {
@@ -109,32 +157,43 @@ impl CountingSemaphore {
         self.cvar.notify_all();
     }
 
-    fn acquire_timeout(
+    fn acquire_ticket(
         self: &Arc<Self>,
+        mut guard: TicketGuard,
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> Option<SemaphorePermit> {
-        let mut avail = self
+        let ticket = guard.ticket?;
+        let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if cancel.load(Ordering::Acquire) {
+                drop(st);
                 return None;
             }
-            let rem = deadline.checked_duration_since(Instant::now())?;
-            if *avail > 0 {
-                *avail -= 1;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                drop(st);
+                return None;
+            };
+            if st.avail > 0 && st.queue.front() == Some(&ticket) {
+                st.queue.pop_front();
+                st.avail -= 1;
+                guard.ticket = None;
+                if st.avail > 0 && !st.queue.is_empty() {
+                    self.cvar.notify_all();
+                }
                 return Some(SemaphorePermit {
                     sem: Arc::clone(self),
                 });
             }
             let wait_slice = rem.min(Duration::from_millis(50));
-            let (guard, _) = self
+            let (next_st, _) = self
                 .cvar
-                .wait_timeout(avail, wait_slice)
+                .wait_timeout(st, wait_slice)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            avail = guard;
+            st = next_st;
         }
     }
 }
@@ -865,13 +924,14 @@ impl ProtocolEngine {
         let work_cancel = Arc::clone(&cancel_flag);
         let work_name = tool_name.clone();
         let deadline = started + timeout;
+        let ticket_guard = self.semaphore.enqueue();
 
-        // Spawn worker executing bounded tool call; permit + worker_slot live strictly inside closure.
+        // Spawn worker executing bounded tool call; ticket + permit + worker_slot stay RAII-bound.
         let spawn_res = thread::Builder::new()
             .name("vs-mcp-tool".into())
             .spawn(move || {
                 let _slot = worker_slot;
-                let Some(_permit) = sem.acquire_timeout(deadline, &work_cancel) else {
+                let Some(_permit) = sem.acquire_ticket(ticket_guard, deadline, &work_cancel) else {
                     return;
                 };
                 if work_cancel.load(Ordering::Acquire) {
@@ -1029,4 +1089,63 @@ pub fn serve_stdio(config: McpConfig) -> Result<(), String> {
     engine
         .serve_transport(rx, tx)
         .map_err(|e| format!("mcp stdio transport failed: {e}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counting_semaphore_enforces_strict_fifo_and_cancel_cleanup() {
+        let sem = CountingSemaphore::new(1);
+        let cancel_none = Arc::new(AtomicBool::new(false));
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let t0 = sem.enqueue();
+        let t1 = sem.enqueue();
+        let t2 = sem.enqueue();
+        let t3 = sem.enqueue();
+
+        let p0 = sem
+            .acquire_ticket(t0, deadline, &cancel_none)
+            .expect("head ticket acquires immediately");
+
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        // Spawn out-of-order (t3 first, then t2, then t1) to stress-test anti-barging FIFO.
+        let sem3 = Arc::clone(&sem);
+        let ord3 = Arc::clone(&order);
+        let c3 = Arc::clone(&cancel_none);
+        let h3 = thread::spawn(move || {
+            let _p = sem3.acquire_ticket(t3, deadline, &c3).expect("t3 acquires");
+            ord3.lock().unwrap().push(3);
+        });
+
+        let sem2 = Arc::clone(&sem);
+        let ord2 = Arc::clone(&order);
+        let c2 = Arc::clone(&cancel_none);
+        let h2 = thread::spawn(move || {
+            let _p = sem2.acquire_ticket(t2, deadline, &c2).expect("t2 acquires");
+            ord2.lock().unwrap().push(2);
+        });
+
+        let sem1 = Arc::clone(&sem);
+        let c1 = Arc::clone(&cancel_mid);
+        let h1 = thread::spawn(move || {
+            assert!(sem1.acquire_ticket(t1, deadline, &c1).is_none());
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        cancel_mid.store(true, Ordering::Release);
+        sem.notify_cancel();
+        drop(p0);
+
+        h1.join().unwrap();
+        h2.join().unwrap();
+        h3.join().unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec![2, 3]);
+    }
 }

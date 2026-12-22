@@ -1050,7 +1050,7 @@ fn mcp_round2_regressions_stateless_scan_fp_oracle_and_localhost_probe() {
 
     // 5. Loopback mock /healthz server tested via `--allow-probe localhost:<port>`
     let (addr, srv_thread) =
-        spawn_mock_healthz(r#"{"ok":true,"service":"vs-server","version":"2.9.0"}"#);
+        spawn_mock_healthz(r#"{"ok":true,"service":"vs-server","version":"2.9.1"}"#);
     let localhost_probe = format!("localhost:{}", addr.port());
 
     let env_key = SecretKey32::generate().unwrap();

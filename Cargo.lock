@@ -1160,7 +1160,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vibeslayer-core"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "axum",
  "clap",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "vs-3d"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "glam",
  "gltf",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "vs-crypto"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "vs-ffi"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "hex",
  "libc",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "vs-mcp"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "hex",
  "image",
@@ -1240,14 +1240,14 @@ dependencies = [
 
 [[package]]
 name = "vs-nl"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "vs-server"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "vs-vault"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "thiserror",
  "vs-crypto",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "vs-watermark"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "rustfft",
  "serde",
